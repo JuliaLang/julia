@@ -157,6 +157,186 @@ end
     @requires flag || checkbounds(Bool, x, perm)
 end
 
+# Wave 5 / Relational & Framing Contracts test functions (top-level methods)
+@noinline function stack_push!(v::Vector{Int}, x::Int)
+    push!(v, x)
+    return nothing
+end
+@contract stack_push!(v::Vector{Int}, x::Int) begin
+    @modifies v
+    @ensures length(v) == @old(length(v)) + 1
+    @ensures !isempty(v)
+end
+
+@noinline function stack_pop!(v::Vector{Int})
+    return pop!(v)
+end
+@axiom stack_pop!(v::Vector{Int}) begin
+    @requires !isempty(v)
+    @modifies v
+    @ensures length(v) == @old(length(v)) - 1
+end
+
+function seq_push_pop(v::Vector{Int}, x::Int)
+    stack_push!(v, x)
+    return stack_pop!(v)
+end
+@contract seq_push_pop(v::Vector{Int}, x::Int) begin
+    @ensures length(v) == @old(length(v))
+end
+
+function seq_push2_pop2(v::Vector{Int}, x::Int, y::Int)
+    stack_push!(v, x)
+    stack_push!(v, y)
+    a = stack_pop!(v)
+    b = stack_pop!(v)
+    return a + b
+end
+@contract seq_push2_pop2(v::Vector{Int}, x::Int, y::Int) begin
+    @ensures length(v) == @old(length(v))
+end
+
+function seq_push1_pop2(v::Vector{Int}, x::Int)
+    stack_push!(v, x)
+    stack_pop!(v)
+    return stack_pop!(v)
+end
+
+function seq_pop_push(v::Vector{Int}, x::Int)
+    r = stack_pop!(v)
+    stack_push!(v, x)
+    return r
+end
+
+function two_vecs_noalias(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
+    stack_push!(v, x)
+    stack_push!(w, y)
+    return stack_pop!(v)
+end
+@contract two_vecs_noalias(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
+    @requires disjoint(v, w)
+    @ensures length(v) == @old(length(v))
+    @ensures length(w) == @old(length(w)) + 1
+end
+
+function two_vecs_mightalias_only(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
+    stack_push!(v, x)
+    stack_push!(w, y)
+    return stack_pop!(v)
+end
+@contract two_vecs_mightalias_only(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
+    @requires !Base.mightalias(v, w)
+end
+
+function two_vecs_aliased(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
+    stack_push!(v, x)
+    stack_push!(w, y)
+    return stack_pop!(v)
+end
+
+function inlined_two_vecs_push(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int)
+    push!(v, x)
+    push!(w, y)
+    return v[end]
+end
+@contract inlined_two_vecs_push(v::Vector{Int}, w::Vector{Int}, x::Int, y::Int) begin
+    @requires disjoint(v, w)
+    @ensures length(v) == @old(length(v)) + 1
+    @ensures length(w) == @old(length(w)) + 1
+end
+
+function bogus_modifies!(v::Vector{Int}, w::Vector{Int}, x::Int)
+    stack_push!(w, x)
+    return nothing
+end
+@contract bogus_modifies!(v::Vector{Int}, w::Vector{Int}, x::Int) begin
+    @modifies v
+end
+
+# Claude soundness counterexample #1: inlined memoryrefset! with bogus `@modifies ()`
+@noinline poison_elem!(p::Vector{Int}) = (p[1] = 10^9; nothing)
+@contract poison_elem!(p::Vector{Int}) begin
+    @modifies ()
+end
+
+# Claude soundness counterexample #3: two simultaneously modified targets can become aliased
+@noinline function tie_two!(a::Vector{Int}, b::Vector{Int})
+    r = memoryref(Memory{Int}(undef, 1))
+    r[] = 1
+    setfield!(a, :ref, r); setfield!(a, :size, (1,))
+    setfield!(b, :ref, r); setfield!(b, :size, (1,))
+    return nothing
+end
+@contract tie_two!(a::Vector{Int}, b::Vector{Int}) begin
+    @modifies a, b
+end
+
+function after_tie_oob(x::Vector{Float64}, a::Vector{Int}, b::Vector{Int})
+    tie_two!(a, b)
+    checkbounds(Bool, x, b) || return 0.0
+    isempty(a) && return 0.0
+    isempty(b) && return 0.0
+    a[1] = 10^9
+    return x[b[1]]
+end
+@contract after_tie_oob(x::Vector{Float64}, a::Vector{Int}, b::Vector{Int}) begin
+    @requires disjoint(a, b)
+end
+
+# Claude follow-up soundness counterexample #1: direct `p.ref[]` on empty `p` must NOT inherit `elem_bounds`
+function oob_raw_memref(x::Vector{Float64}, p::Vector{Int})
+    checkbounds(Bool, x, p) || return 0.0
+    return x[p.ref[]]
+end
+
+# Claude follow-up soundness counterexample #2: custom struct `.ref` field must NOT bypass `@modifies ()`
+mutable struct SneakyHolder
+    mem::Memory{Int}
+    ref::MemoryRef{Int}
+end
+@noinline function sneaky_write!(w::Vector{Int})
+    h = SneakyHolder(Memory{Int}(undef, 1), w.ref)
+    h.ref[] = 10^9
+    return h
+end
+@contract sneaky_write!(w::Vector{Int}) begin
+    @modifies ()
+end
+
+# Claude soundness counterexample #4: `invoke` to less-specific method must not verify more-specific method
+@noinline k_invoke!(p::AbstractVector{Int}) = (p[1] = 10^9; nothing)
+@contract k_invoke!(p::AbstractVector{Int}) begin
+    @modifies ()
+end
+@noinline k_invoke!(p::Vector{Int}) = nothing
+@contract k_invoke!(p::Vector{Int}) begin
+    @modifies ()
+end
+function invoke_abstract_k!(x::Vector{Float64}, p::Vector{Int})
+    checkbounds(Bool, x, p) || return 0.0
+    invoke(k_invoke!, Tuple{AbstractVector{Int}}, p)
+    isempty(p) && return 0.0
+    return x[p[1]]
+end
+
+# Claude soundness counterexample #5: irreducible CFG must not reset `h_size` to entry `0`
+@noinline function irr_push!(v::Vector{Int}, n::Int)
+    n < 0 && @goto test
+    @label body
+    stack_push!(v, n)
+    n -= 1
+    @label test
+    n > 0 && @goto body
+    return nothing
+end
+@contract irr_push!(v::Vector{Int}, n::Int) begin
+    @ensures length(v) <= @old(length(v)) + 1
+end
+
+@law push_pop_length_law(v::Vector{Int}, x::Int) = (stack_push!(v, x); stack_pop!(v)) begin
+    @ensures length(v) == @old(length(v))
+end
+
 # Helper: collect all invoked `(method_name, owner)` pairs in an IRCode
 function invoked_targets(ir::Compiler.IRCode)
     out = Tuple{Symbol, Any}[]
@@ -424,6 +604,76 @@ end
                                          (Vector{Float64}, Vector{Float64}, Vector{Int}, Bool))
         c_dg = count_boundschecks(ir_dg)
         @test c_dg.bc_true >= 1
+    end
+
+    @testset "6. Modular @old postconditions, nothing-return @ensures, @modifies framing & @law" begin
+        # 6a. Nothing-returning mutating function with `@modifies` + `@old` postcondition + `!isempty`
+        r_push = verify(stack_push!, (Vector{Int}, Int))
+        @test length(r_push.obligations) == 3
+        @test all(o -> o.status === :proved, r_push.obligations)
+
+        # 6b. Modular composition across push!/pop! sequences via callee `@old` postconditions
+        @test all(o -> o.status === :proved, verify(seq_push_pop, (Vector{Int}, Int)).obligations)
+        @test all(o -> o.status === :proved, verify(seq_push2_pop2, (Vector{Int}, Int, Int)).obligations)
+
+        # Negative soundness tests: push1_pop2 (2nd pop must fail) and pop_push (pop must fail)
+        r_p1p2 = verify(seq_push1_pop2, (Vector{Int}, Int))
+        @test count(o -> o.kind === :callee_requires && o.status === :proved, r_p1p2.obligations) == 1
+        @test count(o -> o.kind === :callee_requires && o.status !== :proved, r_p1p2.obligations) == 1
+
+        r_pp = verify(seq_pop_push, (Vector{Int}, Int))
+        @test any(o -> o.kind === :callee_requires && o.status !== :proved, r_pp.obligations)
+
+        # 6c. `@modifies` framing across disjoint containers (`Contracts.disjoint`, resize-stable!)
+        let z = Int[], v = [1, 2, 3], w = unsafe_wrap(Array, pointer(v), 3)
+            @test !disjoint(z, z)
+            @test disjoint(Int[], Int[])
+            @test !disjoint(v, w) # Claude follow-up #3: distinct Memory objects sharing pointer range!
+        end
+        @test all(o -> o.status === :proved,
+                  verify(two_vecs_noalias, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
+        # `!Base.mightalias(v, w)` is NOT resize-stable (`mightalias(Int[], Int[]) == false`), so framing must fail!
+        @test any(o -> o.kind === :callee_requires && o.status !== :proved,
+                  verify(two_vecs_mightalias_only, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
+        @test any(o -> o.kind === :callee_requires && o.status !== :proved,
+                  verify(two_vecs_aliased, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
+        @test all(o -> o.status === :proved,
+                  verify(inlined_two_vecs_push, (Vector{Int}, Vector{Int}, Int, Int)).obligations)
+        @test any(o -> o.kind === :modifies && o.status === :failed,
+                  verify(bogus_modifies!, (Vector{Int}, Vector{Int}, Int)).obligations)
+
+        # 6d. Adversarial soundness regressions from Claude audits
+        # Hole #1: inlined `memoryrefset!` with bogus `@modifies ()` must fail closed
+        @test any(o -> o.kind === :modifies && o.status === :failed,
+                  verify(poison_elem!, (Vector{Int},)).obligations)
+        # Hole #3: modifying both `a` and `b` must drop `disjoint(a, b)` even when `checkbounds` follows `tie_two!`
+        ir_tie, _ = code_ircode_unchecked(after_tie_oob, (Vector{Float64}, Vector{Int}, Vector{Int}))
+        @test count_boundschecks(ir_tie).bc_true >= 1
+        # Hole #4: `invoke` to `k_invoke!(::AbstractVector{Int})` must NOT verify `k_invoke!(::Vector{Int})`
+        ir_inv, _ = code_ircode_verified(invoke_abstract_k!, (Vector{Float64}, Vector{Int});
+                                         interp=ContractVerifyingInterpreter())
+        @test count_boundschecks(ir_inv).bc_true >= 1
+        # Hole #5: irreducible CFG must NOT reset `h_size` to `0` (`@old`)
+        @test any(o -> o.kind === :ensures && o.status === :failed,
+                  verify(irr_push!, (Vector{Int}, Int)).obligations)
+        # Follow-up #1: `p.ref[]` without `1 <= 1 <= length(p)` must NOT inherit `elem_bounds` on empty `p`
+        ir_rawref, _ = code_ircode_verified(oob_raw_memref, (Vector{Float64}, Vector{Int});
+                                            interp=ContractVerifyingInterpreter())
+        @test count_boundschecks(ir_rawref).bc_true >= 1
+        # Follow-up #2: non-Array struct `.ref` field must NOT bypass `@modifies ()`
+        @test any(o -> o.kind === :modifies && o.status === :failed,
+                  verify(sneaky_write!, (Vector{Int},)).obligations)
+        # Follow-up #4: `@modifies` must reject `Vararg` parameters at macro-expansion time
+        @test_throws ContractDefinitionError Base.Experimental.Contracts._expand_contract_decl(
+            @__MODULE__, LineNumberNode(1, :test),
+            (:(vararg_mod_fn(xs::Vararg{Vector{Int}})), :(begin @modifies xs end)), true)
+
+        # 6e. `@law` thin check-only sugar (never assumed by codegen!)
+        r_law = verify(push_pop_length_law, (Vector{Int}, Int))
+        @test all(o -> o.status === :proved, r_law.obligations)
+        m_law = which(push_pop_length_law, (Vector{Int}, Int))
+        @test contract_of(m_law).is_law == true
+        @test ContractsPass._trusted_contract_of(m_law) === nothing
     end
 
 end

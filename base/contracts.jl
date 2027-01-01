@@ -20,11 +20,30 @@ module Contracts
 
 using Base: Meta, code_ircode_by_type, Compiler
 
-export @contract, @axiom, @requires, @ensures, @old,
-       @code_verified, @test_verified,
+export @contract, @axiom, @law, @requires, @ensures, @modifies, @old,
+       @code_verified, @test_verified, disjoint,
        ContractDefinitionError, ClauseMeta, ContractMetadata,
        contract_of, inherited_contracts,
        check_contract_cycles, audit_inbounds, verify, check_rcjulia
+
+"""
+    disjoint(a, b) -> Bool
+
+Return `true` when mutable containers `a` and `b` are distinct objects whose
+backing storage cannot alias across resizes. Unlike `Base.mightalias` (which
+returns `false` for `mightalias(z, z)` when `z` is empty), `disjoint(z, z)` is
+always `false`, making it sound for `@modifies` framing across resizes.
+"""
+@inline function disjoint(a::Array, b::Array)
+    a === b && return false
+    ma = a.ref.mem
+    mb = b.ref.mem
+    if ma === mb
+        return length(ma) == 0
+    end
+    return !Base.mightalias(ma, mb)
+end
+@inline disjoint(a::GenericMemory, b::GenericMemory) = a !== b && !Base.mightalias(a, b)
 
 # ============================================================================
 # 1. Error Type & `@old` Immutability Helpers
@@ -143,9 +162,11 @@ struct ContractMetadata
     mod::Module
     requires::Tuple{Vararg{ClauseMeta}}
     ensures::Tuple{Vararg{ClauseMeta}}
+    modifies::Union{Nothing, Tuple{Vararg{Int}}}  # 1-based predicate arg indices (2 = first helper param), or nothing = unconstrained
     inherit::Bool
     inherit_reason::String
     is_axiom::Bool
+    is_law::Bool
     file::Symbol
     line::Int
     has_self_param::Bool       # true if predicates take callable `self` as leading arg
@@ -158,20 +179,21 @@ _axiom_for(@nospecialize(::Type)) = nothing
 _contract_for(@nospecialize(::Type)) = nothing
 
 """
-    contract_of(m::Method) -> Union{ContractMetadata, Nothing}
+    contract_of(m::Method; world::Union{UInt, Nothing}=nothing) -> Union{ContractMetadata, Nothing}
 
-Return the **own** `ContractMetadata` attached to `m` (via `@contract` or `@axiom`),
-or `nothing`.
+Return the **own** `ContractMetadata` attached to `m` (via `@contract`, `@axiom`,
+or `@law`), or `nothing`. Pass `world` when querying from compiler inference at a
+specific world age.
 """
-function contract_of(m::Method)
-    ax = _axiom_for(m.sig)
+function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
+    ax = world === nothing ? _axiom_for(m.sig) : Base.invoke_in_world(world, _axiom_for, m.sig)
     if ax isa Tuple{Method, ContractMetadata}
         ax_m, ax_meta = ax
-        if ax_m === m || (ax_m.sig == m.sig && ax_m.file === m.file && ax_m.line == m.line)
+        if ax_m === m
             return ax_meta
         end
     end
-    ct = _contract_for(m.sig)
+    ct = world === nothing ? _contract_for(m.sig) : Base.invoke_in_world(world, _contract_for, m.sig)
     if ct isa Tuple{Type, ContractMetadata}
         decl_sig, ct_meta = ct
         if m.sig == decl_sig || (m.sig <: decl_sig && decl_sig <: m.sig)
@@ -467,7 +489,34 @@ function _is_contract_clause_call(ex)
           (Meta.isexpr(mname, :(.)) && length(mname.args) == 2 && mname.args[2] isa QuoteNode ? mname.args[2].value : nothing)
     sym === Symbol("@requires") && return :requires
     sym === Symbol("@ensures") && return :ensures
+    sym === Symbol("@modifies") && return :modifies
     return nothing
+end
+
+function _parse_modifies_clause(ex::Expr, default_file::Symbol, default_line::Int,
+                                param_to_idx::Dict{Symbol, Int})
+    lnn = ex.args[2]
+    file = lnn isa LineNumberNode && lnn.file !== nothing ? lnn.file : default_file
+    line = lnn isa LineNumberNode ? lnn.line : default_line
+    raw_items = Any[]
+    for a in ex.args[3:end]
+        if Meta.isexpr(a, :tuple)
+            append!(raw_items, a.args)
+        else
+            push!(raw_items, a)
+        end
+    end
+    idxs = Int[]
+    for item in raw_items
+        item isa Symbol || throw(ContractDefinitionError(
+            "`@modifies` expects parameter names (e.g. `@modifies v` or `@modifies v, w`), got `$item`",
+            file, line))
+        haskey(param_to_idx, item) || throw(ContractDefinitionError(
+            "`@modifies` target `$item` is not a named parameter of this signature",
+            file, line))
+        push!(idxs, param_to_idx[item])
+    end
+    return idxs
 end
 
 function _parse_clause_macrocall(ex::Expr, default_file::Symbol, default_line::Int, param_names::Set{Symbol})
@@ -548,9 +597,46 @@ macro ensures(args...)
                                   __source__.file === nothing ? :none : __source__.file, __source__.line))
 end
 
+macro modifies(args...)
+    throw(ContractDefinitionError("`@modifies` must be used inside `@contract`, `@axiom`, or `@law`",
+                                  __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
 macro old(args...)
     throw(ContractDefinitionError("`@old` must be used inside an `@ensures` clause",
                                   __source__.file === nothing ? :none : __source__.file, __source__.line))
+end
+
+"""
+    @law name(args...) [where ...] = body begin
+        @requires ...
+        @ensures ...
+    end
+
+Define a named check-only algebraic/relational law as an ordinary Julia function
+together with a check-only `@contract` (`is_law = true`). Codegen never assumes
+`@law` contracts, so laws can safely relate arbitrary `Base` or cross-package
+operations without type piracy or invalidation hazards.
+"""
+macro law(def_expr, block_expr)
+    file = __source__.file === nothing ? :none : __source__.file
+    line = __source__.line
+    sig_expr = if Meta.isexpr(def_expr, :(=)) && length(def_expr.args) == 2
+        lhs = def_expr.args[1]
+        lhs_nw, _ = _strip_where(lhs)
+        Meta.isexpr(lhs_nw, :call) || throw(ContractDefinitionError(
+            "`@law` expects a function definition before the clause block, e.g. `@law f(x::Int) = g(x) begin @ensures ... end`",
+            file, line))
+        lhs
+    elseif Meta.isexpr(def_expr, :function) && length(def_expr.args) == 2
+        def_expr.args[1]
+    else
+        throw(ContractDefinitionError(
+            "`@law` expects a function definition followed by a clause block",
+            file, line))
+    end
+    contract_expr = _expand_contract_decl(__module__, __source__, (sig_expr, block_expr), false; is_law=true)
+    return Expr(:block, esc(def_expr), contract_expr)
 end
 
 """
@@ -582,10 +668,11 @@ macro axiom(sig_expr, block_expr)
     return _expand_contract_decl(__module__, __source__, (sig_expr, block_expr), true)
 end
 
-function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple, is_axiom::Bool)
+function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple, is_axiom::Bool;
+                               is_law::Bool=false)
     file = src.file === nothing ? :none : src.file
     line = src.line
-    tag_name = is_axiom ? "@axiom" : "@contract"
+    tag_name = is_axiom ? "@axiom" : (is_law ? "@law" : "@contract")
 
     inherit = true
     inherit_reason = ""
@@ -662,15 +749,54 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
         wnm isa Symbol && push!(param_names, wnm)
     end
 
+    # Map each named helper parameter to its 1-based predicate argument index (2 = first helper param),
+    # tracking which parameters are `Vararg` (disallowed in `@modifies` to avoid partial framing).
+    param_to_idx = Dict{Symbol, Int}()
+    vararg_params = Set{Symbol}()
+    for (hi, hp) in enumerate(helper_params)
+        pnm = hp isa Symbol ? hp :
+              (Meta.isexpr(hp, :(::)) && length(hp.args) == 2 && hp.args[1] isa Symbol ? hp.args[1] : nothing)
+        if pnm isa Symbol
+            param_to_idx[pnm] = hi + 1
+            if Meta.isexpr(hp, :(::)) && length(hp.args) == 2
+                pt = hp.args[2]
+                if pt === :Vararg || (Meta.isexpr(pt, :curly) && pt.args[1] === :Vararg) ||
+                   (Meta.isexpr(pt, :(.)) && length(pt.args) == 2 && pt.args[2] === QuoteNode(:Vararg))
+                    push!(vararg_params, pnm)
+                end
+            end
+        end
+    end
+
     stmts = Meta.isexpr(block_expr, :block) ? block_expr.args : Any[block_expr]
     req_metas = ClauseMeta[]
     ens_metas = ClauseMeta[]
+    modifies_idxs = nothing
     helper_defs = Any[]
     uid = _deterministic_id(mod, sig_expr, file)
-    pfx = is_axiom ? "axiom" : "contract"
+    pfx = is_axiom ? "axiom" : (is_law ? "law" : "contract")
 
     for st in stmts
         st isa LineNumberNode && continue
+        if _is_contract_clause_call(st) === :modifies
+            for a in st.args[3:end]
+                items = Meta.isexpr(a, :tuple) ? a.args : Any[a]
+                for item in items
+                    if item isa Symbol && (item in vararg_params)
+                        throw(ContractDefinitionError(
+                            "`@modifies` does not support `Vararg` parameter `$item`", file, line))
+                    end
+                end
+            end
+            m_idxs = _parse_modifies_clause(st, file, line, param_to_idx)
+            if modifies_idxs === nothing
+                modifies_idxs = Int[]
+            end
+            for mi in m_idxs
+                mi in modifies_idxs || push!(modifies_idxs, mi)
+            end
+            continue
+        end
         cl = _parse_clause_macrocall(st, file, line, param_names)
         cl === nothing && throw(ContractDefinitionError("unexpected statement in `$tag_name`: `$st`", file, line))
 
@@ -682,9 +808,6 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
         else
             old_exprs = Tuple{Symbol, Symbol, Any, Symbol, Int}[]
             rewritten_body = _hoist_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), old_exprs, cl.file, cl.line)
-            if is_axiom && !isempty(old_exprs)
-                throw(ContractDefinitionError("`@axiom` does not support `@old` captures in v1", cl.file, cl.line))
-            end
 
             needs_snap = !isempty(old_exprs)
             ssym = :nothing
@@ -728,8 +851,10 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
         end
     end
 
+    modifies_tuple = modifies_idxs === nothing ? nothing : Tuple(sort!(modifies_idxs))
     meta = ContractMetadata(func_name, mod, Tuple(req_metas), Tuple(ens_metas),
-                            inherit, inherit_reason, is_axiom, file, line, has_self_param)
+                            modifies_tuple, inherit, inherit_reason, is_axiom, is_law,
+                            file, line, has_self_param)
 
     decl_sig_expr = _wrap_where(Expr(:curly, :Tuple, head_type_expr, arg_types...), where_params)
     dsym, msym, prevsym = esc(gensym(:decl_sig)), esc(gensym(:target_m)), esc(gensym(:prev_meta))
@@ -862,11 +987,11 @@ function _verifier_module()
     error("`Compiler.ContractsVerifier` is not loaded; load `Compiler` or call `Base.Experimental.Contracts.set_verifier_module!`")
 end
 
-audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
-    _verifier_module().audit_inbounds(f, argtypes)
+audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple); kwargs...) =
+    _verifier_module().audit_inbounds(f, argtypes; kwargs...)
 
-verify(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
-    _verifier_module().verify(f, argtypes)
+verify(@nospecialize(f), @nospecialize(argtypes::Tuple); kwargs...) =
+    _verifier_module().verify(f, argtypes; kwargs...)
 
 check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
     _verifier_module().check_rcjulia(f, argtypes)
@@ -889,7 +1014,7 @@ function _check_test_verified(rep, allow_skipped::Bool)
         if o.status === :failed || o.status === :needs_precondition ||
            (!allow_skipped && o.status === :skipped &&
             (o.kind === :boundscheck || o.kind === :inbounds_call ||
-             o.kind === :callee_requires || o.kind === :ensures))
+             o.kind === :callee_requires || o.kind === :ensures || o.kind === :modifies))
             has_bad = true
             break
         end
@@ -898,6 +1023,31 @@ function _check_test_verified(rep, allow_skipped::Bool)
         error("`@test_verified` failed:\n" * sprint(show, rep))
     end
     return rep
+end
+
+# Built-in ground-truth `@axiom`s for low-level Base `Vector` growth primitives
+# (replaces hard-coded `push!` rules in `Compiler.ContractsVerifier`):
+# - `@modifies` on an `@axiom` promises BOTH that no unlisted caller-visible heap state is
+#   mutated AND that no new memory sharing is introduced with any other array (neither copying
+#   an existing array's `:ref` nor assigning the same fresh `Memory` to two modified targets).
+# - `Base._growend_internal!` only reallocates fresh backing storage for `a` and does not change `length(a)`.
+# - `Base._push!(::Vector{T}, ::T)` and `Base.push!(::Vector{Any}, x)` perform no user `convert`
+#   and strictly grow `a` by 1 without mutating any other disjoint container.
+@axiom Base._growend_internal!(a::Vector, delta::Int, len::Int) begin
+    @modifies a
+    @ensures length(a) == @old(length(a))
+end
+
+@axiom Base._push!(a::Vector{T}, item::T) where {T} begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
+end
+
+@axiom Base.push!(a::Vector{Any}, x) begin
+    @modifies a
+    @ensures length(a) == @old(length(a)) + 1
+    @ensures !isempty(a)
 end
 
 macro test_verified(args...)

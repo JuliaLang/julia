@@ -378,7 +378,7 @@
       "dev_status": {
         "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "c33477f929",
+        "commit": "4ef63ce456",
         "pr": "https://github.com/JuliaLang/julia/pull/66368",
         "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (c33477f929): Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
       },
@@ -4280,20 +4280,22 @@
       "mwe": "mutable struct M2; x::Int; end; @noinline mutate2!(m::M2) = (m.x = 99; nothing); function sroa_intermediary_bug(b::Bool, y::Int); m = M2(1); wrap = (m, y); m_alias = wrap[1]; m2 = Core.ifelse(b, m, m_alias); t = (getfield(m2, :x), y); mutate2!(m); return m.x + getfield(t, 2); end; sroa_intermediary_bug(true, 10) # returns 11 instead of 109!",
       "suspected_root_cause": "After `simple_dce!`, `sroa_pass!` filters erased statements from `defuse.uses` but not from `intermediaries`. `sroa_mutables!` then under-counts `nuses_total` by 1 per dead intermediary, canceling out the escaping `mutate2!(m)` call and forwarding stale `1`.",
       "dev_status": {
-        "status": "pr_draft",
-        "branch": "fix-compiler-ssair-passes",
-        "commit": "cef2ff4f43",
-        "pr": "https://github.com/JuliaLang/julia/pull/66368",
-        "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (cef2ff4f43): Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
+        "status": "held_back_open_pr",
+        "branch": null,
+        "commit": null,
+        "pr": null,
+        "notes": "Dropped from PR #66368: already covered by open PR https://github.com/JuliaLang/julia/pull/66045."
       },
       "upstream_tracking": {
         "known_issue": null,
         "keno_ai_bugs_list": false,
         "keno_branch": null,
         "related_issues": [],
-        "notes": "Novel. Not tracked in upstream issues or KenoAIStaging/julia (#66149).",
+        "notes": "Covered by open PR https://github.com/JuliaLang/julia/pull/66045 (flagged on #66368).",
         "last_checked": "2026-12-31",
-        "open_prs": []
+        "open_prs": [
+          "https://github.com/JuliaLang/julia/pull/66045"
+        ]
       }
     },
     {
@@ -4314,7 +4316,7 @@
       "dev_status": {
         "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "c1f0006862",
+        "commit": "c5f504da99",
         "pr": "https://github.com/JuliaLang/julia/pull/66368",
         "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (c1f0006862): Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
       },
@@ -4983,7 +4985,7 @@
       "dev_status": {
         "status": "pr_draft",
         "branch": "fix-compiler-ssair-passes",
-        "commit": "0862e789d0",
+        "commit": "3ee80c00b1",
         "pr": "https://github.com/JuliaLang/julia/pull/66368",
         "notes": "Draft PR opened (https://github.com/JuliaLang/julia/pull/66368, label `low priority CI`), Claude-reviewed on `fix-compiler-ssair-passes` (0862e789d0): Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
       },
@@ -13503,7 +13505,7 @@
       "labels": [
         "low priority CI"
       ],
-      "summary": "Fix SSAIR pass bugs in cfg_simplify!, SROA dead intermediaries, and KeyValue lifting",
+      "summary": "Fix SSAIR pass bugs in cfg_simplify! and KeyValue lifting",
       "claude_reviewed": true,
       "tests_passed": [
         "Compiler/test/irpasses.jl"
@@ -13511,22 +13513,17 @@
       "commits": [
         {
           "bug_id": "BUG-002",
-          "commit": "c33477f929",
+          "commit": "4ef63ce456",
           "title": "Compiler: Count all expanded `PhiNode` edges in `cfg_simplify!`"
         },
         {
-          "bug_id": "BUG-122",
-          "commit": "cef2ff4f43",
-          "title": "Compiler: Filter DCE'd intermediaries in `sroa_pass!`"
-        },
-        {
           "bug_id": "BUG-123",
-          "commit": "c1f0006862",
+          "commit": "c5f504da99",
           "title": "Compiler: Stop `keyvalue_predecessors` on potentially-aliasing `KeyValue.set`"
         },
         {
           "bug_id": "BUG-144",
-          "commit": "0862e789d0",
+          "commit": "3ee80c00b1",
           "title": "Compiler: Guard `KeyValue.set` matching on `:invoke` in `passes.jl`"
         }
       ]

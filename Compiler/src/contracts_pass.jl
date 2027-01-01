@@ -46,11 +46,13 @@ end
 # 1. Unified Out-of-Line Contract Metadata Queries
 # ============================================================================
 
-function _trusted_contract_of(m::Method)
+function _trusted_contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
     cmod = _contracts_mod_or_nothing()
     cmod === nothing && return nothing
-    cmeta = cmod.contract_of(m)
+    cmeta = cmod.contract_of(m; world=world)
     cmeta === nothing && return nothing
+    # Check-only `@law`s are NEVER assumed by codegen
+    cmeta.is_law && return nothing
     # Ignore foreign `@contract`s in codegen (must share root module with `m`, unless `@axiom`)
     if !cmeta.is_axiom && Base.moduleroot(cmeta.mod) !== Base.moduleroot(m.module)
         return nothing
@@ -59,13 +61,13 @@ function _trusted_contract_of(m::Method)
 end
 
 """
-    has_contract_requires(m::Method) -> Bool
+    has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing) -> Bool
 
 Return `true` if `m` has an out-of-line `@contract` (from its own root module) or
 `@axiom` with at least one `@requires` clause eligible for dual-`CodeInstance` handoff.
 """
-function has_contract_requires(m::Method)
-    cmeta = _trusted_contract_of(m)
+function has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing)
+    cmeta = _trusted_contract_of(m; world=world)
     return cmeta !== nothing && !isempty(cmeta.requires)
 end
 
@@ -85,7 +87,9 @@ struct ContractsCacheOwner end
 
 struct UncheckedContractCacheOwner
     root::Core.MethodInstance
+    contract_hash::UInt
 end
+UncheckedContractCacheOwner(root::Core.MethodInstance) = UncheckedContractCacheOwner(root, UInt(0))
 
 struct ContractVerifyingInterpreter <: CC.AbstractInterpreter
     world::UInt
@@ -137,17 +141,25 @@ function _is_array_checkbounds(mi::Core.MethodInstance)
     return ps[2] <: Type{Bool} && ps[3] <: AbstractArray && ps[4] <: AbstractArray
 end
 
-# Keep contracted callees with `@requires` (and array `Base.checkbounds(Bool, A, I)`
-# guards) as modular `:invoke` boundaries (unless explicitly `@inline` at the call site)
-# so the Stage 1 analyzer can prove array bounds facts and `handoff_dual_entries!` can
-# rewrite proved edges to `UncheckedContractCacheOwner(mi)`.
+function _is_contracts_disjoint(mi::Core.MethodInstance)
+    mi.def isa Method || return false
+    m = mi.def::Method
+    cmod = _contracts_mod_or_nothing()
+    return cmod !== nothing && m.name === :disjoint && m.module === cmod
+end
+
+# Keep contracted callees with `@requires` (and array `Base.checkbounds(Bool, A, I)` /
+# `Contracts.disjoint(A, B)` guards) as modular `:invoke` boundaries (unless explicitly
+# `@inline` at the call site) so the Stage 1 analyzer can prove array bounds & disjointness
+# facts and `handoff_dual_entries!` can rewrite proved edges to `UncheckedContractCacheOwner`.
 function CC.src_inlining_policy(interp::ContractVerifyingInterpreter, mi::Core.MethodInstance,
                                 @nospecialize(src), @nospecialize(info::CC.CallInfo), stmt_flag::UInt32)
     if mi.def isa Method
         if CC.hasgenerator(mi) && !CC.may_invoke_generator(mi)
             return false
         end
-        if (has_contract_requires(mi.def::Method) || _is_array_checkbounds(mi)) && !CC.is_stmt_inline(stmt_flag)
+        if (has_contract_requires(mi.def::Method; world=interp.world) ||
+            _is_array_checkbounds(mi) || _is_contracts_disjoint(mi)) && !CC.is_stmt_inline(stmt_flag)
             return false
         end
     end
@@ -400,7 +412,7 @@ function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVeri
         mi_pub === sv.linfo && continue
         mi_pub.def isa Method || continue
         m_pub = mi_pub.def::Method
-        cmeta = _trusted_contract_of(m_pub)
+        cmeta = _trusted_contract_of(m_pub; world=world)
         (cmeta !== nothing && !isempty(cmeta.requires)) || continue
 
         st_call = get(stmt_states, idx, nothing)
@@ -429,13 +441,14 @@ function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVeri
 
         _all_requires_proved(st_call, cmeta, pred_argtypes, arg_map, world) || continue
 
-        # Compile the SAME `mi_pub` under `UncheckedContractCacheOwner(mi_pub)` with `trusted_root_mi = mi_pub`
+        # Compile the SAME `mi_pub` under `UncheckedContractCacheOwner(mi_pub, hash(cmeta))`
+        # so relaxing a `@contract` in place never reuses stale unchecked code.
         unchk_interp = ContractVerifyingInterpreter(
             world;
             inf_params = interp.inf_params,
             opt_params = interp.opt_params,
             codegen = interp.codegen,
-            owner = UncheckedContractCacheOwner(mi_pub),
+            owner = UncheckedContractCacheOwner(mi_pub, hash(cmeta)),
             trusted_root_mi = mi_pub,
             stats = interp.stats)
         ci_unchk = CC.typeinf_ext(unchk_interp, mi_pub, CC.SOURCE_MODE_ABI)
@@ -570,9 +583,11 @@ function _unchecked_interp_for(@nospecialize(f), @nospecialize(argtypes::Tuple);
                                world::UInt = Base.get_world_counter())
     base_interp = ContractVerifyingInterpreter(world)
     mi = _specialize_unique(base_interp, f, argtypes)
+    cmeta = mi.def isa Method ? _trusted_contract_of(mi.def::Method; world=world) : nothing
+    chash = cmeta === nothing ? UInt(0) : hash(cmeta)
     unchk_interp = ContractVerifyingInterpreter(
         world;
-        owner = UncheckedContractCacheOwner(mi),
+        owner = UncheckedContractCacheOwner(mi, chash),
         trusted_root_mi = mi)
     return unchk_interp, mi
 end

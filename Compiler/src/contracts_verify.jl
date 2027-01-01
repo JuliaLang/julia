@@ -341,11 +341,12 @@ mutable struct FactState
     diffs::Dict{Tuple{AbstractTerm, AbstractTerm}, Int64}   # (a, b) => c means a - b <= c
     elem_bounds::Dict{AbstractTerm, ElemBound}
     non_aliasing::Set{Tuple{AbstractTerm, AbstractTerm}}
+    disjoint_mem::Set{Tuple{AbstractTerm, AbstractTerm}}  # resize-stable disjointness (`Contracts.disjoint`)
     h_size::Int
     h_data::Dict{Any, Int}
     lost_facts::Vector{LostFact}
-    # Map SSA `MemoryRef` -> owning Array/Memory term
-    memref_owner::Dict{AbstractTerm, AbstractTerm}
+    # Map SSA `MemoryRef` -> `(owning Array/Memory term, h_size when loaded, 1-based slot index or nothing)`
+    memref_owner::Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}
     # Map SSA `size_tuple` -> `(owning_arr, is_1d_vector, h_size_at_load)` (prevents stale `:size`!)
     size_tuple_info::Dict{AbstractTerm, Tuple{AbstractTerm, Bool, Int}}
     # Map SSA `Core.tuple(n)` -> `n` (for `%new(Vector, ref, tuple(n))` allocation length tracking!)
@@ -383,10 +384,11 @@ function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
         Dict{Tuple{AbstractTerm, AbstractTerm}, Int64}(),
         Dict{AbstractTerm, ElemBound}(),
         Set{Tuple{AbstractTerm, AbstractTerm}}(),
+        Set{Tuple{AbstractTerm, AbstractTerm}}(),
         0,
         Dict{Any, Int}(),
         LostFact[],
-        Dict{AbstractTerm, AbstractTerm}(),
+        Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}(),
         Dict{AbstractTerm, Tuple{AbstractTerm, Bool, Int}}(),
         Dict{AbstractTerm, AbstractTerm}(),
         Dict{Int, Any}(),
@@ -411,6 +413,7 @@ function _copy_state(st::FactState)
         copy(st.diffs),
         copy(st.elem_bounds),
         copy(st.non_aliasing),
+        copy(st.disjoint_mem),
         st.h_size,
         copy(st.h_data),
         copy(st.lost_facts),
@@ -729,11 +732,19 @@ function _proves_inbounds(st::FactState, idx::AbstractTerm, len::AbstractTerm)
     return _proves_ge(st, idx, Int64(1)) && _proves_le(st, idx, len)
 end
 
+function _is_disjoint_mem(st::FactState, a::AbstractTerm, b::AbstractTerm)
+    a = _canon(st, a)
+    b = _canon(st, b)
+    a == b && return false
+    return (a, b) in st.disjoint_mem || (b, a) in st.disjoint_mem
+end
+
 function _is_non_aliasing(st::FactState, a::AbstractTerm, b::AbstractTerm)
     a = _canon(st, a)
     b = _canon(st, b)
     a == b && return false
-    return (a, b) in st.non_aliasing || (b, a) in st.non_aliasing
+    return (a, b) in st.non_aliasing || (b, a) in st.non_aliasing ||
+           (a, b) in st.disjoint_mem || (b, a) in st.disjoint_mem
 end
 
 # Type- & field-split heap update on element write to `arr` of element type `elT`
@@ -771,8 +782,9 @@ function _havoc_all_heap!(st::FactState, line::Int, reason::String)
     for k in keys(st.h_data)
         st.h_data[k] = st.h_data[k] + 1
     end
-    # `:ref` of mutable Vectors may change on opaque writes, so clear non-aliasing pairs too!
+    # `:ref` of mutable Vectors may change on opaque writes, so clear non-aliasing & disjoint pairs too!
     empty!(st.non_aliasing)
+    empty!(st.disjoint_mem)
     for (k, eb) in collect(st.elem_bounds)
         delete!(st.elem_bounds, k)
         push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
@@ -780,8 +792,165 @@ function _havoc_all_heap!(st::FactState, line::Int, reason::String)
     return st
 end
 
+function _collect_arr_terms_at_hsize!(arrs::Set{AbstractTerm}, dims::Set{Tuple{AbstractTerm, Int}},
+                                      st::FactState, t::AbstractTerm, h_size::Int)
+    if t isa LenTerm && t.h_size == h_size
+        push!(arrs, _canon(st, t.arr))
+    elseif t isa DimTerm && t.h_size == h_size
+        ca = _canon(st, t.arr)
+        push!(arrs, ca)
+        push!(dims, (ca, t.dim))
+    end
+    return nothing
+end
+
+function _rewrite_preserved_term(st::FactState, t::AbstractTerm, old_h_size::Int, preserved::Set{AbstractTerm})
+    if t isa LenTerm && t.h_size == old_h_size
+        ca = _canon(st, t.arr)
+        return (ca in preserved) ? LenTerm(ca, st.h_size) : nothing
+    elseif t isa DimTerm && t.h_size == old_h_size
+        ca = _canon(st, t.arr)
+        return (ca in preserved) ? DimTerm(ca, t.dim, st.h_size) : nothing
+    elseif t isa ConstTerm || t isa ArgTerm || t isa SSATerm || t isa EntryTerm
+        return t
+    end
+    return nothing
+end
+
+# Framed heap havoc for a call with verified/axiomatized `@modifies mod_terms`:
+# Advances `h_size` and `h_data` so any potentially-aliasing array is safely havoc'd,
+# while preserving lengths, dimensions, non-aliasing pairs, and element bounds for
+# arrays provably non-aliasing with every term in `mod_terms`.
+function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, line::Int, reason::String)
+    old_h_size = st.h_size
+    cmods = AbstractTerm[_canon(st, m) for m in mod_terms]
+
+    cand_arrs = Set{AbstractTerm}()
+    cand_dims = Set{Tuple{AbstractTerm, Int}}()
+    for t in keys(st.intervals)
+        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, t, old_h_size)
+    end
+    for (a, b) in keys(st.diffs)
+        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, a, old_h_size)
+        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, b, old_h_size)
+    end
+    for (k, eb) in st.elem_bounds
+        push!(cand_arrs, _canon(st, k))
+        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.lo, old_h_size)
+        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.hi, old_h_size)
+    end
+    for (a, b) in st.disjoint_mem
+        push!(cand_arrs, _canon(st, a))
+        push!(cand_arrs, _canon(st, b))
+    end
+
+    # SOUNDNESS: ONLY resize-stable `disjoint_mem` pairs (never `Base.mightalias`, which returns
+    # `false` for `mightalias(z, z)` on empty `z`!) may survive a resize or frame `@modifies`.
+    preserved = Set{AbstractTerm}()
+    for cw in cand_arrs
+        all_disjoint = true
+        for cm in cmods
+            if !_is_disjoint_mem(st, cw, cm)
+                all_disjoint = false
+                break
+            end
+        end
+        all_disjoint && push!(preserved, cw)
+    end
+
+    old_disjoint_mem = copy(st.disjoint_mem)
+    old_elem_bounds = copy(st.elem_bounds)
+
+    st.h_size += 1
+    for k in keys(st.h_data)
+        st.h_data[k] = st.h_data[k] + 1
+    end
+    # Clear `mightalias`-only pairs on any `h_size` advance!
+    empty!(st.non_aliasing)
+    # Keep a `disjoint_mem` pair `(a, b)` ONLY if at least one member is in `preserved` (unmodified);
+    # two simultaneously modified targets could both be assigned the same fresh `Memory`!
+    empty!(st.disjoint_mem)
+    for (a, b) in old_disjoint_mem
+        if (_canon(st, a) in preserved) || (_canon(st, b) in preserved)
+            push!(st.disjoint_mem, (a, b))
+        end
+    end
+
+    for cw in preserved
+        old_lt = LenTerm(cw, old_h_size)
+        new_lt = LenTerm(cw, st.h_size)
+        lo, hi = _get_interval(st, old_lt)
+        _tighten_interval!(st, new_lt, lo, hi)
+        _add_eq!(st, new_lt, old_lt)
+    end
+    for (cw, d) in cand_dims
+        if cw in preserved
+            old_dt = DimTerm(cw, d, old_h_size)
+            new_dt = DimTerm(cw, d, st.h_size)
+            lo, hi = _get_interval(st, old_dt)
+            _tighten_interval!(st, new_dt, lo, hi)
+            _add_eq!(st, new_dt, old_dt)
+        end
+    end
+
+    empty!(st.elem_bounds)
+    for (k, eb) in old_elem_bounds
+        ck = _canon(st, k)
+        if ck in preserved
+            nlo = _rewrite_preserved_term(st, eb.lo, old_h_size, preserved)
+            nhi = _rewrite_preserved_term(st, eb.hi, old_h_size, preserved)
+            if nlo !== nothing && nhi !== nothing
+                st.elem_bounds[ck] = ElemBound(nlo, nhi, st.h_size, _data_ver(st, eb.elem_type),
+                                               eb.elem_type, eb.established_line, eb.desc)
+                continue
+            end
+        end
+        push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
+    end
+    return st
+end
+
+function _lift_hsize_for_join(s_low::FactState, s_high::FactState)
+    target_h = s_high.h_size
+    low_h = s_low.h_size
+    low_h < target_h || return s_low
+    arrs = Set{AbstractTerm}()
+    dims = Set{Tuple{AbstractTerm, Int}}()
+    for t in keys(s_high.intervals)
+        _collect_arr_terms_at_hsize!(arrs, dims, s_high, t, target_h)
+    end
+    for (a, b) in keys(s_high.diffs)
+        _collect_arr_terms_at_hsize!(arrs, dims, s_high, a, target_h)
+        _collect_arr_terms_at_hsize!(arrs, dims, s_high, b, target_h)
+    end
+    (isempty(arrs) && isempty(dims)) && return s_low
+    lifted = _copy_state(s_low)
+    for arr in arrs
+        ca = _canon(lifted, arr)
+        old_lt = LenTerm(ca, low_h)
+        new_lt = LenTerm(ca, target_h)
+        lo, hi = _get_interval(lifted, old_lt)
+        _tighten_interval!(lifted, new_lt, lo, hi)
+        _add_eq!(lifted, new_lt, old_lt)
+    end
+    for (arr, d) in dims
+        ca = _canon(lifted, arr)
+        old_dt = DimTerm(ca, d, low_h)
+        new_dt = DimTerm(ca, d, target_h)
+        lo, hi = _get_interval(lifted, old_dt)
+        _tighten_interval!(lifted, new_dt, lo, hi)
+        _add_eq!(lifted, new_dt, old_dt)
+    end
+    return lifted
+end
+
 # Conservative join (intersection of facts) of two FactStates at a CFG merge point
 function _join_states(s1::FactState, s2::FactState)
+    if s1.h_size < s2.h_size
+        s1 = _lift_hsize_for_join(s1, s2)
+    elseif s2.h_size < s1.h_size
+        s2 = _lift_hsize_for_join(s2, s1)
+    end
     out = FactState(s1.arg_names)
     out.h_size = max(s1.h_size, s2.h_size)
     for (T, v) in s1.h_data
@@ -823,6 +992,9 @@ function _join_states(s1::FactState, s2::FactState)
     end
     for p in s1.non_aliasing
         p in s2.non_aliasing && push!(out.non_aliasing, p)
+    end
+    for p in s1.disjoint_mem
+        p in s2.disjoint_mem && push!(out.disjoint_mem, p)
     end
     # Only keep bool_exprs and int_phi_branches that agree across both branches
     for (k, v1) in s1.bool_exprs
@@ -890,6 +1062,9 @@ function _import_pure_facts!(dst::FactState, src::FactState)
     if src.h_size == dst.h_size
         for p in src.non_aliasing
             push!(dst.non_aliasing, p)
+        end
+        for p in src.disjoint_mem
+            push!(dst.disjoint_mem, p)
         end
     end
     return dst
@@ -1015,13 +1190,14 @@ function _trace_memref_owner_in_ir(ir::IRCode, val)
             cur = args[1]
             seen += 1
         elseif callee === Core.getfield && length(args) >= 2 &&
-               (args[2] === QuoteNode(:ref) || args[2] === :ref)
+               (args[2] === QuoteNode(:ref) || args[2] === :ref) &&
+               _is_array_or_memory_type(ir, args[1])
             return _val_to_term(args[1])
         else
             break
         end
     end
-    return _val_to_term(cur)
+    return _is_array_or_memory_type(ir, cur) ? _val_to_term(cur) : nothing
 end
 
 # Single shared effect classifier used by BOTH `_step_stmt!` and `_loop_written_effects`.
@@ -1046,8 +1222,8 @@ function _classify_stmt_effect(ir::IRCode, idx::Int)
         callee = _resolve_callee(stmt, ir)
         args = _call_args(stmt)
 
-        # Element write via `Core.memoryrefset!` (does NOT resize; element-type partitioned)
-        if callee === Core.memoryrefset! && !isempty(args)
+        # Element write via `Core.memoryrefset!` or `Core.memoryrefunset!` (does NOT resize; element-type partitioned)
+        if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
             owner = _trace_memref_owner_in_ir(ir, args[1])
             return (:element_write, owner, _array_eltype(ir, args[1]))
         end
@@ -1189,7 +1365,7 @@ function _constraint_is_exportable(cf)
         return _constraint_is_exportable(cf[2]) && _constraint_is_exportable(cf[3])
     elseif k === :not
         return _constraint_is_exportable(cf[2])
-    elseif k === :le || k === :lt || k === :eq || k === :mightalias ||
+    elseif k === :le || k === :lt || k === :eq || k === :mightalias || k === :disjoint ||
            k === :checkbounds_arr || k === :checkbounds_scalar
         return _is_exportable_term(cf[2]) && _is_exportable_term(cf[3])
     elseif k === :le_off || k === :lt_off || k === :eq_off
@@ -1198,22 +1374,23 @@ function _constraint_is_exportable(cf)
     return false
 end
 
-# Substitute `RetTerm` -> `ret_term`, `EntryTerm(inner)` -> `_subst_term(inner, nothing, arg_map, 0)`,
+# Substitute `RetTerm` -> `ret_term`, `EntryTerm(inner)` -> `_subst_term(inner, nothing, arg_map, old_h_size, old_h_size)`,
 # and `ArgTerm(k)` -> `arg_map[k]`.
-function _subst_term(t::AbstractTerm, ret_term::Union{AbstractTerm, Nothing}, arg_map::Dict{Int, AbstractTerm}, h_size::Int)
+function _subst_term(t::AbstractTerm, ret_term::Union{AbstractTerm, Nothing}, arg_map::Dict{Int, AbstractTerm},
+                     h_size::Int, old_h_size::Int=0)
     if t isa ConstTerm
         return t
     elseif t isa RetTerm
         return ret_term
     elseif t isa EntryTerm
-        return _subst_term(t.inner, nothing, arg_map, 0)
+        return _subst_term(t.inner, nothing, arg_map, old_h_size, old_h_size)
     elseif t isa ArgTerm
         return get(arg_map, t.id, nothing)
     elseif t isa LenTerm
-        inner = _subst_term(t.arr, ret_term, arg_map, h_size)
+        inner = _subst_term(t.arr, ret_term, arg_map, h_size, old_h_size)
         return inner === nothing ? nothing : LenTerm(inner, h_size)
     elseif t isa DimTerm
-        inner = _subst_term(t.arr, ret_term, arg_map, h_size)
+        inner = _subst_term(t.arr, ret_term, arg_map, h_size, old_h_size)
         return inner === nothing ? nothing : DimTerm(inner, t.dim, h_size)
     end
     return nothing
@@ -1424,7 +1601,13 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
             t1, t2 = map_val(args[1]), map_val(args[2])
             if t1 !== nothing && t2 !== nothing &&
                _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
-                p_bool[i] = (:mightalias, t1, t2)
+                p_bool[i] = (:mightalias, t1, t2, 0)
+            end
+        elseif callee === _contracts_mod().disjoint && length(args) == 2
+            t1, t2 = map_val(args[1]), map_val(args[2])
+            if t1 !== nothing && t2 !== nothing &&
+               _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
+                p_bool[i] = (:disjoint, t1, t2, 0)
             end
         elseif (callee === Base.:(!) || callee === Base.Intrinsics.not_int) && length(args) == 1
             if args[1] isa SSAValue && haskey(p_bool, args[1].id)
@@ -1565,23 +1748,24 @@ function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::
 end
 
 function _export_state_facts!(dst::FactState, src::FactState, ret_term::Union{AbstractTerm, Nothing},
-                              arg_map::Dict{Int, AbstractTerm}, line::Int, desc::String)
+                              arg_map::Dict{Int, AbstractTerm}, line::Int, desc::String;
+                              old_h_size::Int=0)
     for (t, (lo, hi)) in src.intervals
         _is_exportable_term(t) || continue
-        st_t = _subst_term(t, ret_term, arg_map, dst.h_size)
+        st_t = _subst_term(t, ret_term, arg_map, dst.h_size, old_h_size)
         st_t !== nothing && _tighten_interval!(dst, st_t, lo, hi)
     end
     for ((a, b), c) in src.diffs
         (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        sa = _subst_term(a, ret_term, arg_map, dst.h_size)
-        sb = _subst_term(b, ret_term, arg_map, dst.h_size)
+        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
+        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
         (sa !== nothing && sb !== nothing) && _add_diff!(dst, sa, sb, c)
     end
     for (arr, eb) in src.elem_bounds
         (_is_exportable_term(arr) && _is_exportable_term(eb.lo) && _is_exportable_term(eb.hi)) || continue
-        sarr = _subst_term(arr, ret_term, arg_map, dst.h_size)
-        slo  = _subst_term(eb.lo, ret_term, arg_map, dst.h_size)
-        shi  = _subst_term(eb.hi, ret_term, arg_map, dst.h_size)
+        sarr = _subst_term(arr, ret_term, arg_map, dst.h_size, old_h_size)
+        slo  = _subst_term(eb.lo, ret_term, arg_map, dst.h_size, old_h_size)
+        shi  = _subst_term(eb.hi, ret_term, arg_map, dst.h_size, old_h_size)
         if sarr !== nothing && slo !== nothing && shi !== nothing
             dst.elem_bounds[_canon(dst, sarr)] = ElemBound(
                 slo, shi, dst.h_size, _data_ver(dst, eb.elem_type),
@@ -1591,9 +1775,15 @@ function _export_state_facts!(dst::FactState, src::FactState, ret_term::Union{Ab
     end
     for (a, b) in src.non_aliasing
         (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        sa = _subst_term(a, ret_term, arg_map, dst.h_size)
-        sb = _subst_term(b, ret_term, arg_map, dst.h_size)
+        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
+        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
         (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.non_aliasing, (_canon(dst, sa), _canon(dst, sb)))
+    end
+    for (a, b) in src.disjoint_mem
+        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
+        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
+        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
+        (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.disjoint_mem, (_canon(dst, sa), _canon(dst, sb)))
     end
     return dst
 end
@@ -1673,6 +1863,10 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
         c, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
         nc, ovf2 = Base.Checked.sub_with_overflow(o1, o2)
         return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c) && _proves_diff(st, sb, sa, nc)
+    elseif k === :disjoint
+        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
+        sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
+        return sa !== nothing && sb !== nothing && _is_disjoint_mem(st, sa, sb)
     elseif k === :checkbounds_arr
         stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
         sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
@@ -1841,8 +2035,14 @@ function _apply_bool_fact!(st::FactState, fact, truth::Bool, line::Int, desc::St
             st.established_notes[_canon(st, idx_arr)] = "known at line $line: $desc"
         end
     elseif kind === :mightalias
-        a, b = _canon(st, fact[2]), _canon(st, fact[3])
-        if !truth && a != b
+        a, b, hs = _canon(st, fact[2]), _canon(st, fact[3]), fact[4]
+        if !truth && hs == st.h_size && a != b
+            push!(st.non_aliasing, (a, b))
+        end
+    elseif kind === :disjoint
+        a, b, hs = _canon(st, fact[2]), _canon(st, fact[3]), fact[4]
+        if truth && hs == st.h_size && a != b
+            push!(st.disjoint_mem, (a, b))
             push!(st.non_aliasing, (a, b))
         end
     end
@@ -2241,7 +2441,7 @@ function _is_report_clean_for_callee(rep::VerificationReport)
             return false
         end
         if o.status === :skipped &&
-           (o.kind === :boundscheck || o.kind === :inbounds_call || o.kind === :callee_requires)
+           (o.kind === :boundscheck || o.kind === :inbounds_call || o.kind === :callee_requires || o.kind === :modifies)
             return false
         end
     end
@@ -2330,8 +2530,9 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             end
             ref_t = _val_to_term(stmt.args[2])
             if ref_t !== nothing
-                owner = _canon(st, get(st.memref_owner, _canon(st, ref_t), _canon(st, ref_t)))
-                st.memref_owner[lhs] = owner
+                rinfo = get(st.memref_owner, _canon(st, ref_t), nothing)
+                owner = rinfo !== nothing ? _canon(st, rinfo[1]) : _canon(st, ref_t)
+                st.memref_owner[lhs] = (owner, st.h_size, ConstTerm(Int64(1)))
                 for (a, b) in collect(st.non_aliasing)
                     if a == owner
                         push!(st.non_aliasing, (lhs, b))
@@ -2393,7 +2594,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
                     _tighten_interval!(st, dt, Int64(0), _MAX_DIM)
                 end
             elseif fld === :ref && _is_array_or_memory_type(ir, args[1])
-                st.memref_owner[lhs] = cobj
+                st.memref_owner[lhs] = (cobj, st.h_size, ConstTerm(Int64(1)))
             end
         end
         return st
@@ -2403,7 +2604,23 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         rt = _val_to_term(args[1])
         if rt !== nothing
             cr = _canon(st, rt)
-            st.memref_owner[lhs] = get(st.memref_owner, cr, cr)
+            base_info = get(st.memref_owner, cr, nothing)
+            if base_info === nothing && _is_memory_type(ir, args[1])
+                base_info = (cr, st.h_size, ConstTerm(Int64(1)))
+            end
+            if base_info !== nothing
+                owner_b, hsize_b, idx_b = base_info
+                if length(args) == 1
+                    st.memref_owner[lhs] = (owner_b, hsize_b, idx_b)
+                else
+                    new_idx = nothing
+                    if idx_b isa ConstTerm && idx_b.val == Int64(1) && _is_int64(ir, args[2])
+                        it = _val_to_term(args[2])
+                        it !== nothing && (new_idx = _canon(st, it))
+                    end
+                    st.memref_owner[lhs] = (owner_b, hsize_b, new_idx)
+                end
+            end
         end
         return st
     end
@@ -2412,13 +2629,21 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         rt = _val_to_term(args[1])
         if rt !== nothing
             cr = _canon(st, rt)
-            owner = _canon(st, get(st.memref_owner, cr, cr))
-            if haskey(st.elem_bounds, owner)
-                eb = st.elem_bounds[owner]
-                if eb.h_size == st.h_size && eb.h_data == _data_ver(st, eb.elem_type)
-                    _add_diff!(st, eb.lo, lhs, Int64(0))
-                    _add_diff!(st, lhs, eb.hi, Int64(0))
-                    st.established_notes[lhs] = "loaded from $(_term_name(st, owner)) ($(eb.desc))"
+            rinfo = get(st.memref_owner, cr, nothing)
+            if rinfo !== nothing
+                owner_raw, ref_hsize, idx_term = rinfo
+                owner = _canon(st, owner_raw)
+                # SOUNDNESS: require ref is current (`ref_hsize == st.h_size`) AND slot is
+                # provably inbounds (`1 <= idx_term <= length(owner)`) before applying `elem_bounds`!
+                if ref_hsize == st.h_size && idx_term !== nothing &&
+                   haskey(st.elem_bounds, owner) &&
+                   _proves_inbounds(st, idx_term, LenTerm(owner, st.h_size))
+                    eb = st.elem_bounds[owner]
+                    if eb.h_size == st.h_size && eb.h_data == _data_ver(st, eb.elem_type)
+                        _add_diff!(st, eb.lo, lhs, Int64(0))
+                        _add_diff!(st, lhs, eb.hi, Int64(0))
+                        st.established_notes[lhs] = "loaded from $(_term_name(st, owner)) ($(eb.desc))"
+                    end
                 end
             end
         end
@@ -2802,7 +3027,14 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
         if t1 !== nothing && t2 !== nothing &&
            _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
-            st.bool_exprs[idx] = (:mightalias, _canon(st, t1), _canon(st, t2))
+            st.bool_exprs[idx] = (:mightalias, _canon(st, t1), _canon(st, t2), st.h_size)
+        end
+        return st
+    elseif callee === _contracts_mod().disjoint && length(args) == 2
+        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
+        if t1 !== nothing && t2 !== nothing &&
+           _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
+            st.bool_exprs[idx] = (:disjoint, _canon(st, t1), _canon(st, t2), st.h_size)
         end
         return st
     elseif callee === Base.checkbounds && length(args) == 3
@@ -2838,10 +3070,10 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         mi = get_ci_mi(ci)
         if mi.def isa Method
             cm = mi.def::Method
-            cmeta = cmod.contract_of(cm)
-            # In codegen mode, ignore foreign `@contract`s (must share root module with `cm`)
-            if for_codegen && cmeta !== nothing && !cmeta.is_axiom &&
-               Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
+            cmeta = cmod.contract_of(cm; world=world)
+            # In codegen mode, ignore check-only `@law`s and foreign `@contract`s
+            if for_codegen && cmeta !== nothing &&
+               (cmeta.is_law || (!cmeta.is_axiom && Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)))
                 cmeta = nothing
             end
             if cmeta !== nothing
@@ -2875,30 +3107,10 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         end
     end
 
-    # Capture pre-havoc length info for sound `Base.push!(v::Vector{T}, x)` (strictly concrete
-    # `Vector{T}` with `xT <: T` and standard Base method, preventing user `convert` side effects!)
-    # and inlined `Core.setfield!(v::Vector, :size, tuple(n))` with `0 <= n <= _MAX_DIM`.
-    # SOUNDNESS: Both STILL run full `_havoc_all_heap!` so aliasing vectors & `elem_bounds` are invalidated,
-    # and post-havoc facts are recorded ONLY if `st.h_size` actually incremented!
-    push_vec_term = nothing
-    push_old_len = nothing
-    if callee === Base.push! && length(args) == 2 &&
-       Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
-        vecT_p = try widenconst(argextype(args[1], ir)) catch; Any end
-        if isconcretetype(vecT_p) && vecT_p <: Vector
-            mi_p = get_ci_mi(stmt.args[1]::Core.CodeInstance)
-            if mi_p.def isa Method && mi_p.def.module === Base
-                elT_p = eltype(vecT_p)
-                valT_p = try widenconst(argextype(args[2], ir)) catch; Any end
-                vt_p = _val_to_term(args[1])
-                if valT_p <: elT_p && vt_p !== nothing
-                    push_vec_term = _canon(st, vt_p)
-                    push_old_len = LenTerm(push_vec_term, st.h_size)
-                end
-            end
-        end
-    end
-
+    # Capture inlined `Core.setfield!(v::Vector, :size, tuple(n))` with `0 <= n <= _MAX_DIM`.
+    # SOUNDNESS: Only mutates `v.size` (cannot change `v.ref` or any non-aliasing array),
+    # so framed havoc `_havoc_with_modifies!(st, [setfield_vec_term], ...)` preserves lengths
+    # and element bounds of provably non-aliasing arrays while updating `v`'s length cleanly.
     setfield_vec_term = nothing
     setfield_new_len = nothing
     if callee === Core.setfield! && length(args) >= 3 && _is_vector_type(ir, args[1])
@@ -2919,57 +3131,110 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         end
     end
 
+    # Lazy recursive callee verification (shared between `@modifies` framing and `@ensures` ingestion)
+    cached_sub_rep = nothing
+    sub_rep_computed = false
+    vstack = _get_verify_stack()
+
+    # Check whether callee has an established `@modifies` frame at this call site
+    callee_mod_terms = nothing
+    if all_callee_req_proved && invoke_cmeta !== nothing && invoke_cmeta.modifies !== nothing
+        mod_est = invoke_cmeta.is_axiom
+        if !mod_est
+            if !sub_rep_computed
+                sub_rep_computed = true
+                if callee !== nothing && invoke_cm !== nothing && !(invoke_cm in vstack)
+                    cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                end
+            end
+            if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
+               _is_report_clean_for_callee(cached_sub_rep)
+                for o in cached_sub_rep.obligations
+                    if o.kind === :modifies && o.status === :proved
+                        mod_est = true
+                        break
+                    end
+                end
+            end
+        end
+        if mod_est
+            mterms = AbstractTerm[]
+            all_mapped = true
+            for k in invoke_cmeta.modifies
+                mt = get(invoke_arg_map, k, nothing)
+                if mt === nothing
+                    all_mapped = false
+                    break
+                end
+                push!(mterms, mt)
+            end
+            all_mapped && (callee_mod_terms = mterms)
+        end
+    end
+
     # Apply the shared sound effect classifier for ALL remaining statements!
     old_h_size = st.h_size
     eff_kind, info, elT = _classify_stmt_effect(ir, idx)
     if eff_kind === :element_write
         owner = info === nothing ? nothing : _canon(st, info)
+        # SOUNDNESS: for direct `memoryrefset!`/`memoryrefunset!`, verify the ref wasn't loaded
+        # before an intervening resize/havoc; stale refs must conservatively invalidate all `elT` bounds.
+        if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
+            rt_w = _val_to_term(args[1])
+            rinfo_w = rt_w === nothing ? nothing : get(st.memref_owner, _canon(st, rt_w), nothing)
+            if rinfo_w === nothing || rinfo_w[2] != st.h_size
+                owner = nothing
+            else
+                owner = _canon(st, rinfo_w[1])
+            end
+        end
         _record_element_write!(st, owner, elT, ln, "element store to Memory{$elT} at line $ln")
     elseif eff_kind === :havoc
-        _havoc_all_heap!(st, ln, "$info at line $ln is not effect_free and may mutate memory")
-        if callee !== nothing && string(callee) == "threading_run"
-            push!(warnings, "line $ln: closure boundary (`Threads.@threads`) prevents propagating outer facts; consider extracting a `@contract` kernel function")
+        if setfield_vec_term !== nothing
+            _havoc_with_modifies!(st, AbstractTerm[setfield_vec_term], ln,
+                                  "setfield!(:size) at line $ln modifies $(_term_name(st, setfield_vec_term))")
+        elseif callee_mod_terms !== nothing
+            _havoc_with_modifies!(st, callee_mod_terms, ln,
+                                  "$info at line $ln modifies declared `@modifies` target(s)")
+        else
+            _havoc_all_heap!(st, ln, "$info at line $ln is not effect_free and may mutate memory")
+            if callee !== nothing && string(callee) == "threading_run"
+                push!(warnings, "line $ln: closure boundary (`Threads.@threads`) prevents propagating outer facts; consider extracting a `@contract` kernel function")
+            end
         end
     end
 
-    # Record post-havoc length effect ONLY if `h_size` actually advanced!
-    if st.h_size > old_h_size
-        if push_vec_term !== nothing && push_old_len !== nothing
-            new_len = LenTerm(push_vec_term, st.h_size)
-            _tighten_interval!(st, new_len, Int64(1), _MAX_ARRAY_LEN)
-            _add_diff!(st, new_len, push_old_len, Int64(1))
-            _add_diff!(st, push_old_len, new_len, Int64(-1))
-        elseif setfield_vec_term !== nothing && setfield_new_len !== nothing
-            new_len = LenTerm(setfield_vec_term, st.h_size)
-            _add_eq!(st, new_len, setfield_new_len)
-            _tighten_interval!(st, new_len, Int64(0), min(_get_interval(st, setfield_new_len)[2], _MAX_DIM))
-        end
+    # Record post-havoc length effect for inlined `setfield!(:size, ...)` ONLY if `h_size` advanced!
+    if st.h_size > old_h_size && setfield_vec_term !== nothing && setfield_new_len !== nothing
+        new_len = LenTerm(setfield_vec_term, st.h_size)
+        _add_eq!(st, new_len, setfield_new_len)
+        _tighten_interval!(st, new_len, Int64(0), min(_get_interval(st, setfield_new_len)[2], _MAX_DIM))
     end
 
     # Modular cross-call contract ingestion: ONLY if ALL callee `@requires` were proved
-    # at this exact call site AND the callee's `@ensures` is established (axiom, runtime-checked,
-    # OR recursively verified with a completely clean `sub_rep`!), ingest its postcondition
-    # strictly AFTER any heap havoc from the call!
+    # at this exact call site AND the callee's `@ensures` is established (axiom OR
+    # recursively verified with a completely clean `sub_rep`!), ingest its postcondition
+    # (including `@old(...)` snapshots resolved against `old_h_size`) strictly AFTER heap havoc!
     if all_callee_req_proved && invoke_cmeta !== nothing && !isempty(invoke_cmeta.ensures)
         ret_t = try widenconst(argextype(SSAValue(idx), ir)) catch; Any end
-        cached_sub_rep = nothing
-        sub_rep_computed = false
-        vstack = _get_verify_stack()
 
         for cl in invoke_cmeta.ensures
-            cl.snap_sym === :nothing || continue
             # Trust rules:
             # - `@axiom` (`is_axiom == true`): trusted once callee `@requires` are proved
             # - `@contract` (`is_axiom == false`): untrusted; established ONLY when proved by `verify`
             is_est = invoke_cmeta.is_axiom
-            if !is_est && callee !== nothing && invoke_cm !== nothing && !(invoke_cm in vstack)
+            if !is_est
                 if !sub_rep_computed
-                    cached_sub_rep = verify(callee, invoke_callee_argtypes)
                     sub_rep_computed = true
+                    if callee !== nothing && invoke_cm !== nothing && !(invoke_cm in vstack)
+                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                    end
                 end
-                if cached_sub_rep !== nothing && _is_report_clean_for_callee(cached_sub_rep)
+                if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
+                   _is_report_clean_for_callee(cached_sub_rep)
+                    cl_desc = "`@ensures $(cl.expr_str)`"
                     for o in cached_sub_rep.obligations
-                        if o.kind === :ensures && o.status === :proved && o.line == cl.line
+                        if o.kind === :ensures && o.status === :proved && o.line == cl.line && o.need_desc == cl_desc
                             is_est = true
                             break
                         end
@@ -2979,13 +3244,31 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             is_est || continue
             pf = cmod.predicate_function(invoke_cmeta, cl)
             pf === nothing && continue
-            pirs = try _get_ircode(pf, (ret_t, invoke_pred_argtypes...); optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
+
+            snap_terms = nothing
+            pf_argtypes = (ret_t, invoke_pred_argtypes...)
+            if cl.snap_sym !== :nothing
+                sf = cmod.snapshot_function(invoke_cmeta, cl)
+                sf === nothing && continue
+                sirs = try _get_ircode(sf, invoke_pred_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
+                (isempty(sirs) || !(sirs[1].first isa IRCode)) && continue
+                sir = sirs[1].first::IRCode
+                srt = sirs[1].second
+                st_extracted = _extract_snapshot_terms(sir)
+                isempty(st_extracted) && continue
+                snap_terms = st_extracted
+                pf_argtypes = (ret_t, srt, invoke_pred_argtypes...)
+            end
+
+            pirs = try _get_ircode(pf, pf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
             isempty(pirs) && continue
             pir = pirs[1].first
             pir isa IRCode || continue
-            pres = _analyze_predicate_ir(pir, st.arg_names, ln, "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)"; is_ensures=true)
+            pres = _analyze_predicate_ir(pir, st.arg_names, ln, "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)";
+                                         is_ensures=true, snap_terms=snap_terms)
             pres.necessary !== nothing && _export_state_facts!(st, pres.necessary, lhs, invoke_arg_map, ln,
-                                                               "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)")
+                                                               "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)";
+                                                               old_h_size=old_h_size)
         end
     end
 
@@ -3008,7 +3291,8 @@ function _run_block!(bb_idx::Int, st::FactState, ir::IRCode, in_edges::Dict{Tupl
         stmt isa PhiNode && continue
 
         if Meta.isexpr(stmt, :boundscheck) || stmt isa GotoIfNot || stmt isa ReturnNode ||
-           Meta.isexpr(stmt, :invoke) || has_flag(ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
+           Meta.isexpr(stmt, :invoke) || has_flag(ir.stmts.flag[idx], IR_FLAG_INBOUNDS) ||
+           _classify_stmt_effect(ir, idx)[1] !== :pure
             stmt_states[idx] = _copy_state(st)
         end
 
@@ -3320,8 +3604,13 @@ function _join_predecessors(bb_idx::Int, ir::IRCode, in_edges::Dict{Tuple{Int, I
     end
     if isempty(incoming) || missing_forward_pred
         st = FactState(arg_names)
+        max_h = 0
+        for s in incoming
+            max_h = max(max_h, s.h_size)
+        end
+        # SOUNDNESS: NEVER reset to entry heap version `0` (which aliases `@old` snapshots)!
+        st.h_size = bb_idx in catch_bbs ? max(999, max_h + 1) : max(1, max_h + 1)
         if bb_idx in catch_bbs
-            st.h_size = 999
             push!(warnings, "BB #$bb_idx is an exception catch block; heap facts forgotten conservatively at catch entry")
         end
         return st
@@ -3364,9 +3653,10 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
     # 1. Initialize entry FactState + ingest own `@requires` (soundly!)
     entry_state = FactState(arg_names)
     own_meta = own_meta_override !== nothing ? own_meta_override :
-               (m !== nothing ? cmod.contract_of(m) : nothing)
-    if for_codegen && own_meta !== nothing && !own_meta.is_axiom && m !== nothing &&
-       Base.moduleroot(own_meta.mod) !== Base.moduleroot(m.module)
+               (m !== nothing ? cmod.contract_of(m; world=world) : nothing)
+    if for_codegen && own_meta !== nothing &&
+       (own_meta.is_law || (!own_meta.is_axiom && m !== nothing &&
+                            Base.moduleroot(own_meta.mod) !== Base.moduleroot(m.module)))
         own_meta = nothing
     end
     ingested_own_requires = false
@@ -3594,7 +3884,8 @@ function _suggest_precondition(st::FactState, idx_t::AbstractTerm, len_t::Abstra
             args = _call_args(src_stmt)
             rt = !isempty(args) ? _val_to_term(args[1]) : nothing
             if rt !== nothing
-                owner = _canon(st, get(st.memref_owner, _canon(st, rt), _canon(st, rt)))
+                rinfo = get(st.memref_owner, _canon(st, rt), nothing)
+                owner = rinfo !== nothing ? _canon(st, rinfo[1]) : _canon(st, rt)
                 if owner isa ArgTerm && len_c isa LenTerm && len_c.arr isa ArgTerm
                     arr_nm = _term_name(st, len_c.arr)
                     perm_nm = _term_name(st, owner)
@@ -3627,14 +3918,16 @@ end
 
 # Shared single-pass IR retrieval + analysis used by BOTH `audit_inbounds` and `verify`
 # so `verify` never runs `code_ircode` or `_analyze_ircode` twice!
-function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple))
+function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                            world::UInt=Base.get_world_counter(),
+                            for_codegen::Bool=false)
     fname = f isa Function ? nameof(f) : Symbol(string(f))
     tt_full = Tuple{Core.Typeof(f), argtypes...}
-    matches = try Base._methods_by_ftype(tt_full, -1, Base.get_world_counter()) catch; nothing end
+    matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
     m = (matches !== nothing && length(matches) == 1) ? matches[1].method : (try which(f, argtypes) catch; nothing end)
 
     irs = try
-        _get_ircode(f, argtypes)
+        _get_ircode(f, argtypes; world=world)
     catch e
         rep = AuditReport(fname, m, argtypes, AuditSite[], ["failed to obtain IRCode: $(typeof(e))"], false)
         return (audit=rep, analyses=Any[])
@@ -3661,7 +3954,7 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple))
                 (length(irs) == 1 ? m : nothing)
         fb_file = cur_m === nothing ? :unknown : cur_m.file
         fb_line = cur_m === nothing ? 0 : Int(cur_m.line)
-        res = _analyze_ircode(ir, cur_m, argtypes, fb_file, fb_line)
+        res = _analyze_ircode(ir, cur_m, argtypes, fb_file, fb_line; world=world, for_codegen=for_codegen)
         append!(all_warnings, res.warnings)
         push!(analyses, (ir=ir, ret_t=ret_t, method=cur_m, res=res))
         stmt_states = res.stmt_states
@@ -3737,8 +4030,10 @@ end
 Read-only Phase 0 auditor for existing `@inbounds` sites in `(f, argtypes)`.
 Audits ALL matching specializations returned by `code_ircode(f, argtypes)`.
 """
-function audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    return _audit_and_analyze(f, argtypes).audit
+function audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                        world::UInt=Base.get_world_counter(),
+                        for_codegen::Bool=false)
+    return _audit_and_analyze(f, argtypes; world=world, for_codegen=for_codegen).audit
 end
 
 # ============================================================================
@@ -3757,8 +4052,12 @@ Checks:
 4. RCJulia conformance of statically consumed `@requires` predicates,
 5. Inherited-contract obligations.
 """
-function verify(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    m_top = try which(f, argtypes) catch; nothing end
+function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                world::UInt=Base.get_world_counter(),
+                for_codegen::Bool=false)
+    tt_full = Tuple{Core.Typeof(f), argtypes...}
+    matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
+    m_top = (matches !== nothing && length(matches) == 1) ? matches[1].method : nothing
     vstack = _get_verify_stack()
     pushed = false
     if m_top !== nothing && !(m_top in vstack)
@@ -3766,15 +4065,151 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple))
         pushed = true
     end
     try
-        return _verify_impl(f, argtypes)
+        return _verify_impl(f, argtypes; world=world, for_codegen=for_codegen)
     finally
         pushed && pop!(vstack)
     end
 end
 
-function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple))
+function _is_allowed_modifies_target(st::FactState, t, allowed_args::Set{AbstractTerm}, fresh_allocs::Set{Int})
+    t === nothing && return false
+    ct = _canon(st, t)
+    (ct in allowed_args) && return true
+    (ct isa SSATerm && ct.id in fresh_allocs) && return true
+    return false
+end
+
+# Verify that every reachable mutating statement in `ir` modifies ONLY arguments listed
+# in `own_meta.modifies` (or freshly allocated local arrays), and never assigns an unknown
+# external `:ref` into any modified array (preserving caller `!mightalias` invariants).
+function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState}, world::UInt;
+                          for_codegen::Bool=false)
+    own_meta.modifies === nothing && return true
     cmod = _contracts_mod()
-    aa = _audit_and_analyze(f, argtypes)
+    allowed_args = Set{AbstractTerm}(ArgTerm(own_meta.has_self_param ? k - 1 : k) for k in own_meta.modifies)
+
+    # Identify strictly fresh local allocations (`Core.memorynew` and `Vector`s constructed from them)
+    fresh_allocs = Set{Int}()
+    for idx in 1:length(ir.stmts)
+        stmt = ir.stmts.stmt[idx]
+        callee = _resolve_callee(stmt, ir)
+        args = _call_args(stmt)
+        if callee === Core.memorynew
+            push!(fresh_allocs, idx)
+        elseif callee === Core.memoryrefnew && !isempty(args) && args[1] isa SSAValue && (args[1].id in fresh_allocs)
+            push!(fresh_allocs, idx)
+        elseif Meta.isexpr(stmt, :new) && length(stmt.args) >= 2 &&
+               _is_array_or_memory_type(ir, SSAValue(idx)) &&
+               stmt.args[2] isa SSAValue && (stmt.args[2].id in fresh_allocs)
+            push!(fresh_allocs, idx)
+        end
+    end
+
+    vstack = _get_verify_stack()
+    for idx in 1:length(ir.stmts)
+        haskey(stmt_states, idx) || continue
+        st = stmt_states[idx]
+        eff_kind, info, _ = _classify_stmt_effect(ir, idx)
+        eff_kind === :pure && continue
+
+        if eff_kind === :element_write
+            target = info
+            stmt_w = ir.stmts.stmt[idx]
+            callee_w = _resolve_callee(stmt_w, ir)
+            args_w = _call_args(stmt_w)
+            if (callee_w === Core.memoryrefset! || callee_w === Core.memoryrefunset!) && !isempty(args_w)
+                rt_w = _val_to_term(args_w[1])
+                rinfo_w = rt_w === nothing ? nothing : get(st.memref_owner, _canon(st, rt_w), nothing)
+                target = (rinfo_w !== nothing && rinfo_w[2] == st.h_size) ? rinfo_w[1] : nothing
+            end
+            _is_allowed_modifies_target(st, target, allowed_args, fresh_allocs) || return false
+            continue
+        end
+
+        # `eff_kind === :havoc`: check allowlisted target-scoped mutations and `@modifies`-bounded callees
+        stmt = ir.stmts.stmt[idx]
+        callee = _resolve_callee(stmt, ir)
+        args = _call_args(stmt)
+
+        if callee === Core.setfield! && length(args) >= 3 && _is_vector_type(ir, args[1])
+            fld = args[2] isa QuoteNode ? args[2].value : args[2]
+            obj_t = _val_to_term(args[1])
+            if fld === :size && _is_allowed_modifies_target(st, obj_t, allowed_args, fresh_allocs)
+                continue
+            elseif fld === :ref && _is_allowed_modifies_target(st, obj_t, allowed_args, fresh_allocs) &&
+                   args[3] isa SSAValue && (args[3].id in fresh_allocs)
+                continue
+            end
+            return false
+        end
+
+        if Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
+            ci = stmt.args[1]::Core.CodeInstance
+            mi = get_ci_mi(ci)
+            mi.def isa Method || return false
+            cm = mi.def::Method
+            cmeta = cmod.contract_of(cm; world=world)
+            if for_codegen && cmeta !== nothing && !cmeta.is_axiom &&
+               Base.moduleroot(cmeta.mod) !== Base.moduleroot(cm.module)
+                cmeta = nothing
+            end
+            (cmeta !== nothing && !cmeta.is_law && cmeta.modifies !== nothing) || return false
+
+            raw_params = Base.unwrap_unionall(mi.specTypes).parameters
+            c_callee_argtypes = Tuple(raw_params[2:end])
+            c_arg_map = Dict{Int, AbstractTerm}()
+            if cmeta.has_self_param
+                c_pred_argtypes = Tuple(raw_params[1:end])
+                st_self = _val_to_term(stmt.args[2])
+                st_self !== nothing && (c_arg_map[2] = _canon(st, st_self))
+                for (ai, av) in enumerate(args)
+                    at = _val_to_term(av)
+                    at !== nothing && (c_arg_map[ai + 2] = _canon(st, at))
+                end
+            else
+                c_pred_argtypes = c_callee_argtypes
+                for (ai, av) in enumerate(args)
+                    at = _val_to_term(av)
+                    at !== nothing && (c_arg_map[ai + 1] = _canon(st, at))
+                end
+            end
+
+            if !isempty(cmeta.requires)
+                req_res = _check_callee_requires_at(st, cmeta, c_pred_argtypes, c_arg_map, idx, :unknown, 0; world=world)
+                req_res.all_proved || return false
+            end
+
+            mod_est = cmeta.is_axiom
+            if !mod_est && callee !== nothing && !(cm in vstack)
+                srep = verify(callee, c_callee_argtypes; world=world, for_codegen=for_codegen)
+                if srep.method === cm && _is_report_clean_for_callee(srep)
+                    for o in srep.obligations
+                        if o.kind === :modifies && o.status === :proved
+                            mod_est = true
+                            break
+                        end
+                    end
+                end
+            end
+            mod_est || return false
+
+            for k in cmeta.modifies
+                mt = get(c_arg_map, k, nothing)
+                _is_allowed_modifies_target(st, mt, allowed_args, fresh_allocs) || return false
+            end
+            continue
+        end
+
+        return false
+    end
+    return true
+end
+
+function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                      world::UInt=Base.get_world_counter(),
+                      for_codegen::Bool=false)
+    cmod = _contracts_mod()
+    aa = _audit_and_analyze(f, argtypes; world=world, for_codegen=for_codegen)
     audit = aa.audit
     analyses = aa.analyses
     obs = VerificationObligation[]
@@ -3844,7 +4279,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple))
                                                           "`@ensures $(cl.expr_str)` (stateful @old/@snapshot)", "", String[]))
                         continue
                     end
-                    sirs = try _get_ircode(sf, pred_base_argtypes; optimize_until="CC: COMPACT_1") catch; Any[] end
+                    sirs = try _get_ircode(sf, pred_base_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
                     if isempty(sirs) || !(sirs[1].first isa IRCode)
                         push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
                                                           "`@ensures $(cl.expr_str)` (stateful @old/@snapshot)", "", String[]))
@@ -3862,7 +4297,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple))
                     pf_argtypes = (ret_t, srt, pred_base_argtypes...)
                 end
 
-                pirs = try _get_ircode(pf, pf_argtypes; optimize_until="CC: COMPACT_1") catch; Any[] end
+                pirs = try _get_ircode(pf, pf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
                 if isempty(pirs) || !(pirs[1].first isa IRCode)
                     push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
                                                       "`@ensures $(cl.expr_str)` (predicate IR unavailable)", "", String[]))
@@ -3879,11 +4314,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple))
                 all_ret_ok = true
                 for (_, rval, rst) in ret_nodes
                     rt_term = _val_to_term(rval)
-                    if rt_term === nothing
-                        all_ret_ok = false
-                        break
-                    end
-                    crt = _canon(rst, rt_term)
+                    crt = rt_term === nothing ? nothing : _canon(rst, rt_term)
                     for cf in pres.sufficient
                         if !_proves_constraint(rst, cf, crt, ens_arg_map)
                             all_ret_ok = false
@@ -3896,10 +4327,21 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple))
                                                   "`@ensures $(cl.expr_str)`", "", String[]))
             end
         end
+
+        # 3. Verify own `@modifies` framing clause (for untrusted `@contract` / `@law`; `@axiom` is trusted)
+        if own_meta !== nothing && own_meta.modifies !== nothing
+            mod_ok = own_meta.is_axiom || _verify_modifies(ir, own_meta, stmt_states, world; for_codegen=for_codegen)
+            mod_desc = isempty(own_meta.modifies) ? "`@modifies ()`" :
+                "`@modifies " * join([_term_name(FactState(_arg_names_for_method(cur_m)),
+                                                 ArgTerm(own_meta.has_self_param ? k - 1 : k))
+                                      for k in own_meta.modifies], ", ") * "`"
+            push!(obs, VerificationObligation(:modifies, own_meta.is_axiom ? :trusted : (mod_ok ? :proved : :failed),
+                                              0, own_meta.file, own_meta.line, mod_desc, "", String[]))
+        end
     end
 
     if audit.method !== nothing
-        meta = cmod.contract_of(audit.method)
+        meta = cmod.contract_of(audit.method; world=world)
         if meta !== nothing
             req_argtypes = meta.has_self_param ? (Core.Typeof(f), argtypes...) : argtypes
             for cl in meta.requires
