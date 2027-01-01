@@ -1231,6 +1231,14 @@ JL_DLLEXPORT uint8_t jl_ir_flag_has_image_globalref(jl_string_t *data)
     return flags.bits.has_image_globalref;
 }
 
+// Whether compressed IR encodes the symbol `s` inline. Every other symbol it contains (the
+// name of a GlobalRef included) is stored among the roots of the method.
+JL_DLLEXPORT int jl_ir_symbol_inline(jl_sym_t *s)
+{
+    return jl_lookup_ser_tag((jl_value_t*)s) != HT_NOTFOUND ||
+           jl_lookup_common_symbol((jl_value_t*)s) != HT_NOTFOUND;
+}
+
 // create a compressed u16 value with range 0..3968, 3 bits exponent, 5 bits mantissa, implicit first digit, rounding up, full accuracy over 0..63
 JL_DLLEXPORT uint8_t jl_encode_inlining_cost(uint16_t inlining_cost)
 {

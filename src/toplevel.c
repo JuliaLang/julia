@@ -73,6 +73,185 @@ void jl_init_main_module(void)
     jl_set_initial_const(jl_main_module, jl_symbol("Core"), (jl_value_t*)jl_core_module, 0); // const Core.Main = Main
 }
 
+// An `__init__` runs once. When no code for it is valid in this world (typically its
+// package image's code failed edge verification, because a method loaded since the image
+// was compiled changed what one of its calls dispatches to), compiling it as usual means
+// inferring its whole static call graph again, branches that do not run included, and
+// generating code for all of that graph. Compile the initializer itself without inference
+// instead: its calls are then dynamic, and each callee that does run uses its own image code,
+// or is compiled (with inference) when it is called.
+
+// Whether `mi` is being compiled without inference (`MI_FLAG_NOINFER`), which `typeinf_ext`
+// (Compiler/src/typeinfer.jl) asks.
+JL_DLLEXPORT int jl_mi_noinfer(jl_method_instance_t *mi) JL_NOTSAFEPOINT
+{
+    return (jl_atomic_load_relaxed(&mi->flags) & MI_FLAG_NOINFER) != 0;
+}
+
+// Whether lowered code refers to `llvmcall` (`llvmcall`, `Base.llvmcall`, a constant bound to
+// it, ...): codegen compiles a call of it only with inferred argument types, and the runtime has
+// no fallback for it. Errs on the side of yes.
+static int is_llvmcall_ref(jl_value_t *v, jl_sym_t *llvmcall_sym) JL_CANSAFEPOINT
+{
+    if (jl_is_quotenode(v))
+        v = jl_quotenode_value(v);
+    if (v == (jl_value_t*)llvmcall_sym)
+        return 1;
+    if (jl_is_globalref(v)) {
+        if (jl_globalref_name(v) == llvmcall_sym)
+            return 1;
+        jl_binding_t *b = jl_get_module_binding(jl_globalref_mod(v), jl_globalref_name(v), 0);
+        v = b == NULL ? NULL : jl_get_latest_binding_value_if_const(b);
+    }
+    return v != NULL && jl_is_intrinsic(v) && jl_unbox_int32(v) == (int)llvmcall;
+}
+
+static int code_refers_to_llvmcall(jl_code_info_t *src) JL_CANSAFEPOINT
+{
+    jl_sym_t *llvmcall_sym = jl_symbol("llvmcall");
+    jl_array_t *body = src->code;
+    for (size_t i = 0; i < jl_array_nrows(body); i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(body, i);
+        if (jl_is_expr(stmt) && ((jl_expr_t*)stmt)->head == jl_assign_sym && jl_expr_nargs(stmt) == 2)
+            stmt = jl_exprarg(stmt, 1);
+        if (!jl_is_expr(stmt)) {
+            if (is_llvmcall_ref(stmt, llvmcall_sym))
+                return 1;
+            continue;
+        }
+        if (((jl_expr_t*)stmt)->head != jl_call_sym)
+            continue;
+        for (size_t j = 0; j < jl_expr_nargs(stmt); j++) {
+            if (is_llvmcall_ref(jl_exprarg(stmt, j), llvmcall_sym))
+                return 1;
+        }
+    }
+    return 0;
+}
+
+// Whether lowered code has a backward branch (a loop of its own).
+static int code_has_backward_branch(jl_code_info_t *src) JL_NOTSAFEPOINT
+{
+    jl_array_t *body = src->code;
+    for (size_t i = 0; i < jl_array_nrows(body); i++) {
+        jl_value_t *stmt = jl_array_ptr_ref(body, i);
+        intptr_t dest; // a statement number, from 1; 0 is no destination
+        if (jl_is_gotonode(stmt))
+            dest = jl_gotonode_label(stmt);
+        else if (jl_is_gotoifnot(stmt))
+            dest = jl_gotoifnot_label(stmt);
+        else if (jl_is_enternode(stmt))
+            dest = jl_enternode_catch_dest(stmt);
+        else
+            continue;
+        if (dest > 0 && (size_t)dest <= i + 1)
+            return 1;
+    }
+    return 0;
+}
+
+// Whether the method `def` may be compiled without inference: its lowered code does not refer to
+// `llvmcall` and has no loop, whose work would run slowly uninferred (an arithmetic loop runs
+// about 85 times slower). No when its lowered code is not available.
+static int method_noinfer_ok(jl_method_t *def) JL_CANSAFEPOINT
+{
+    jl_value_t *source = def->source;
+    if (!jl_is_code_info(source) && !jl_is_string(source))
+        return 0;
+    jl_code_info_t *src = jl_is_code_info(source) ? (jl_code_info_t*)source
+                                                   : jl_uncompress_ir(def, NULL, source);
+    JL_GC_PUSH1(&src);
+    int ret = !code_refers_to_llvmcall(src) && !code_has_backward_branch(src);
+    JL_GC_POP();
+    return ret;
+}
+
+// How much inferring the initializer again would redo: the code instances in the static call
+// graph of its stale code that are not valid in `world` either (their image code failed
+// verification, or a method insertion invalidated them), counted up to `limit`. Only reads.
+static size_t count_stale_callees(jl_method_instance_t *mi, size_t world, size_t limit) JL_NOTSAFEPOINT
+{
+    arraylist_t stack, seen;
+    arraylist_new(&stack, 0);
+    arraylist_new(&seen, 0);
+    for (jl_code_instance_t *ci = jl_atomic_load_relaxed(&mi->cache); ci != NULL;
+            ci = jl_atomic_load_relaxed(&ci->next)) {
+        if (jl_atomic_load_relaxed(&ci->max_world) < world)
+            arraylist_push(&stack, ci);
+    }
+    size_t n = 0;
+    while (stack.len > 0 && n < limit) {
+        jl_code_instance_t *ci = (jl_code_instance_t*)arraylist_pop(&stack);
+        jl_svec_t *edges = jl_atomic_load_relaxed(&ci->edges);
+        if (edges == NULL || !jl_is_svec(edges))
+            continue;
+        for (size_t i = 0; i < jl_svec_len(edges) && n < limit; i++) {
+            jl_value_t *e = jl_svecref(edges, i);
+            if (e == NULL || !jl_is_code_instance(e))
+                continue;
+            jl_code_instance_t *callee = (jl_code_instance_t*)e;
+            if (jl_atomic_load_relaxed(&callee->max_world) >= world)
+                continue;
+            int dup = 0;
+            for (size_t k = 0; k < seen.len; k++) {
+                if (seen.items[k] == (void*)callee) {
+                    dup = 1;
+                    break;
+                }
+            }
+            if (dup)
+                continue;
+            arraylist_push(&seen, callee);
+            arraylist_push(&stack, callee);
+            n++;
+        }
+    }
+    arraylist_free(&stack);
+    arraylist_free(&seen);
+    return n;
+}
+
+// Below this many stale callees, inferring the initializer again is cheap, and compiling it
+// without inference would only risk running work of its own uninferred.
+#define INIT_NOINFER_MIN_STALE_CALLEES 16
+
+static void jl_compile_initializer_noinfer(jl_module_t *m, jl_value_t *f, size_t world) JL_CANSAFEPOINT
+{
+    if (jl_options.compile_enabled != JL_OPTIONS_COMPILE_DEFAULT || jl_generating_output())
+        return;
+    jl_method_instance_t *mi = jl_method_lookup(&f, 1, world);
+    if (mi == NULL || !jl_is_method(mi->def.method) || jl_method_compiled(mi, world))
+        return;
+    // `typeinf_ext` compiles an instance with this flag without inference, as it does the
+    // methods of a module whose `infer` flag is off; the flag is set only while this one
+    // instance is compiled, so that inference elsewhere (other threads included) is not
+    // affected. Only for an initializer defined in the module it initializes, and only where
+    // there is code for it that is not valid any more (an image's code that failed
+    // verification or was invalidated) and inferring that again would redo much (many of its
+    // callees are not valid either): an initializer that was never compiled, such as that of a
+    // module defined at run time, or whose stale code would infer again cheaply, may do any
+    // amount of work of its own, and is compiled as usual. So is one whose own body has a loop.
+    jl_module_t *mod = mi->def.method->module;
+    if (mod != m || jl_atomic_load_relaxed(&mi->cache) == NULL)
+        return;
+    JL_GC_PUSH1(&mi);
+    if (count_stale_callees(mi, world, INIT_NOINFER_MIN_STALE_CALLEES) < INIT_NOINFER_MIN_STALE_CALLEES ||
+            !method_noinfer_ok(mi->def.method)) {
+        JL_GC_POP();
+        return;
+    }
+    jl_atomic_fetch_or(&mi->flags, MI_FLAG_NOINFER);
+    JL_TRY {
+        jl_compile_method_internal(mi, world);
+    }
+    JL_CATCH {
+        jl_atomic_fetch_and(&mi->flags, (uint8_t)~MI_FLAG_NOINFER);
+        jl_rethrow();
+    }
+    jl_atomic_fetch_and(&mi->flags, (uint8_t)~MI_FLAG_NOINFER);
+    JL_GC_POP();
+}
+
 void jl_module_run_initializer(jl_module_t *m)
 {
     JL_TIMING(INIT_MODULE, INIT_MODULE);
@@ -84,6 +263,7 @@ void jl_module_run_initializer(jl_module_t *m)
         jl_value_t *f = jl_get_global_value(m, jl_symbol("__init__"), ct->world_age);
         if (f != NULL) {
             JL_GC_PUSH1(&f);
+            jl_compile_initializer_noinfer(m, f, ct->world_age);
             jl_apply(&f, 1);
             JL_GC_POP();
         }

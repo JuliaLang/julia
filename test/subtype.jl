@@ -3957,3 +3957,21 @@ let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test !unequal(Type{NTuple{N,Int} where N}, Type{Tuple{Vararg{Int}}})
     @test Type{NTuple{N,Int} where N} == Type{Tuple{Vararg{Int}}}
 end
+
+# `obviously_disjoint`: the `Vararg` element of one tuple against the fixed parameters of the
+# other, and a typevar whose bound is a union against a type unrelated to every member
+struct Unset_obviously_disjoint end
+abstract type Map_obviously_disjoint{T} end
+let U = Union{AbstractVector{T}, AbstractMatrix{T}} where T
+    @test typeintersect(Tuple{Int, Vararg{String}}, Tuple{Int, String, Int}) === Union{}
+    @test typeintersect(Tuple{Int}, Tuple{Int, Int, Vararg{Int}}) === Union{}
+    @test typeintersect(Tuple{Vararg{Vector{Int}}}, Tuple{U, U, U, U, U, U, U, Map_obviously_disjoint, Vararg{U}}) === Union{}
+    @test typeintersect(Tuple{Int, Vararg{String}}, Tuple{Int, String, String}) == Tuple{Int, String, String}
+end
+let A = Tuple{Type{T} where Int<:T<:Union{Int128, Int16, Int32, Int64, Int8, UInt128, UInt16, UInt32, UInt64, UInt8}, Int},
+    B = Tuple{Type{Union{Unset_obviously_disjoint, T}}, Any} where T
+    @test typeintersect(A, B) === Union{}
+    @test typeintersect(B, A) === Union{}
+end
+@test typeintersect(Ref{T} where T<:Union{Int, String}, Ref{Vector{S}} where S) === Union{}
+@test typeintersect(Ref{T} where T<:Union{Int, AbstractVector}, Ref{Vector{S}} where S) == (Ref{Vector{S}} where S)
