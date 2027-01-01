@@ -326,7 +326,7 @@ function _comprehension_result(result::AbstractArray, @nospecialize(ET))
         return eltype(result) === T ? result : similar(result, T)
     end
     isconcretetype(ET) && return result
-    T = _comprehension_widened_eltype(result, typeof(first(result)), firstindex(result) + 1)
+    T = _comprehension_widened_eltype(result, typeof(first(result)), firstindex(result))
     return eltype(result) === T ? result : copyto!(similar(result, T), result)
 end
 
@@ -335,7 +335,8 @@ end
 function _comprehension_widened_eltype(result::AbstractArray, ::Type{T}, i::Int) where T
     for j in i:lastindex(result)
         el = @inbounds result[j]
-        el isa T || return _comprehension_widened_eltype(result, Base.promote_typejoin(T, typeof(el)), j + 1)
+        # Restart at `j`, because `j + 1` can overflow.
+        el isa T || return _comprehension_widened_eltype(result, Base.promote_typejoin(T, typeof(el)), j)
     end
     return T
 end

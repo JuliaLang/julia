@@ -467,7 +467,8 @@ end
 end
 
 function _is_scalar_reinterpret_applicable(T, S)
-    isprimitivetype(S) && isprimitivetype(T) && Core.bitsizeof(T) === Core.bitsizeof(S)
+    # a `Bool` is reinterpreted as the byte that it is stored in
+    isprimitivetype(S) && isprimitivetype(T) && cld(Core.bitsizeof(T), 8) === cld(Core.bitsizeof(S), 8)
 end
 
 @propagate_inbounds function _getindex_ra(a::NonReshapedReinterpretArray{T,N,S}, i1::Int, tailinds::TT) where {T,N,S,TT}
@@ -830,7 +831,8 @@ end
 
 @assume_effects :foldable function has_bit_padding(::Type{T}) where T
     if isprimitivetype(T)
-        return Core.bitsizeof(T) % 8 != 0
+        # the unused bits of a `Bool` are not padding
+        return datatype_haspadding(T) && Core.bitsizeof(T) % 8 != 0
     end
     T isa Union && return any(has_bit_padding, uniontypes(T))
     for i in 1:fieldcount(T)
@@ -892,13 +894,13 @@ end
     inpackedsize == outpackedsize ||
         throw(ArgumentError(LazyString("Packed sizes of types ", Out, " and ", In,
             " do not match; got ", outpackedsize, " and ", inpackedsize, ", respectively.")))
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     if (ispacked(In) && ispacked(Out)) || struct_subpadding(Out, In)
         # if packed the same, just copy
         GC.@preserve in out begin
-            ptr_in = unsafe_convert(Ptr{In}, in)
-            ptr_out = unsafe_convert(Ptr{Out}, out)
+            ptr_in = pointer_from_objref(in)
+            ptr_out = pointer_from_objref(out)
             memcpy(ptr_out, ptr_in, sizeof(Out))
         end
         return out[]
@@ -912,20 +914,20 @@ end
 # to compile to a noop. Therefore, we don't forcibly inline it.
 function _reinterpret_padding(::Type{Out}, x::In) where {Out, In}
     inpackedsize = packedsize(In)
-    in = Ref{In}(x)
-    out = Ref{Out}()
+    in = RefValue{In}(x)
+    out = RefValue{Out}()
     GC.@preserve in out begin
-        ptr_in = unsafe_convert(Ptr{In}, in)
-        ptr_out = unsafe_convert(Ptr{Out}, out)
+        ptr_in = bitcast(Ptr{In}, pointer_from_objref(in))
+        ptr_out = bitcast(Ptr{Out}, pointer_from_objref(out))
 
         if fieldcount(In) > 0 && ispacked(Out)
             _copytopacked!(ptr_out, ptr_in)
         elseif fieldcount(Out) > 0 && ispacked(In)
             _copyfrompacked!(ptr_out, ptr_in)
         else
-            packed = Ref{NTuple{inpackedsize, UInt8}}()
+            packed = RefValue{NTuple{inpackedsize, UInt8}}()
             GC.@preserve packed begin
-                ptr_packed = unsafe_convert(Ptr{NTuple{inpackedsize, UInt8}}, packed)
+                ptr_packed = bitcast(Ptr{NTuple{inpackedsize, UInt8}}, pointer_from_objref(packed))
                 _copytopacked!(ptr_packed, ptr_in)
                 _copyfrompacked!(ptr_out, ptr_packed)
             end

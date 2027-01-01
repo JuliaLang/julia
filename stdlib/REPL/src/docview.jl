@@ -998,7 +998,7 @@ stripmd(x::Markdown.Table) =
     join([join(map(stripmd, r), " ") for r in x.rows], " ")
 
 apropos(string) = apropos(stdout, string)
-apropos(io::IO, string) = apropos(io, Regex("\\Q$string", "i"))
+apropos(io::IO, string) = apropos(io, r""i * "$string")
 
 function apropos(io::IO, needle::Regex)
     for mod in modules

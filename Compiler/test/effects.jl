@@ -2026,3 +2026,13 @@ relocatable_ptr(m) = m.ptr
 @test !any(get_code(c -> getfield(c ? relocatable_refs[1] : relocatable_refs[2], :ptr_or_offset), (Bool,))) do x
     x isa PhiNode && any(v -> v isa Ptr, x.values)
 end
+
+# a condition that is only a `Bool` the first time around the loop
+function condition_changes_type(k)
+    x = true
+    for _ in 1:k
+        x ? nothing : nothing
+        x = 1
+    end
+end
+@test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))

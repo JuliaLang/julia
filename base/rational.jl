@@ -613,7 +613,7 @@ round(x::Rational, r::RoundingMode=RoundNearest) = round(typeof(x), x, r)
 
 function round(::Type{T}, x::Rational{Tr}, r::RoundingMode=RoundNearest) where {T,Tr}
     if iszero(denominator(x)) && !(T <: Integer)
-        return convert(T, copysign(unsafe_rational(one(Tr), zero(Tr)), numerator(x)))
+        return convert(T, x)
     end
     _round_convert(T, div(numerator(x), denominator(x), r), x, r)
 end

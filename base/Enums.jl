@@ -215,9 +215,11 @@ macro enum(T::Union{Symbol,Expr}, syms...)
         end
         i += oneunit(i)
     end
+    # With one bit, an enum of `Bool`s would have padding, unlike a `Bool`
+    nbits = basetype === Bool ? 8 : Core.bitsizeof(basetype)
     blk = quote
         # enum definition
-        Base.@__doc__(primitive type $(esc(typename)) <: Enum{$(basetype)} $(Core.bitsizeof(basetype)) end)
+        Base.@__doc__(primitive type $(esc(typename)) <: Enum{$(basetype)} $(nbits) end)
         function $(esc(typename))(x::Integer)
             $(membershiptest(:x, values)) || enum_argument_error($(Expr(:quote, typename)), x)
             return bitcast($(esc(typename)), convert($(basetype), x))

@@ -32,62 +32,47 @@ endif
 
 LIBSSH2_SRC_PATH := $(SRCCACHE)/$(LIBSSH2_SRC_DIR)
 
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-7598-256d04b60d80bf1190e96b0ad1e91b2174d744b1.patch-applied: $(LIBSSH2_SRC_PATH)/source-extracted
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-7598-256d04b60d80bf1190e96b0ad1e91b2174d744b1.patch
-	echo 1 > $@
+# Applied in this order, the same patches as in LibSSH2_jll
+LIBSSH2_PATCHES := \
+	libssh2-CVE-2026-7598-256d04b60d80bf1190e96b0ad1e91b2174d744b1.patch \
+	libssh2-CVE-2025-15661.patch \
+	libssh2-CVE-2026-55199.patch \
+	libssh2-CVE-2026-55200.patch \
+	libssh2-CVE-2026-58050-3449752.patch \
+	libssh2-CVE-2026-58051-a9758da.patch \
+	libssh2-unconst-backport.patch \
+	libssh2-CVE-2026-66032.patch \
+	libssh2-CVE-2026-66033.patch \
+	libssh2-CVE-2026-66034.patch \
+	libssh2-CVE-2026-66035.patch \
+	libssh2-upstream-01-kex-null-exchange-keys-22bba2ef.patch \
+	libssh2-upstream-02-extended-data-use-after-free-bf7fa4c1.patch \
+	libssh2-upstream-03-zero-packet-size-b5c37a91.patch \
+	libssh2-upstream-04-sftp-unexpected-eof-9438f90a.patch \
+	libssh2-upstream-05-crypt-error-code-2877fa64.patch \
+	libssh2-upstream-06-chacha20-short-packet-15257c08.patch \
+	libssh2-upstream-07-etm-padding-18c3a345.patch \
+	libssh2-upstream-08-etm-packet-length-70864b47.patch \
+	libssh2-upstream-09-sftp-symlink-status-4ed26f57.patch \
+	libssh2-upstream-10-server-sig-algs-overflow-b671ac9b.patch \
+	libssh2-upstream-11-rekey-method-change-5a3462b1.patch \
+	libssh2-upstream-12-base64-decode-overflow-8cad398b.patch \
+	libssh2-upstream-13-stale-key-method-3209951d.patch \
+	libssh2-upstream-14-sftp-mkdir-double-free-b9254798.patch \
+	libssh2-upstream-15-agent-disconnect-loop-d0a0210b.patch \
+	libssh2-upstream-16-openssh-key-double-free-2fb5803c.patch \
+	libssh2-yggdrasil-rekey-block-size.patch
 
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2025-15661.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-7598-256d04b60d80bf1190e96b0ad1e91b2174d744b1.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2025-15661.patch
-	echo 1 > $@
+LIBSSH2_PATCH_PREV := $(LIBSSH2_SRC_PATH)/source-extracted
+define LIBSSH2_PATCH
+$$(LIBSSH2_SRC_PATH)/$1-applied: $$(LIBSSH2_PATCH_PREV)
+	cd $$(LIBSSH2_SRC_PATH) && patch -p1 -f < $$(SRCDIR)/patches/$1
+	echo 1 > $$@
+LIBSSH2_PATCH_PREV := $$(LIBSSH2_SRC_PATH)/$1-applied
+endef
+$(foreach p,$(LIBSSH2_PATCHES),$(eval $(call LIBSSH2_PATCH,$p)))
 
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-55199.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2025-15661.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-55199.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-55200.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-55199.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-55200.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-58050-3449752.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-55200.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-58050-3449752.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-58051-a9758da.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-58050-3449752.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-58051-a9758da.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-unconst-backport.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-58051-a9758da.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-unconst-backport.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66032.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-unconst-backport.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-66032.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66033.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66032.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-66033.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66034.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66033.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-66034.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66035.patch-applied: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66034.patch-applied
-	cd $(dir $@) && \
-		patch -p1 -f < $(SRCDIR)/patches/libssh2-CVE-2026-66035.patch
-	echo 1 > $@
-
-$(LIBSSH2_SRC_PATH)/source-patched: $(LIBSSH2_SRC_PATH)/libssh2-CVE-2026-66035.patch-applied
+$(LIBSSH2_SRC_PATH)/source-patched: $(LIBSSH2_PATCH_PREV)
 	echo 1 > $@
 
 $(BUILDDIR)/$(LIBSSH2_SRC_DIR)/build-configured: $(LIBSSH2_SRC_PATH)/source-patched

@@ -1413,7 +1413,7 @@ static const auto jldlsym_func = new JuliaFunction<>{
 static const auto jllazydlsym_func = new JuliaFunction<>{
     XSTR(jl_lazy_load_and_lookup),
     [](LLVMContext &C) { return FunctionType::get(getPointerTy(C),
-            {JuliaType::get_prjlvalue_ty(C), JuliaType::get_prjlvalue_ty(C)}, false); },
+            {JuliaType::get_prjlvalue_ty(C), JuliaType::get_prjlvalue_ty(C), getPointerTy(C)}, false); },
     nullptr,
 };
 static const auto jltypeassert_func = new JuliaFunction<>{
@@ -1612,10 +1612,14 @@ static const auto pointer_from_objref_func = new JuliaFunction<>{
 static const auto gc_loaded_func = new JuliaFunction<>{
     "julia.gc_loaded",
     // # memory(none) nosync nounwind speculatable willreturn norecurse
-    // declare nonnull noundef ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture nonnull noundef readnone, ptr nonnull noundef readnone)
+    // declare nonnull ptr(Loaded) @"julia.gc_loaded"(ptr(Tracked) nocapture readnone, ptr nonnull readnone)
     //  top:
     //   %metadata GC base pointer is ptr(Tracked)
     //   ret addrspacecast ptr to ptr(Loaded)
+    // LLVM may run this call where the program doesn't access the data, e.g. in front of the null
+    // check of the object. The object can be null and the data pointer undefined there, so nothing
+    // here can be `noundef`. `nonnull` alone allows LLVM to use another value instead of null. That
+    // is fine for the data pointer, but the object is also a GC root, which LLVM doesn't know.
     [](LLVMContext &C) { return FunctionType::get(PointerType::get(C, AddressSpace::Loaded),
             {JuliaType::get_prjlvalue_ty(C), getPointerTy(C)}, false); },
     [](LLVMContext &C) {
@@ -1628,10 +1632,9 @@ static const auto gc_loaded_func = new JuliaFunction<>{
         FnAttrs.addMemoryAttr(MemoryEffects::none());
         AttrBuilder RetAttrs(C);
         RetAttrs.addAttribute(Attribute::NonNull);
-        RetAttrs.addAttribute(Attribute::NoUndef);
         return AttributeList::get(C, AttributeSet::get(C,FnAttrs), AttributeSet::get(C,RetAttrs),
-                { Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone}, {NoCaptureAttr(C)}),
-                  Attributes(C, {Attribute::NonNull, Attribute::NoUndef, Attribute::ReadNone}) });
+                { Attributes(C, {Attribute::ReadNone}, {NoCaptureAttr(C)}),
+                  Attributes(C, {Attribute::NonNull, Attribute::ReadNone}) });
                   },
 };
 
@@ -2678,11 +2681,11 @@ static bool valid_as_globalinit(const Value *v) {
     return isa<Constant>(v);
 }
 
-static Type *zext_struct_type(Type *T);
+static Type *zext_struct_type(jl_codectx_t &ctx, Type *T);
+static Type *c_storage_type(Type *T);
 static Value *zext_struct(jl_codectx_t &ctx, Value *V);
 static Value *zext_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2);
 static Value *trunc_struct_helper(jl_codectx_t &ctx, Value *V, Type *T2);
-static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt);
 
 // TODO: in the future, assume all callers will handle the interior pointers separately, and have
 // have zext_struct strip them out, so we aren't saving those to the stack here causing shadow stores
@@ -2690,7 +2693,7 @@ static Type *julia_memory_access_type(Type *register_type, jl_value_t *jt);
 static inline jl_cgval_t value_to_pointer(jl_codectx_t &ctx, Value *v, jl_value_t *typ, Value *tindex) JL_CANSAFEPOINT
 {
     Value *loc;
-    v = zext_struct_helper(ctx, v, julia_memory_access_type(v->getType(), typ));
+    v = zext_struct(ctx, v);
     Align align(julia_alignment(typ));
     // A write-once copy of the value, so it keeps the type's access tag and the
     // `immutdata` region the value has anywhere else.
@@ -3548,7 +3551,7 @@ static jl_value_t *binding_const_world1(jl_binding_t *bnd) JL_CANSAFEPOINT
 
 // try to statically evaluate, NULL if not possible. note that this may allocate, and as
 // such the resulting value should not be embedded directly in the generated code.
-static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOINT
+static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex, ssize_t max_idx = SSIZE_MAX) JL_CANSAFEPOINT
 {
     if (jl_is_binding_partition(ex)) {
         jl_binding_partition_t *bpart = (jl_binding_partition_t*)ex;
@@ -3571,7 +3574,13 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
         ssize_t idx = ((jl_ssavalue_t*)ex)->id - 1;
         assert(idx >= 0);
         if (ctx.ssavalue_assigned[idx]) {
-            return ctx.SAvalues[idx].constant;
+            if (ctx.SAvalues[idx].constant)
+                return ctx.SAvalues[idx].constant;
+            if (idx < max_idx) {
+                jl_value_t *def = jl_array_ptr_ref((jl_array_t*)ctx.source->code, idx);
+                if (jl_is_expr(def))
+                    return static_eval(ctx, def, idx);
+            }
         }
         return NULL;
     }
@@ -3592,16 +3601,16 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
     if (jl_is_expr(ex)) {
         jl_expr_t *e = (jl_expr_t*)ex;
         if (e->head == jl_call_sym) {
-            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0));
+            jl_value_t *f = static_eval(ctx, jl_exprarg(e, 0), max_idx);
             if (f) {
                 if (jl_array_dim0(e->args) == 3 && (f == BUILTIN(getfield) || f == BUILTIN(getglobal))) {
-                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1));
+                    m = (jl_module_t*)static_eval(ctx, jl_exprarg(e, 1), max_idx);
                     // Check the tag before evaluating `s` so that a value of random
                     // type won't be corrupted.
                     if (!m || !jl_is_module(m))
                         return NULL;
                     // Assumes that the module is rooted somewhere.
-                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2));
+                    s = (jl_sym_t*)static_eval(ctx, jl_exprarg(e, 2), max_idx);
                     if (s && jl_is_symbol(s)) {
                         jl_binding_t *bnd = jl_get_module_binding(m, s, 1);
                         jl_value_t *v = binding_const_world1(bnd);
@@ -3618,7 +3627,7 @@ static jl_value_t *static_eval(jl_codectx_t &ctx, jl_value_t *ex) JL_CANSAFEPOIN
                     JL_GC_PUSHARGS(v, n+1);
                     v[0] = f;
                     for (i = 0; i < n; i++) {
-                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1));
+                        v[i+1] = static_eval(ctx, jl_exprarg(e, i+1), max_idx);
                         if (v[i+1] == NULL) {
                             JL_GC_POP();
                             return NULL;
@@ -3714,12 +3723,14 @@ static void mark_volatile_vars(jl_array_t *stmts, SmallVectorImpl<jl_varinfo_t> 
         if (bbstarts.count(j + 1))
             assigned_in_block.reset();
         jl_value_t *stmt = jl_array_ptr_ref(stmts, j);
+        int assigned = -1;
         if (jl_is_expr(stmt)) {
             jl_expr_t *e = (jl_expr_t*)stmt;
             if (e->head == jl_assign_sym) {
                 jl_value_t *l = jl_exprarg(e, 0);
                 if (jl_is_slotnumber(l)) {
-                    assigned_in_block.set(jl_slot_number(l)-1);
+                    assigned = jl_slot_number(l)-1;
+                    stmt = jl_exprarg(e, 1); // may still use the old value of the slot
                 }
             }
         }
@@ -3729,6 +3740,8 @@ static void mark_volatile_vars(jl_array_t *stmts, SmallVectorImpl<jl_varinfo_t> 
                 vi.isVolatile = true;
             }
         }
+        if (assigned != -1)
+            assigned_in_block.set(assigned);
     }
 }
 
@@ -6546,7 +6559,7 @@ static jl_cgval_t emit_varinfo(jl_codectx_t &ctx, jl_varinfo_t &vi, jl_sym_t *va
                 setName(ctx.emission_context, ssaslot, varslot->getName() + StringRef(".ssa"));
                 ssaslot->insertAfter(varslot);
                 if (vi.isVolatile) {
-                    Value *unbox = ctx.builder.CreateAlignedLoad(zext_struct_type(ssaslot->getAllocatedType()), varslot, varslot->getAlign(), true);
+                    Value *unbox = ctx.builder.CreateAlignedLoad(zext_struct_type(ctx, ssaslot->getAllocatedType()), varslot, varslot->getAlign(), true);
                     stack_ai.decorateInst(ctx.builder.CreateAlignedStore(unbox, ssaslot, ssaslot->getAlign()));
                 }
                 else {
@@ -6824,6 +6837,12 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
                 slot = update_julia_type(ctx, slot, declType);
             }
         }
+    }
+    if (ctx.ssavalue_usecount[ssaidx_0based] != 1) {
+        // Some statements only pass on another ssavalue, e.g. a PiNode, `ifelse` or `setfield!`. That value can be
+        // promotable because it has one use, but the memory must not be promoted for each use of this one.
+        slot.promotion_point = nullptr;
+        slot.promotion_ssa = -1;
     }
     ctx.SAvalues[ssaidx_0based] = slot; // now SAvalues[ssaidx_0based] contains the SAvalue
     ctx.ssavalue_assigned[ssaidx_0based] = true;
@@ -8412,7 +8431,7 @@ static Function *gen_cfun_wrapper(
                 }
                 else {
                     // make no alignment assumption about pointer from C
-                    val = ctx.builder.CreateAlignedLoad(zext_struct_type(T), val, Align(1));
+                    val = ctx.builder.CreateAlignedLoad(c_storage_type(T), val, Align(1));
                     inputarg = mark_julia_type(ctx, trunc_struct_helper(ctx, val, T), false, jargty);
                 }
             }
@@ -8473,7 +8492,7 @@ static Function *gen_cfun_wrapper(
                 assert(jl_is_datatype(jargty));
                 if (sig.byRefList[i]) {
                     // unknown alignment from C
-                    val = ctx.builder.CreateAlignedLoad(zext_struct_type(sig.fargt[i]), val, Align(1));
+                    val = ctx.builder.CreateAlignedLoad(c_storage_type(sig.fargt[i]), val, Align(1));
                     val = trunc_struct_helper(ctx, val, sig.fargt[i]);
                 }
                 else {
@@ -8538,7 +8557,7 @@ static Function *gen_cfun_wrapper(
         Value *v = emit_unbox(ctx, sig.lrt, retval);
         r = llvm_type_rewrite(ctx, v, prt, issigned);
         if (sig.sret) {
-            ctx.builder.CreateStore(zext_struct(ctx, r), sretPtr);
+            ctx.builder.CreateStore(zext_struct_helper(ctx, r, c_storage_type(r->getType())), sretPtr);
             r = NULL;
         }
     }
@@ -10448,7 +10467,7 @@ static jl_llvm_functions_t
                 }
                 else if (retvalinfo.V) {
                     Align align(returninfo.union_align);
-                    Value *unboxed = zext_struct_helper(ctx, retvalinfo.V, julia_memory_access_type(retvalinfo.V->getType(), jlrettype));
+                    Value *unboxed = zext_struct(ctx, retvalinfo.V);
                     sret_ai.decorateInst(ctx.builder.CreateAlignedStore(unboxed, sret, align));
                     assert(retvalinfo.TIndex == NULL && "unreachable"); // unimplemented representation
                 }
@@ -11122,12 +11141,12 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
     if (!out.llvmcall_modules.empty()) {
         auto &M = out.get_module();
         Linker L{M};
-        for (auto &Mod : out.llvmcall_modules) {
+        for (auto &Entry : out.llvmcall_modules) {
             SmallVector<std::string, 1> Exports;
-            for (const auto &F : Mod->functions())
+            for (const auto &F : Entry.M->functions())
                 if (!F.isDeclaration())
                     Exports.push_back(F.getName().str());
-            bool error = L.linkInModule(std::move(Mod));
+            bool error = L.linkInModule(std::move(Entry.M));
             assert(!error && "linking llvmcall modules failed");
             (void)error;
             // local definitions may be gone (the linker drops those that nothing
@@ -11135,7 +11154,18 @@ void emit_llvmcall_modules(jl_codegen_output_t &out)
             for (auto FN : Exports)
                 if (Function *F = M.getFunction(FN))
                     F->setLinkage(GlobalVariable::InternalLinkage);
+            for (size_t i = 0; i < Entry.globals.size(); ++i) {
+                if (!Entry.globals[i])
+                    continue;
+                GlobalVariable *GV = M.getNamedGlobal("llvmcall_jl_global_" + std::to_string(i));
+                if (!GV)
+                    continue;
+                Constant *Slot = cast<Constant>((Value *)Entry.globals[i]);
+                GV->replaceAllUsesWith(Slot);
+                GV->eraseFromParent();
+            }
         }
+        out.llvmcall_modules.clear();
     }
 }
 

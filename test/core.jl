@@ -2536,7 +2536,7 @@ for x in xs5165
 end
 
 # issue #31486
-f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.bitcast(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
+f31486(x::Bool, y::Bool, z::Bool) = Core.Intrinsics.zext_int(UInt8, Core.Intrinsics.add_int(x, Core.Intrinsics.add_int(y, z)))
 @test f31486(false, false, true) == 0x01
 @test f31486(false, true, true) == 0x00
 @test f31486(true, true, true) == 0x01
@@ -7001,6 +7001,10 @@ let
         @test m == a
         @test m isa Memory{Int}
     end
+    # The data pointer of an empty `Memory` can be null
+    m = unsafe_wrap(Memory{Int}, Ptr{Int}(C_NULL), 0)
+    @test (m -> pointer(m) == C_NULL)(m)
+    @test (m -> pointer(memoryref(m)) == C_NULL)(m)
 end
 
 # copyto!
@@ -9960,4 +9964,12 @@ end
     # again, now from the filled caches
     @test all(i -> Base.invokelatest(OrderedDictGrowth.f, Ts[i]()) == i, eachindex(Ts))
     @test all(i -> Base.invokelatest(OrderedDictGrowth.g, Ts[i]()) === Ts[i], eachindex(Ts))
+end
+
+# inferring a top-level expression must not change its source, which may run again
+let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
+    src = thk.args[1]::Core.CodeInfo
+    @test Core.eval(@__MODULE__, thk) == 6
+    @test src.ssavaluetypes isa Int
+    @test Core.eval(@__MODULE__, thk) == 6
 end

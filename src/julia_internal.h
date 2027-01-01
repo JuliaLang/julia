@@ -402,6 +402,18 @@ STATIC_INLINE uint32_t jl_int32hash_fast(uint32_t a)
 }
 
 
+// Zero the unused bits of a primitive value, which go up to its `sizeof`
+STATIC_INLINE void clear_unused_bits(char *data, jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    if (dt->layout->flags.unused_bits) {
+        size_t nbits = jl_datatype_nbits(dt);
+        size_t nb = nbits / 8; // whole bytes of the value
+        if (nbits % 8)
+            ((uint8_t*)data)[nb++] &= 0xff >> (8 - nbits % 8);
+        memset(data + nb, 0, jl_datatype_size(dt) - nb);
+    }
+}
+
 static inline void memassign_safe(int hasptr, char *dst, const jl_value_t *src, size_t nb) JL_NOTSAFEPOINT
 {
     assert(nb == jl_datatype_size(jl_typeof(src)));
@@ -2043,7 +2055,7 @@ JL_DLLEXPORT void *jl_get_library_(const char *f_lib, int throw_err) JL_CANSAFEP
 JL_DLLEXPORT void *jl_find_dynamic_library_by_addr(void *symbol, int throw_err, int close) JL_NOTSAFEPOINT;
 #define jl_get_library(f_lib) jl_get_library_(f_lib, 1)
 JL_DLLEXPORT void *jl_load_and_lookup(const char *f_lib, const char *f_name, _Atomic(void*) *hnd) JL_CANSAFEPOINT;
-JL_DLLEXPORT void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name) JL_CANSAFEPOINT;
+JL_DLLEXPORT void *jl_lazy_load_and_lookup(jl_value_t *lib_val, jl_value_t *f_name, void *native) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_get_cfunction_trampoline(
     jl_value_t *fobj, jl_datatype_t *result, htable_t *cache, jl_svec_t *fill,
     void *(*init_trampoline)(void *tramp, void **nval),
@@ -2066,6 +2078,13 @@ JL_DLLEXPORT unsigned jl_intrinsic_nargs(int f) JL_NOTSAFEPOINT;
 STATIC_INLINE int is_valid_intrinsic_elptr(jl_value_t *ety)
 {
     return ety == (jl_value_t*)jl_any_type || (jl_is_concrete_type(ety) && !jl_is_layout_opaque(((jl_datatype_t*)ety)->layout) && !jl_is_array_type(ety));
+}
+// `bitcast` needs types of the same width. Only a `Bool`, which has one bit, can also be cast
+// from and to types of 8 bits, since it is stored in a byte.
+STATIC_INLINE int jl_bitcast_size_matches(jl_datatype_t *from, jl_datatype_t *to) JL_NOTSAFEPOINT
+{
+    uint32_t nfrom = jl_datatype_nbits(from), nto = jl_datatype_nbits(to);
+    return nfrom == nto || (from == jl_bool_type && nto == 8) || (to == jl_bool_type && nfrom == 8);
 }
 JL_DLLEXPORT jl_value_t *jl_bitcast(jl_value_t *ty, jl_value_t *v) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_pointerref(jl_value_t *p, jl_value_t *i, jl_value_t *align) JL_CANSAFEPOINT;

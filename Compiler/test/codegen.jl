@@ -591,6 +591,13 @@ let v = Union{Int8,Int16,Int32,Int64,Float64}[Int8(1), 2.5]
     @test ifelse_union_large(false, v) === Int8(1)
 end
 
+# ifelse on two values whose union types are equal, but not the same object, doesn't box them
+ifelse_equal_unions(c, x) = something(Core.ifelse(c, x < 0 ? nothing : 2x, x > 9 ? nothing : 3x), 0.0)
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_equal_unions, Tuple{Bool,Float64}))
+# also if they are only equal after the conversion to the type of the result
+ifelse_converted_unions(c, s, t, x) = Core.ifelse(c, x < 0 ? nothing : x > 5 ? s : x > 4 ? 1 : 2x, x > 9 ? nothing : x > 7 ? t : x > 6 ? 2 : 3x) === 6.0
+@test !occursin("jl_gc_small_alloc", get_llvm(ifelse_converted_unions, Tuple{Bool,String,AbstractString,Float64}))
+
 # ifelse of two constants of different types that contain references
 ifelse_constants(c) = ifelse(c, (:a, 1), (2.0, :b))
 @test ifelse_constants(true) === (:a, 1)
@@ -637,6 +644,28 @@ end
 @testset "#36422" begin
     str_36422 = "using InteractiveUtils; code_llvm(Base.ht_keyindex, (Dict{NTuple{65,Int64},Nothing}, NTuple{65,Int64}))"
     @test success(`$(Base.julia_cmd()) --startup-file=no -e $str_36422`)
+end
+
+# the type of a union that has members that are always boxed, but whose value never is,
+# in a subprocess because the compiler crashed
+let str = """
+    mutable struct Fields
+        a::Union{Nothing,Missing,String}
+        b::Union{Nothing,Missing,Int}
+    end
+    either(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x)
+    either_typeof(c, x) = typeof(Core.ifelse(c, Ref{Union{Nothing,String}}(nothing)[], x))
+    either_fields(c, x) = (s = Fields(nothing, x); typeof(ifelse(c, s.a, s.b)))
+    either_isa(c, x) = Core.ifelse(c, Ref{Union{Nothing,AbstractString}}(nothing)[], x) isa AbstractString
+    either_egal(c, x) = either(c, x) === either(!c, x)
+    either_nfields(c, x) = nfields(either(c, x))
+    @assert either_typeof(true, 1) === Nothing && either_typeof(false, 1) === Int
+    @assert either_fields(true, 1) === Nothing && either_fields(false, 1) === Int
+    @assert !either_isa(true, 1) && !either_isa(false, 1)
+    @assert !either_egal(true, 1) && either_egal(true, nothing)
+    @assert either_nfields(true, 1 => 2) === 0 && either_nfields(false, 1 => 2) === 2
+    """
+    @test success(`$(Base.julia_cmd()) --startup-file=no -e $str`)
 end
 
 @noinline g37262(x) = (x ? error("intentional") : (0x1, "v", "1", ".", "2"))
@@ -1049,6 +1078,13 @@ end
 # issue 48917, hoisting load to above the parent
 f48917(x, w) = (y = (a=1, b=x); z = (; a=(a=(1, w), b=(3, y))))
 @test f48917(1,2) == (a = (a = (1, 2), b = (3, (a = 1, b = 1))),)
+# the result of the store is the stored tuple, but it is used more often
+mutable struct AtomicTriple; @atomic t::NTuple{3,Int}; end
+function store_and_use_twice(a, x)
+    t = @atomic a.t = (x, 2, 3)
+    return (t, x), t
+end
+@test store_and_use_twice(AtomicTriple((0, 0, 0)), 1) === (((1, 2, 3), 1), (1, 2, 3))
 
 # https://github.com/JuliaLang/julia/issues/50317 getproperty allocation on struct with 1 field
 struct Wrapper50317
@@ -1243,6 +1279,22 @@ let
    end
    nothing
 end
+
+# The right side of an assignment to a variable can read its value from before an exception
+module UninferredSlotReads
+    Base.Experimental.@compiler_options infer=false
+    function isdefined_in_catch()
+        local x
+        try
+            x = 1
+            error()
+        catch
+            x = @isdefined(x)
+            return x
+        end
+    end
+end
+@test UninferredSlotReads.isdefined_in_catch()
 
 # Test that turning an implicit import into an explicit one doesn't pessimize codegen
 module TurnedIntoExplicit
@@ -1829,3 +1881,22 @@ end
     @test_throws UndefRefError undef_ref_fields_getfield(1)
     @test_throws UndefRefError undef_ref_fields_loop(1)
 end
+
+# LLVM hoists `julia.gc_loaded` out of the loop, to where `r` may be unassigned
+function hoisted_gc_loaded(c, m, use)
+    c && (r = memoryref(m))
+    s = 0
+    for i in 1:3
+        if @inbounds use[i]
+            s += @inbounds r[]
+        end
+    end
+    return c ? s : -1
+end
+@test hoisted_gc_loaded(false, Memory{Int}(undef, 1), fill(false, 3)) == -1
+
+# a `const` field that is also `@atomic` keeps the requested ordering
+mutable struct ConstAtomicField
+    const @atomic x::Int
+end
+@test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))

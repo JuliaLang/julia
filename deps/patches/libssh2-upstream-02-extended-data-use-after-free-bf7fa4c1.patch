@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: syed abdul khaliq <abdul@bugqore.com>
+Date: Wed, 29 Jul 2026 18:28:14 +0530
+Subject: [PATCH 02/17] packet: fix use-after-free of ignored extended data on
+ eagain
+
+The extended-data ignore path in ssh2_packet_add frees data before the
+ssh2_channel_receive_window_adjust jump point, but data aliases
+session->packet.payload and the plain free doesn't clear that alias.
+when the window adjust returns eagain the packAdd_state is left at
+jump1, so the transport eagain guard that only nulls p->payload on the
+idle state is skipped and the alias is left dangling: the retry re-reads
+data[0] from the freed buffer and a session teardown while suspended
+frees the same buffer again. defer the free to after the eagain check so
+the buffer stays live across re-entry and gets nulled by the transport
+layer on the success return. reachable with
+LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE set when the server sends extended
+data and the window-adjust send would block.
+
+Closes #2450
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/bf7fa4c19f90e3b00b1ce5386925c57013197f9d
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/packet.c | 9 ++++++---
+ 1 file changed, 6 insertions(+), 3 deletions(-)
+
+diff --git a/src/packet.c b/src/packet.c
+index ebaddae5..4c856e0f 100644
+--- a/src/packet.c
++++ b/src/packet.c
+@@ -997,8 +997,6 @@ libssh2_packet_add_jump_point5:
+                  LIBSSH2_CHANNEL_EXTENDED_DATA_IGNORE) &&
+                 (msg == SSH_MSG_CHANNEL_EXTENDED_DATA)) {
+                 /* Pretend we didn't receive this */
+-                LIBSSH2_FREE(session, data);
+-
+                 _libssh2_debug((session, LIBSSH2_TRACE_CONN,
+                               "Ignoring extended data and refunding %ld bytes",
+                                (long) (datalen - 13)));
+@@ -1018,7 +1016,7 @@ libssh2_packet_add_jump_point5:
+ 
+                 session->packAdd_channelp = channelp;
+ 
+-                /* Adjust the window based on the block we just freed */
++                /* Adjust the window based on the block we ignore */
+ libssh2_packet_add_jump_point1:
+                 session->packAdd_state = libssh2_NB_state_jump1;
+                 rc = _libssh2_channel_receive_window_adjust(session->
+@@ -1028,6 +1026,11 @@ libssh2_packet_add_jump_point1:
+                 if(rc == LIBSSH2_ERROR_EAGAIN)
+                     return rc;
+ 
++                /* free only now that the window adjust is done: 'data' aliases
++                   session->packet.payload, which the transport layer re-passes
++                   to us if the adjust returns EAGAIN, so an earlier free would
++                   leave that pointer dangling */
++                LIBSSH2_FREE(session, data);
+                 session->packAdd_state = libssh2_NB_state_idle;
+                 return 0;
+             }

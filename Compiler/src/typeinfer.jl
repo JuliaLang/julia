@@ -352,7 +352,7 @@ function propagate_unpublished_cycle_proof!(
         frames::Vector{AbsIntState{I}}, cycleid::Int, world::UInt,
         cycle_valid_worlds::WorldRange
     ) where {I<:AbstractInterpreter}
-    unpublished = InferenceState{I}[]
+    unpublished = Vector{InferenceState{I}}(undef, 0)
     anchor = nothing
     for frameid = cycleid:length(frames)
         caller = frames[frameid]::InferenceState
@@ -1126,18 +1126,17 @@ function record_slot_assign!(sv::InferenceState)
     # look at all assignments to slots
     # and union the set of types stored there
     # to compute a lower bound on the storage required
+    # (`type_annotate!` has wrapped the unreachable ones in `Const`)
     body = sv.src.code::Vector{Any}
     slottypes = sv.slottypes::Vector{Any}
     ssavaluetypes = sv.ssavaluetypes
     for i = 1:length(body)
         expr = body[i]
         # find all reachable assignments to locals
-        if was_reached(sv, i) && isexpr(expr, :(=))
+        if isexpr(expr, :(=))
             lhs = expr.args[1]
             if isa(lhs, SlotNumber)
-                typ = ssavaluetypes[i]
-                @assert typ !== NOT_FOUND "active slot in unreached region"
-                vt = widenconst_split(typ)
+                vt = widenconst_split(ssavaluetypes[i])
                 if vt !== Bottom
                     id = slot_id(lhs)
                     otherTy = slottypes[id]
@@ -1172,6 +1171,25 @@ function find_dominating_assignment(id::Int, idx::Int, sv::InferenceState)
     return nothing
 end
 
+# Find the statements that can be reached according to the final types. Inference may have reached
+# more: in a recursive cycle, the type of a call can become `Bottom` after inference went on to the
+# code that follows the call.
+function find_reachable_stmts(sv::InferenceState)
+    reachable = BitSet()
+    worklist = Int[1]
+    while !isempty(worklist)
+        block = sv.cfg.blocks[pop!(worklist)]
+        first(block.stmts) in reachable && continue
+        for i in block.stmts
+            was_reached(sv, i) || break
+            push!(reachable, i)
+            sv.ssavaluetypes[i] === Bottom && !isa(sv.src.code[i], PhiNode) && break # must-throw
+            i == last(block.stmts) && append!(worklist, block.succs)
+        end
+    end
+    return reachable
+end
+
 # annotate types of all symbols in AST, preparing for optimization
 function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers from `slottypes`
@@ -1179,10 +1197,6 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     for i = 1:length(slottypes)
         slottypes[i] = widenslotwrapper(slottypes[i])
     end
-
-    # compute the required type for each slot
-    # to hold all of the items assigned into it
-    record_slot_assign!(sv)
 
     # annotate variables load types
     src = sv.src
@@ -1194,9 +1208,11 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
     # widen slot wrappers (`Conditional` and `MustAlias`) and remove `NOT_FOUND` from `ssavaluetypes`
     # and mark any unreachable statements by wrapping them in Const(...), to distinguish them from
     # must-throw statements which also have type Bottom
+    has_bottom = any(@nospecialize(typ) -> typ === Bottom, ssavaluetypes)
+    reachable = has_bottom ? find_reachable_stmts(sv) : nothing
     for i = 1:nstmt
         expr = stmts[i]
-        if was_reached(sv, i)
+        if reachable === nothing ? was_reached(sv, i) : i in reachable
             ssavaluetypes[i] = widenslotwrapper(ssavaluetypes[i]) # 3
         else # i.e. any runtime execution will never reach this statement
             push!(sv.unreachable, i)
@@ -1209,6 +1225,10 @@ function type_annotate!(::AbstractInterpreter, sv::InferenceState)
             end
         end
     end
+
+    # compute the required type for each slot
+    # to hold all of the items assigned into it
+    record_slot_assign!(sv)
 
     # widen slot wrappers (`Conditional` and `MustAlias`) in `bb_states`
     for bbstate in sv.bb_states
@@ -1246,7 +1266,9 @@ function add_cycle_backedge!(caller::InferenceState, frame::InferenceState)
 end
 
 function is_same_frame(interp::I, mi::MethodInstance, frame::InferenceState) where {I<:AbstractInterpreter}
-    return mi === frame_instance(frame) && cache_owner(interp) === cache_owner(frame.interp::I)
+    mi === frame_instance(frame) || return false
+    frame_interp = frame.interp
+    return frame_interp isa I && cache_owner(interp) === cache_owner(frame_interp::I)
 end
 
 function poison_callstack!(infstate::InferenceState, topmost::InferenceState)
@@ -1391,15 +1413,17 @@ would usually hit the same limitation, repeating the inference of the whole limi
 for every such call.
 """
 function lookup_limited_result(
-        interp::AbstractInterpreter, caller::AbsIntState, mi::MethodInstance
-    )
+        interp::I, caller::AbsIntState, mi::MethodInstance
+    ) where {I<:AbstractInterpreter}
     caller isa InferenceState || return nothing
     limited_results = caller.limited_results
     limited_results === nothing && return nothing
     limited = get(limited_results, mi, nothing)
     limited === nothing && return nothing
     get_inference_world(interp)::UInt in proof_worlds(limited.proof) || return nothing
-    cache_owner(caller.interp) === cache_owner(interp) || return nothing
+    caller_interp = caller.interp
+    caller_interp isa I || return nothing
+    cache_owner(caller_interp::I) === cache_owner(interp) || return nothing
     # The caller collects the limitation causes of the result, and only frames that finish
     # after the caller can resolve them.
     result = limited.result
@@ -1498,59 +1522,67 @@ function completed_inference_result(interp::AbstractInterpreter, frame::Inferenc
     return LocalInferenceResult(result, proof, get_inference_world(interp))
 end
 
+function _complete_edge_infer(interp::AbstractInterpreter, caller::AbsIntState,
+                              frame::InferenceState, result::InferenceResult,
+                              method::Method, edge_ci::Union{Nothing,CodeInstance},
+                              edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
+    update_valid_age!(caller, get_inference_world(interp), frame.valid_worlds)
+    isinferred = is_inferred(frame)
+    call_result = nothing
+    edge = edge_ci
+    if isinferred
+        if !result.tombstone
+            call_result = completed_inference_result(interp, frame)
+            update_valid_age!(caller, get_inference_world(interp),
+                proof_worlds(call_result.proof))
+        else
+            # A limited source can still produce clean return/effect facts. Retain
+            # their dependencies without exposing the tombstoned source as reusable.
+            proof = LocalInferenceProof(result.valid_worlds,
+                Core.svec(internal_result_edges(frame)...))
+            add_inference_proof!(caller.edges, proof)
+            update_valid_age!(caller, get_inference_world(interp), proof_worlds(proof))
+            caller isa InferenceState && record_limited_result!(caller, result, proof)
+        end
+        effects = result.ipo_effects # effects are adjusted already within `finish` for ipo_effects
+        if !iszero(frame.cache_mode & CACHE_MODE_GLOBAL) && isdefined(result, :ci)
+            edge = result.ci
+        else
+            cached = get(code_cache(interp), result.linfo, nothing)
+            cached isa CodeInstance && (edge = cached)
+        end
+    else
+        # Do not expose this frame's provisional CI. The ordinary Method/MI lookup
+        # edge is sufficient until the cycle resolves, and an existing published
+        # target may still be reused when one was available at scheduling time.
+        effects = effects_for_cycle(frame, method)
+        add_cycle_backedge!(caller, frame)
+    end
+    # Both provisional SCC results and completed tombstones can contribute body
+    # facts without a CI target or reusable local result. Their transitive proof
+    # edges do not replace the dispatch dependency on this MethodInstance.
+    needs_mi_edge = edge === nothing && call_result === nothing
+    if edge !== nothing
+        update_valid_age!(caller, get_inference_world(interp), proof_worlds(edge))
+    end
+    bestguess = frame.bestguess
+    exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
+    # Propagate newly inferred source to the inliner, allowing efficient inlining
+    # without deserialization.
+    # A missing target here is deliberate; preserve the cycle/limiting decision made
+    # by `abstract_call_method` instead of inferring a new cycle from target absence.
+    return MethodCallResult(interp, caller, method, bestguess, exc_bestguess, effects,
+        edge, edgecycle, edgelimited, edgerecursed, call_result;
+        force_edgecycle=false, needs_mi_edge)
+end
+
 function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, result::InferenceResult,
                                     method::Method, edge_ci::Union{Nothing,CodeInstance},
                                     edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
     mresult = Future{MethodCallResult}()
     function get_infer_result(interp, caller)
-        update_valid_age!(caller, get_inference_world(interp), frame.valid_worlds)
-        isinferred = is_inferred(frame)
-        call_result = nothing
-        edge = edge_ci
-        if isinferred
-            if !result.tombstone
-                call_result = completed_inference_result(interp, frame)
-                update_valid_age!(caller, get_inference_world(interp),
-                    proof_worlds(call_result.proof))
-            else
-                # A limited source can still produce clean return/effect facts. Retain
-                # their dependencies without exposing the tombstoned source as reusable.
-                proof = LocalInferenceProof(result.valid_worlds,
-                    Core.svec(internal_result_edges(frame)...))
-                add_inference_proof!(caller.edges, proof)
-                update_valid_age!(caller, get_inference_world(interp), proof_worlds(proof))
-                caller isa InferenceState && record_limited_result!(caller, result, proof)
-            end
-            effects = result.ipo_effects # effects are adjusted already within `finish` for ipo_effects
-            if !iszero(frame.cache_mode & CACHE_MODE_GLOBAL) && isdefined(result, :ci)
-                edge = result.ci
-            else
-                cached = get(code_cache(interp), result.linfo, nothing)
-                cached isa CodeInstance && (edge = cached)
-            end
-        else
-            # Do not expose this frame's provisional CI. The ordinary Method/MI lookup
-            # edge is sufficient until the cycle resolves, and an existing published
-            # target may still be reused when one was available at scheduling time.
-            effects = effects_for_cycle(frame, method)
-            add_cycle_backedge!(caller, frame)
-        end
-        # Both provisional SCC results and completed tombstones can contribute body
-        # facts without a CI target or reusable local result. Their transitive proof
-        # edges do not replace the dispatch dependency on this MethodInstance.
-        needs_mi_edge = edge === nothing && call_result === nothing
-        if edge !== nothing
-            update_valid_age!(caller, get_inference_world(interp), proof_worlds(edge))
-        end
-        bestguess = frame.bestguess
-        exc_bestguess = refine_exception_type(frame.exc_bestguess, effects)
-        # Propagate newly inferred source to the inliner, allowing efficient inlining
-        # without deserialization.
-        # A missing target here is deliberate; preserve the cycle/limiting decision made
-        # by `abstract_call_method` instead of inferring a new cycle from target absence.
-        mresult[] = MethodCallResult(interp, caller, method, bestguess, exc_bestguess, effects,
-            edge, edgecycle, edgelimited, edgerecursed, call_result;
-            force_edgecycle=false, needs_mi_edge)
+        mresult[] = _complete_edge_infer(interp, caller, frame, result, method,
+            edge_ci, edgecycle, edgelimited, edgerecursed)
         return true
     end
     push!(caller.tasks, get_infer_result)
@@ -1558,7 +1590,7 @@ function _schedule_edge_infer_task!(caller::AbsIntState, frame::InferenceState, 
 end
 
 # compute (and cache) an inferred AST and return the current best estimate of the result type
-function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize(atype), sparams::SimpleVector, caller::AbsIntState, edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool)
+function typeinf_edge(interp::I, method::Method, @nospecialize(atype), sparams::SimpleVector, caller::AbsIntState, edgecycle::Bool, edgelimited::Bool, edgerecursed::Bool) where {I<:AbstractInterpreter}
     mi = specialize_method(method, atype, sparams)
     cache_mode = CACHE_MODE_GLOBAL # cache edge targets globally by default
     force_inline = is_stmt_inline(get_curr_ssaflag(caller))
@@ -1635,10 +1667,25 @@ function typeinf_edge(interp::AbstractInterpreter, method::Method, @nospecialize
             end
             return Future(MethodCallResult(interp, caller, method, Any, Any, Effects(), nothing, edgecycle, edgelimited, edgerecursed))
         end
-        assign_parentchild!(frame, caller)
-        # the actual inference task for this edge is going to be scheduled within `typeinf_local` via the callstack queue
-        # while splitting off the rest of the work for this caller into a separate workq thunk
-        return _schedule_edge_infer_task!(caller, frame, result, method, edge_ci, edgecycle, edgelimited, edgerecursed)
+        if caller isa AbsIntState{I}
+            assign_parentchild!(frame, caller::AbsIntState{I})
+            # the actual inference task for this edge is going to be scheduled within `typeinf_local` via the callstack queue
+            # while splitting off the rest of the work for this caller into a separate workq thunk
+            return _schedule_edge_infer_task!(caller::AbsIntState{I}, frame, result, method, edge_ci, edgecycle, edgelimited, edgerecursed)
+        else
+            # Cross-interpreter edge: `frame` has a different interpreter type than `caller`,
+            # so it cannot share `caller.callstack` or `caller.tasks`. Infer it synchronously
+            # on its own callstack and return an already-ready `Future`.
+            if frame.frameid == 0
+                push!(frame.callstack, frame)
+                frame.cycleid = frame.frameid = 1
+            end
+            @assert typeinf(interp, frame)
+            caller.time_caches += frame.time_caches
+            caller.time_paused += frame.time_paused
+            return Future(_complete_edge_infer(interp, caller, frame, result, method,
+                edge_ci, edgecycle, edgelimited, edgerecursed))
+        end
     elseif frame === true
         # unresolvable cycle
         add_remark!(interp, caller, "[typeinf_edge] Unresolvable cycle")
@@ -2228,18 +2275,13 @@ end
 
 const QueueItems = Union{CodeInstance,MethodInstance,SimpleVector}
 
-struct CompilationQueue
+struct CompilationQueue{I<:AbstractInterpreter}
     tocompile::Vector{QueueItems}
     inspected::IdSet{QueueItems}
-    interp::Union{AbstractInterpreter,Nothing}
+    interp::I
 
-    CompilationQueue(;
-        interp::Union{AbstractInterpreter,Nothing}
-    ) = new(QueueItems[], IdSet{QueueItems}(), interp)
-
-    CompilationQueue(queue::CompilationQueue;
-        interp::Union{AbstractInterpreter,Nothing}
-    ) = new(empty!(queue.tocompile), empty!(queue.inspected), interp)
+    CompilationQueue(; interp::I) where {I<:AbstractInterpreter} =
+        new{I}(QueueItems[], IdSet{QueueItems}(), interp)
 end
 
 Base.push!(queue::CompilationQueue, item) = push!(queue.tocompile, item)
@@ -2632,9 +2674,8 @@ function typeinf_ext_toplevel(methods::Vector{Any}, worlds::Vector{UInt}, trim::
     )
 
     codeinfos = []
-    workqueue = CompilationQueue(; interp = nothing)
     for this_world in reverse!(sort!(worlds))
-        workqueue = CompilationQueue(workqueue;
+        workqueue = CompilationQueue(;
             interp = NativeInterpreter(this_world; inf_params, codegen)
         )
 

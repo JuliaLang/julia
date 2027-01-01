@@ -880,3 +880,136 @@ let
     @test !has_call(src, first; include_invoke=true)
     @test !has_call(src, last; include_invoke=true)
 end
+
+# method lookups should be inferred as documented for `findall`, even if the type of the
+# method table view isn't known and packages have defined many views
+struct ViewInterp{V<:Compiler.MethodTableView} <: Compiler.AbstractInterpreter
+    view::V
+end
+Compiler.method_table(interp::ViewInterp) = interp.view
+for View in (:LookupView1, :LookupView2, :LookupView3)
+    @eval struct $View <: Compiler.MethodTableView end
+    @eval Compiler.findall(@nospecialize(sig::Type), ::$View; limit::Int=-1,
+                           include_ambiguous::Bool=false) = nothing
+end
+let f = Compiler.find_union_split_method_matches
+    body = Base.bodyfunction(only(methods(f)))
+    for (f, types, var) in (
+            (Compiler.find_simple_method_matches, (ViewInterp, Type, Int), :matches),
+            (body, (Nothing, typeof(f), ViewInterp, Vector{Any}, Int), :thismatches))
+        src = only(code_typed(f, types; optimize=false))[1]
+        matches = src.slottypes[findfirst(==(var), src.slotnames)]
+        @test Compiler.widenconst(matches) <: Union{Compiler.MethodLookupResult, Nothing}
+    end
+end
+
+# Cross-interpreter guards in `Future`, `edge_matches_sv`, `is_same_frame`,
+# and `abstract_eval_globalref`
+@newinterp CrossInterpA
+@newinterp CrossInterpB
+struct ParamCrossInterp{T} <: Compiler.AbstractInterpreter
+    world::UInt
+    inf_params::Compiler.InferenceParams
+end
+Compiler.get_inference_world(interp::ParamCrossInterp) = interp.world
+Compiler.InferenceParams(interp::ParamCrossInterp) = interp.inf_params
+Compiler.cache_owner(::ParamCrossInterp) = :ParamCrossInterp
+_cross_interp_target(x::Int) = x + 1
+const _CROSS_INTERP_GLOBAL = 42
+
+@testset "cross-interpreter Future, cycle checks, and globalref" begin
+    interp_a = CrossInterpA()
+    interp_b = CrossInterpB()
+    ninterp = Compiler.NativeInterpreter()
+    mi = Base.method_instance(_cross_interp_target, (Int,))
+    sv = Compiler.InferenceState(Compiler.InferenceResult(mi), :no, interp_a)
+    @test sv !== nothing
+
+    # `Future{T}(f, prev, interp, sv)` resolves eagerly when `prev` is already assigned
+    # even if `prev.later !== nothing` and `interp` differs from `sv.interp`.
+    cm = Compiler.CallMeta(Int, Union{}, Compiler.EFFECTS_TOTAL, Compiler.NoCallInfo())
+    prev = Compiler.Future{Compiler.CallMeta}()
+    prev[] = cm
+    res = Compiler.Future{Compiler.CallMeta}((x, _, _) -> x, prev, interp_b, sv)
+    @test Compiler.isready(res)
+    @test res.later === nothing
+    @test res[] === cm
+    @test isempty(sv.tasks)
+
+    # `is_same_frame` and `edge_matches_sv` match for the same interpreter and
+    # return `false` (not `TypeError`) when `interp` has a different type from `frame.interp`.
+    @test Compiler.is_same_frame(interp_a, mi, sv)
+    @test !Compiler.is_same_frame(interp_b, mi, sv)
+    @test !Compiler.is_same_frame(ninterp, mi, sv)
+    @test Compiler.edge_matches_sv(interp_a, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+    @test !Compiler.edge_matches_sv(interp_b, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+    @test !Compiler.edge_matches_sv(ninterp, sv, mi.def::Method, mi.specTypes, mi.sparam_vals, true, sv)
+
+    # Parametric custom interpreters must preserve static `cache_owner` dispatch after
+    # `frame_interp isa I` (avoiding dynamic `cache_owner(::AbstractInterpreter)` calls
+    # and invalidations when another `AbstractInterpreter` is loaded).
+    for (f, sig) in (
+        (Compiler.is_same_frame, (ParamCrossInterp, Core.MethodInstance, Compiler.InferenceState)),
+        (Compiler.edge_matches_sv, (ParamCrossInterp, Compiler.AbsIntState, Method, Any,
+                                    Core.SimpleVector, Bool, Compiler.AbsIntState)),
+    )
+        src = only(code_typed(f, sig))[1]
+        @test !any(src.code) do stmt
+            Meta.isexpr(stmt, :call) && (stmt.args[1] === GlobalRef(Compiler, :cache_owner) ||
+                                         stmt.args[1] === Compiler.cache_owner)
+        end
+    end
+
+    # `abstract_eval_globalref` does not require `interp` to match `sv`'s interpreter type.
+    rte = Compiler.abstract_eval_globalref(interp_b, GlobalRef(@__MODULE__, :_CROSS_INTERP_GLOBAL), false, sv)
+    @test rte.rt === Compiler.Const(42)
+    rte_native = Compiler.abstract_eval_globalref(ninterp, GlobalRef(@__MODULE__, :_CROSS_INTERP_GLOBAL), false, sv)
+    @test rte_native.rt === Compiler.Const(42)
+end
+
+# End-to-end cross-interpreter delegation: a custom `AbstractInterpreter` that delegates
+# `abstract_call_known` directly to `NativeInterpreter` on a foreign `AbsIntState`.
+@newinterp DelegatingNativeInterp
+function Compiler.abstract_call_known(
+    interp::DelegatingNativeInterp, @nospecialize(f),
+    arginfo::Compiler.ArgInfo, si::Compiler.StmtInfo, vtypes::Union{Compiler.VarTable,Nothing},
+    sv::Compiler.AbsIntState, max_methods::Int = Compiler.get_max_methods(interp, f, sv)
+)
+    ninterp = Compiler.NativeInterpreter(Compiler.get_inference_world(interp))
+    return Compiler.abstract_call_known(ninterp, f, arginfo, si, vtypes, sv, max_methods)
+end
+
+_cross_interp_leaf(x::Int) = x + 1
+_cross_interp_miss(x::Int) = _cross_interp_leaf(x) * 2
+_cross_interp_self(n::Int) = n <= 0 ? 1 : _cross_interp_self(n - 1)
+_cross_interp_even(n::Int) = n <= 0 ? true : _cross_interp_odd(n - 1)
+_cross_interp_odd(n::Int) = n <= 0 ? false : _cross_interp_even(n - 1)
+_cross_interp_mutual(n::Int) = (_cross_interp_self(n), _cross_interp_even(n))
+const _CROSS_INTERP_REF = Ref(1)
+@noinline _cross_interp_constprop_callee(flag::Bool) = flag ? _CROSS_INTERP_REF[] : "no"
+_cross_interp_constprop_caller() = _cross_interp_constprop_callee(true)
+@inline _cross_interp_semiconcrete_callee(flag::Bool, x::Int) = flag ? x + 1 : Float64(x)
+_cross_interp_semiconcrete_caller(x::Int) = _cross_interp_semiconcrete_callee(true, x)
+_cross_interp_splat_callee(a::Int, b::Int) = a + b
+_cross_interp_splat_caller(t::Tuple{Int,Int}) =
+    _cross_interp_splat_callee(t...) + getglobal(@__MODULE__, :_CROSS_INTERP_GLOBAL)
+
+@testset "cross-interpreter delegation to NativeInterpreter" begin
+    interp = DelegatingNativeInterp()
+    # Cache miss with nested native calls (runs `typeinf_edge` cross-interpreter path)
+    @test Base.infer_return_type(_cross_interp_miss, (Int,); interp) === Int
+    # Same-method self-recursion across the interpreter boundary (`edge_matches_sv` / `is_same_frame`)
+    @test Base.infer_return_type(_cross_interp_self, (Int,); interp) === Int
+    # Mutual recursion inside delegated native inference
+    @test Base.infer_return_type(_cross_interp_mutual, (Int,); interp) === Tuple{Int,Bool}
+    # Constant propagation (`const_prop_call`) across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_constprop_caller, (); interp) === Int
+    # Semi-concrete interpretation (`semi_concrete_eval_call`) across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_semiconcrete_caller, (Int,); interp) === Int
+    # Splatting (`Core._apply_iterate`) and `getglobal` across the interpreter boundary
+    @test Base.infer_return_type(_cross_interp_splat_caller, (Tuple{Int,Int},); interp) === Int
+    # Full inference + optimization pipeline (`code_typed`)
+    src, rt = only(code_typed(_cross_interp_semiconcrete_caller, (Int,); interp))
+    @test rt === Int
+    @test src isa Core.CodeInfo
+end

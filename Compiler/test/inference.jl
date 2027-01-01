@@ -8395,6 +8395,10 @@ A58257.B58257.get!    # Creates binding partition in A.B, N+1:∞
 Base.invoke_in_world(A58257.B58257.age, getglobal, A58257, :get!) # Expands binding partition in A through <N
 @test Base.infer_return_type(A58257.f) == typeof(Base.get!) # Attempt to lookup A.B in world age N hangs
 
+# `isdefinedglobal` with a splat may get the wrong number of arguments
+@test Base.infer_exception_type((m, xs) -> isdefinedglobal(m, xs...), (Module, Tuple{Vararg{Symbol}})) ===
+    Union{ArgumentError, ConcurrencyViolationError, TypeError, UndefVarError}
+
 # Tests for `reformulate_globals_pass!`.
 module ReformGlobals
     global g::Int = 0
@@ -9305,5 +9309,42 @@ function reassigned_load_assigned_copy(x)
 end
 @test Base.infer_return_type(reassigned_load_assigned_copy, (Any,)) == Int
 @test reassigned_load_assigned_copy(1.5) === 0
+
+# In a recursive cycle, the type of a call can become `Union{}` only after inference went on to the
+# code after it. This code has to be marked as unreachable then, in the same block and in later ones.
+@newinterp UnreachableInterp
+function Compiler.optimize(interp::UnreachableInterp, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+    (; cfg, src, unreachable) = opt
+    reached, worklist = BitSet(), Int[1]
+    while !isempty(worklist)
+        i = pop!(worklist)
+        (i in reached || i in unreachable) && continue
+        push!(reached, i)
+        src.ssavaluetypes[i] === Union{} && !isa(src.code[i], Core.PhiNode) && continue
+        (; stmts, succs) = cfg.blocks[Compiler.block_for_inst(cfg, i)]
+        i < last(stmts) ? push!(worklist, i + 1) : append!(worklist, first(cfg.blocks[bb].stmts) for bb in succs)
+    end
+    @test length(reached) + length(unreachable) == length(src.code)
+    # assignments that can't be reached don't count for the type of a slot
+    opt.linfo.def.name === :cycle_try3 && @test opt.slottypes[4] === Union{} # `y`
+    @invoke Compiler.optimize(interp::Compiler.AbstractInterpreter, opt::Compiler.OptimizationState, caller::Compiler.InferenceResult)
+end
+cycle_noreturn(x, y) = x == y ? (y,) : cycle_noreturn(cycle_noreturn(1, x), x)
+@test last(only(code_typed(cycle_noreturn, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+cycle_check(x) = x isa Tuple ? error() : x
+cycle_try1(x, n) = n == 0 ? cycle_check(x) : cycle_try3(x, n)
+cycle_try2(x, n) = cycle_try1(x, n)
+function cycle_try3(x, n)
+    cycle_try1(1, n - 1)
+    y = cycle_try1((x,), n - 1)
+    while true # the end of the loop leads back to its start, but nothing gets there
+        try
+            y += 1
+        catch
+            n == 5 && cycle_try2((x,), n - 1)
+        end
+    end
+end
+@test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
 end # module inference

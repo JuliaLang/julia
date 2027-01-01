@@ -407,9 +407,9 @@ mutable struct InferenceState{I<:AbstractInterpreter}
         unreachable = BitSet()
         pclimitations = IdSet{InferenceState}()
         limitations = IdSet{InferenceState}()
-        cycle_backedges = Tuple{InferenceState{I},Int}[]
+        cycle_backedges = Vector{Tuple{InferenceState{I},Int}}(undef, 0)
         limited_results = nothing
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         tasks = WorkThunk[]
 
         valid_worlds = WorldRange(1, get_world_counter())
@@ -506,7 +506,7 @@ mutable struct IRInterpretationState{I<:AbstractInterpreter}
         end
         tasks = WorkThunk[]
         edges = Any[]
-        callstack = Union{InferenceState{I},IRInterpretationState{I}}[]
+        callstack = Vector{Union{InferenceState{I},IRInterpretationState{I}}}(undef, 0)
         return new{I}(spec_info, ir, mi, valid_worlds,
                 curridx, 0.0, 0, argtypes_refined, ir.sptypes, tpdum,
                 ssa_refined, lazyreachability, tasks, edges, callstack, 0, 0, interp)
@@ -1561,10 +1561,10 @@ function Future{T}(f, immediate::Bool, interp::AbstractInterpreter, sv::AbsIntSt
     end
 end
 function Future{T}(f, prev::Future{S}, interp::AbstractInterpreter, sv::AbsIntState) where {T, S}
-    later = prev.later
-    if later === nothing
+    if isready(prev)
         return Future{T}(f(prev[], interp, sv))
     else
+        later = prev.later::RefValue{S}
         @assert Core._hasmethod(Tuple{Core.Typeof(f), S, typeof(interp), typeof(sv)})
         result = Future{T}()
         @assert !isa(sv, InferenceState) || sv.interp::typeof(interp) === interp

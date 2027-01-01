@@ -606,3 +606,86 @@ let interp = InvalidationTester()
     @test ci.max_world != typemax(UInt)
     @test ci.max_world <= world
 end
+
+# Packages extend `!=`, which must not invalidate abstract iteration.
+module ExtendedNotEqual
+    struct Tracked end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    sigs = [Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.InferenceState{Compiler.NativeInterpreter}},
+            Tuple{Compiler.InferIterate2Arg, Compiler.NativeInterpreter,
+                  Compiler.IRInterpretationState{Compiler.NativeInterpreter}}]
+    mis = map(sigs) do sig
+        @test precompile(sig)
+        only(Base.method_instances(sig, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.:(!=)(::ExtendedNotEqual.Tracked, ::Integer) = true
+    @test all(isvalid, mis)
+end
+
+# Packages extend `sizeof(::Type)`, which must not invalidate the compiler.
+module ExtendedSizeof
+    struct Sized end
+end
+let isvalid(mi) = isdefined(mi, :cache) && mi.cache.max_world == typemax(UInt)
+    mis = map([(Compiler.count_const_size, (Any, Bool)),
+               (Compiler.is_valid_type_for_apply_rewrite,
+                (Any, Compiler.OptimizationParams))]) do (f, types)
+        @test precompile(f, types)
+        only(Base.method_instances(f, types, Base.get_world_counter()))
+    end
+    @test all(isvalid, mis)
+    @eval Base.sizeof(::Type{ExtendedSizeof.Sized}) = 1
+    @test all(isvalid, mis)
+end
+
+# Packages extend `isready` (e.g., `Distributed.isready(::WorkerPool)`), which must not
+# invalidate `abstract_call_known` for custom `AbstractInterpreter`s.
+module ExtendedIsReady
+    import ..Compiler
+    struct DummyInterp{H} <: Compiler.AbstractInterpreter
+        world::UInt
+        handler::H
+    end
+    Compiler.InferenceParams(::DummyInterp) = Compiler.InferenceParams()
+    Compiler.OptimizationParams(::DummyInterp) = Compiler.OptimizationParams()
+    Compiler.get_inference_world(interp::DummyInterp) = interp.world
+    Compiler.get_inference_cache(::DummyInterp) = Compiler.InferenceCache()
+    Compiler.cache_owner(::DummyInterp) = :ExtendedIsReady
+    function Compiler.abstract_call_known(
+            interp::DummyInterp, @nospecialize(f), arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+        if interp.handler !== nothing
+            return interp.handler(interp, f, arginfo, si, vtypes, sv, max_methods)
+        end
+        return Base.@invoke Compiler.abstract_call_known(
+            interp::Compiler.AbstractInterpreter, f::Any, arginfo::Compiler.ArgInfo,
+            si::Compiler.StmtInfo, vtypes::Union{Nothing, Vector{Compiler.VarState}},
+            sv::Compiler.AbsIntState, max_methods::Int)
+    end
+    struct CustomPool end
+end
+let
+    m = which(Compiler.abstract_call_known,
+              (Compiler.AbstractInterpreter, Any, Compiler.ArgInfo, Compiler.StmtInfo,
+               Union{Nothing, Vector{Compiler.VarState}}, Compiler.AbsIntState, Int))
+    sig = Tuple{typeof(Compiler.abstract_call_known), ExtendedIsReady.DummyInterp, Any,
+                Compiler.ArgInfo, Compiler.StmtInfo, Nothing,
+                Compiler.IRInterpretationState{ExtendedIsReady.DummyInterp{Nothing}}, Int}
+    mi = Compiler.specialize_method(m, sig, Core.svec())
+    ci = Compiler.typeinf_ext_toplevel(Compiler.NativeInterpreter(), mi,
+                                       Compiler.SOURCE_MODE_NOT_REQUIRED)
+    @test ci.max_world == typemax(UInt)
+    @eval Base.isready(::ExtendedIsReady.CustomPool) = true
+    @test ci.max_world == typemax(UInt)
+end
+
+# Packages extend functions of Base and define interpreters, which must not invalidate the
+# compiler. This needs a process without the interpreters that other tests define.
+let cmd = `$(Base.julia_cmd()) --startup-file=no $(joinpath(@__DIR__, "invalidation_interpreter.jl"))`
+    cmd = addenv(cmd, "JULIA_LOAD_PATH" => join(Base.load_path(), Sys.iswindows() ? ';' : ':'))
+    @test success(pipeline(cmd; stdout, stderr))
+end

@@ -1629,3 +1629,44 @@ end
     @test unsafe_load(p) === 11
     Libc.free(p)
 end
+
+primitive type UnusedBits12 12 end
+primitive type UnusedBits17 17 end
+primitive type UnusedBits24 24 end # the padding is a whole byte
+primitive type UnusedBits129 129 end # atomic operations need a lock
+mutable struct UnusedBitsAtomic{T}; @atomic x::T; end
+mutable struct UnusedBitsPlain{T}; x::T; end
+@testset "the runtime zeroes the unused bits of $T" for T in (UnusedBits12, UnusedBits17, UnusedBits24, UnusedBits129)
+    trunc(x) = sizeof(T) > 16 ? Core.Intrinsics.zext_int(T, x) : Core.Intrinsics.trunc_int(T, x)
+    x, y = trunc(0x00000123), trunc(0x00000456)
+    bytes(p::Ptr) = [unsafe_load(Ptr{UInt8}(p), i) for i in 1:sizeof(T)]
+    bytes(@nospecialize(x)) = GC.@preserve x bytes(ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), x))
+    clean(x) = [reinterpret(UInt8, [x]); zeros(UInt8, sizeof(T) - 2)]
+    # set all the unused bits in memory
+    function dirty(r)
+        GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r)) + fieldoffset(typeof(r), 1)
+            nbits = Core.bitsizeof(T)
+            for i in nbits:8sizeof(T)-1
+                b = unsafe_load(p, i ÷ 8 + 1)
+                unsafe_store!(p, b | (0x01 << (i % 8)), i ÷ 8 + 1)
+            end
+        end
+        return r
+    end
+    get, swap!, modify!, replace! = Any[getfield, swapfield!, modifyfield!, replacefield!]
+    right(_, x) = x
+    for (R, order) in ((UnusedBitsAtomic{T}, (:sequentially_consistent,)), (UnusedBitsPlain{T}, ()))
+        @test bytes(get(dirty(R(x)), :x, order...)) == clean(0x0123)
+        @test bytes(swap!(dirty(R(x)), :x, y, order...)) == clean(0x0123)
+        r = dirty(R(x))
+        old = modify!(r, :x, right, y, order...)
+        @test bytes(old) == clean(0x0123)
+        @test getfield(r, :x, order...) === y
+        for (expected, success) in ((y, false), (x, true))
+            old = replace!(dirty(R(x)), :x, expected, y, order...)
+            @test old.success === success
+            @test bytes(old) == clean(0x0123)
+        end
+    end
+end

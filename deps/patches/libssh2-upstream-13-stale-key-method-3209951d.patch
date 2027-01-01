@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: syed abdul khaliq <abdul@bugqore.com>
+Date: Fri, 16 Oct 2026 14:38:20 +0530
+Subject: [PATCH 13/17] userauth: free key method when
+ `userauth_key_sign_algs()` fails
+
+`ssh2_userauth_publickey()` returns the `userauth_key_sign_algs()` error
+without freeing `session->userauth_pblc_method`, which happens when the
+server's `server-sig-algs` has none of the RSA algorithms we can upgrade
+an RSA key to. The next call sees the non-NULL method and skips parsing
+it from the new key, so when iterating agent identities an ed25519 key
+is offered as `ssh-rsa` and every later key fails with "No signing
+signature matched" (the fromfile/frommemory/sk paths overwrite and leak
+it instead). Free it there like the other error returns in the function
+do; the new `test_simple` case fails without the fix.
+
+Closes #2673
+
+Upstream commit: https://github.com/libssh2/libssh2/commit/3209951db4e47ef902db047d12f9f464f835c27e
+Backported to 1.11.1: adapted to the old names and formatting.
+---
+ src/userauth.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/src/userauth.c b/src/userauth.c
+index 5164e022..e955f5d2 100644
+--- a/src/userauth.c
++++ b/src/userauth.c
+@@ -1594,8 +1594,13 @@ retry_auth:
+                                            &session->userauth_pblc_method,
+                                            &session->userauth_pblc_method_len);
+ 
+-            if(rc)
++            if(rc) {
++                if(session->userauth_pblc_method) {
++                    LIBSSH2_FREE(session, session->userauth_pblc_method);
++                    session->userauth_pblc_method = NULL;
++                }
+                 return rc;
++            }
+         }
+ 
+         if(session->userauth_pblc_method_len &&

@@ -106,6 +106,13 @@ end
 @enum Test4::UInt16 _one_Test4=0x01 _two_Test4=0x0002 _three_Test4=0x03
 @test Core.sizeof(Test4) == 2
 
+# an enum of `Bool`s has the size and the bits of a byte, also in vectors
+@enum TestBool::Bool no_TestBool=false yes_TestBool=true
+@test sizeof(NTuple{3,VecElement{TestBool}}) == sizeof(NTuple{3,VecElement{Bool}}) == 4
+@test reinterpret(UInt8, yes_TestBool) === 0x01
+@test TestBool(true) === yes_TestBool
+@test Bool(yes_TestBool) === true
+
 @enum Test5::UInt32 _one_Test5=0x01 _two_Test5=0x00000002 _three_Test5=0x00000003
 @test Core.sizeof(Test5) == 4
 
