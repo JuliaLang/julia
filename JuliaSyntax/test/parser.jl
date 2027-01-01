@@ -184,8 +184,8 @@ tests = [
         "[1 2:3 :a]" =>  "(hcat 1 (call-i 2 : 3) (quote-: a))"
         "x..."     => "(... x)"
         "x ..."    => "(... x)"
-        "f(x. ..)" => "(call f x (error-t . . .))"
-        "f(x.. .)" => "(call f x (error-t . . .))"
+        "f(x. ..)" => "(call f (... x (error-t)))"
+        "f(x.. .)" => "(call f (... x (error-t)))"
         "x:y..."   => "(... (call-i x : y))"
         "x..y..."  => "(... (call-i x (DotsIdentifier-2) y))"
     ],
