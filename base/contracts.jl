@@ -8,8 +8,8 @@ verification surface for Julia.
 
 Core surface:
 - `@contract` — attach a statically verifiable contract to an existing method
-- `@axiom` — attach an own-only trusted ground-truth contract to an existing concrete method
-- `@requires` / `@ensures` / `@old` — contract clause syntax
+- `@axiom` — attach a trusted ground-truth contract to an existing concrete method
+- `@requires` / `@ensures` / `@modifies` / `@old` — contract clause syntax
 - `@code_verified` / `@test_verified` / `verify` / `audit_inbounds` — static verification & auditing
   (delegated to `Compiler.ContractsVerifier`)
 
@@ -40,16 +40,14 @@ function Base.showerror(io::IO, e::ContractDefinitionError)
     print(io, "ContractDefinitionError (", e.file, ":", e.line, "): ", e.msg)
 end
 
-# Static snapshot marker used inside generated `@old(...)` snapshot helpers.
-@inline _old_capture(val) = val
+# Opaque marker for `@old(expr)` inside `@ensures` predicates.
+# `@noinline` + `compilerbarrier(:const, x)` preserves the call boundary in inlined IR
+# and prevents `x == _old(x)` from constant-folding to `true`.
+@noinline _old(x) = Core.compilerbarrier(:const, x)
 
 # ============================================================================
 # 2. Method-Bound Contract Metadata (Precompile-Safe Out-of-Line Dispatch)
 # ============================================================================
-
-struct OldState{T}
-    values::T
-end
 
 struct ClauseMeta
     kind::Symbol               # :requires | :ensures
@@ -57,7 +55,6 @@ struct ClauseMeta
     file::Symbol
     line::Int
     pred_fn::Any               # generated standalone predicate function object
-    snap_fn::Any               # generated per-clause snapshot function object (or nothing)
 end
 
 """
@@ -97,12 +94,20 @@ Return the **own** `ContractMetadata` attached to `m` (via `@contract` or `@axio
 or `nothing`. Pass `world` when querying from compiler inference at a specific world age.
 """
 function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
+    if world !== nothing
+        mt = Base._methods_by_ftype(Tuple{typeof(_axiom_for), DataType}, -1, world)
+        (mt === nothing || isempty(mt)) && return nothing
+    end
     ax = world === nothing ? _axiom_for(m.sig) : Base.invoke_in_world(world, _axiom_for, m.sig)
     if ax isa Tuple{Method, ContractMetadata}
         ax_m, ax_meta = ax
         if ax_m === m
             return ax_meta
         end
+    end
+    if world !== nothing
+        mt_c = Base._methods_by_ftype(Tuple{typeof(_contract_for), DataType}, -1, world)
+        (mt_c === nothing || isempty(mt_c)) && return nothing
     end
     ct = world === nothing ? _contract_for(m.sig) : Base.invoke_in_world(world, _contract_for, m.sig)
     if ct isa Tuple{Type, ContractMetadata}
@@ -115,7 +120,6 @@ function contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
 end
 
 predicate_function(meta::ContractMetadata, clause::ClauseMeta) = clause.pred_fn
-snapshot_function(meta::ContractMetadata, clause::ClauseMeta) = clause.snap_fn
 
 """
     inherited_contracts(m::Method) -> Vector{Pair{Method, ContractMetadata}}
@@ -157,7 +161,7 @@ end
 # ============================================================================
 
 function _deterministic_id(mod::Module, sig_ex, file::Symbol)
-    return string(hash((nameof(mod), _strip_lnns(sig_ex), file)), base=16)
+    return string(hash((nameof(mod), Base.remove_linenums!(Base.copy_exprs(sig_ex)), file)), base=16)
 end
 
 function _strip_where(sig)
@@ -186,83 +190,31 @@ function _extract_func_name(call_sig)
     return :anonymous
 end
 
-function _collect_bound_names!(s::Set{Symbol}, pat)
-    if pat isa Symbol
-        pat !== :_ && push!(s, pat)
-    elseif Meta.isexpr(pat, :tuple) || Meta.isexpr(pat, :parameters)
-        for a in pat.args
-            _collect_bound_names!(s, a)
-        end
-    elseif Meta.isexpr(pat, :(::)) && length(pat.args) == 2
-        _collect_bound_names!(s, pat.args[1])
-    elseif Meta.isexpr(pat, :(...))
-        _collect_bound_names!(s, pat.args[1])
-    end
-    return s
-end
-
-function _has_free_symbol(ex, target::Symbol, bound::Set{Symbol}=Set{Symbol}())
-    ex isa Symbol && return ex === target && !(ex in bound)
+function _mentions_sym(ex, syms)
+    ex isa Symbol && return ex in syms
     ex isa Expr || return false
     (ex.head === :quote || ex.head === :inert || ex.head === :line) && return false
-    if ex.head === :(.) && length(ex.args) == 2
-        return ex.args[2] isa QuoteNode ? _has_free_symbol(ex.args[1], target, bound) :
-               (_has_free_symbol(ex.args[1], target, bound) || _has_free_symbol(ex.args[2], target, bound))
+    if ex.head === :(.) && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        return _mentions_sym(ex.args[1], syms)
     elseif ex.head === :kw && length(ex.args) == 2
-        return _has_free_symbol(ex.args[2], target, bound)
-    elseif ex.head === :(->)
-        nb = copy(bound)
-        _collect_bound_names!(nb, ex.args[1])
-        return _has_free_symbol(ex.args[2], target, nb)
-    elseif ex.head === :let
-        nb = copy(bound)
-        binds = ex.args[1]
-        if Meta.isexpr(binds, :block)
-            for b in binds.args
-                if Meta.isexpr(b, :(=))
-                    _has_free_symbol(b.args[2], target, nb) && return true
-                    _collect_bound_names!(nb, b.args[1])
-                end
-            end
-        elseif Meta.isexpr(binds, :(=))
-            _has_free_symbol(binds.args[2], target, nb) && return true
-            _collect_bound_names!(nb, binds.args[1])
-        end
-        return _has_free_symbol(ex.args[2], target, nb)
-    elseif ex.head === :generator || ex.head === :for
-        nb = copy(bound)
-        for a in ex.args[2:end]
-            if Meta.isexpr(a, :(=))
-                _has_free_symbol(a.args[2], target, nb) && return true
-                _collect_bound_names!(nb, a.args[1])
-            else
-                _has_free_symbol(a, target, nb) && return true
-            end
-        end
-        return _has_free_symbol(ex.args[1], target, nb)
+        return _mentions_sym(ex.args[2], syms)
     end
-    for a in ex.args
-        _has_free_symbol(a, target, bound) && return true
-    end
-    return false
+    return any(a -> _mentions_sym(a, syms), ex.args)
 end
 
-function _strip_lnns(ex)
+function _unwrap_single_blocks(ex)
     ex isa Expr || return ex
-    if ex.head === :block
-        stmts = Any[_strip_lnns(a) for a in ex.args if !(a isa LineNumberNode)]
-        return length(stmts) == 1 ? stmts[1] : Expr(:block, stmts...)
-    elseif ex.head === :(->) && length(ex.args) == 2
-        return Expr(:(->), _strip_lnns(ex.args[1]), _strip_lnns(ex.args[2]))
+    if ex.head === :block && length(ex.args) == 1
+        return _unwrap_single_blocks(ex.args[1])
     elseif ex.head === :macrocall && length(ex.args) >= 2
-        return Expr(:macrocall, _strip_lnns(ex.args[1]), nothing,
-                    Any[_strip_lnns(a) for a in ex.args[3:end] if !(a isa LineNumberNode)]...)
+        return Expr(:macrocall, _unwrap_single_blocks(ex.args[1]), nothing,
+                    Any[_unwrap_single_blocks(a) for a in ex.args[3:end]]...)
     end
-    return Expr(ex.head, Any[_strip_lnns(a) for a in ex.args if !(a isa LineNumberNode)]...)
+    return Expr(ex.head, Any[_unwrap_single_blocks(a) for a in ex.args]...)
 end
 
 function _clean_expr_str(ex)
-    cleaned = _strip_lnns(ex)
+    cleaned = _unwrap_single_blocks(Base.remove_linenums!(Base.copy_exprs(ex)))
     if Meta.isexpr(cleaned, :(->)) && length(cleaned.args) == 2
         return string(cleaned.args[1]) * " -> " * string(cleaned.args[2])
     end
@@ -292,9 +244,7 @@ function _normalize_param(arg, idx::Int)
     return (param=nm, type_expr=:Any, user_names=Symbol[])
 end
 
-function _hoist_old_exprs(ex, local_bound::Set{Symbol},
-                          old_exprs::Vector{Tuple{Symbol, Any, Symbol, Int}},
-                          file::Symbol, line::Int)
+function _rewrite_old_exprs(ex, forbidden::Set{Symbol}, file::Symbol, line::Int)
     ex isa Expr || return ex
     (ex.head === :quote || ex.head === :inert || ex.head === :line) && return ex
     if ex.head === :macrocall && (ex.args[1] === Symbol("@old") ||
@@ -304,54 +254,16 @@ function _hoist_old_exprs(ex, local_bound::Set{Symbol},
         mline = macro_lnn isa LineNumberNode ? macro_lnn.line : line
         length(ex.args) == 3 || throw(ContractDefinitionError("`@old` expects exactly one expression argument", mfile, mline))
         inner = ex.args[3]
-        for b in local_bound
-            if _has_free_symbol(inner, b)
+        for b in forbidden
+            if _mentions_sym(inner, (b,))
                 throw(ContractDefinitionError(
                     "`@old` cannot reference bound variable `$b` which does not exist before the call",
                     mfile, mline))
             end
         end
-        sym = Symbol("#contract_old_", length(old_exprs) + 1)
-        push!(old_exprs, (sym, inner, mfile, mline))
-        return sym
+        return :($(_old)($inner))
     end
-    if ex.head === :(->)
-        nb = copy(local_bound)
-        _collect_bound_names!(nb, ex.args[1])
-        return Expr(:(->), ex.args[1], _hoist_old_exprs(ex.args[2], nb, old_exprs, file, line))
-    elseif ex.head === :let
-        nb = copy(local_bound)
-        binds = ex.args[1]
-        if Meta.isexpr(binds, :block)
-            new_binds = Any[]
-            for b in binds.args
-                if Meta.isexpr(b, :(=))
-                    push!(new_binds, Expr(:(=), b.args[1], _hoist_old_exprs(b.args[2], nb, old_exprs, file, line)))
-                    _collect_bound_names!(nb, b.args[1])
-                else
-                    push!(new_binds, b)
-                end
-            end
-            return Expr(:let, Expr(:block, new_binds...), _hoist_old_exprs(ex.args[2], nb, old_exprs, file, line))
-        elseif Meta.isexpr(binds, :(=))
-            rhs = _hoist_old_exprs(binds.args[2], nb, old_exprs, file, line)
-            _collect_bound_names!(nb, binds.args[1])
-            return Expr(:let, Expr(:(=), binds.args[1], rhs), _hoist_old_exprs(ex.args[2], nb, old_exprs, file, line))
-        end
-    elseif ex.head === :generator
-        nb = copy(local_bound)
-        new_iters = Any[]
-        for a in ex.args[2:end]
-            if Meta.isexpr(a, :(=))
-                push!(new_iters, Expr(:(=), a.args[1], _hoist_old_exprs(a.args[2], nb, old_exprs, file, line)))
-                _collect_bound_names!(nb, a.args[1])
-            else
-                push!(new_iters, _hoist_old_exprs(a, nb, old_exprs, file, line))
-            end
-        end
-        return Expr(:generator, _hoist_old_exprs(ex.args[1], nb, old_exprs, file, line), new_iters...)
-    end
-    return Expr(ex.head, Any[_hoist_old_exprs(a, local_bound, old_exprs, file, line) for a in ex.args]...)
+    return Expr(ex.head, Any[_rewrite_old_exprs(a, forbidden, file, line) for a in ex.args]...)
 end
 
 struct _ParsedClause
@@ -440,7 +352,7 @@ function _parse_clause_macrocall(ex::Expr, default_file::Symbol, default_line::I
             throw(ContractDefinitionError("unsupported `@ensures` binder `$lhs`; use `res -> expr` or `((a, b),) -> expr`", file, line))
         end
     else
-        if !(:result in param_names) && _has_free_symbol(pred_raw, :result)
+        if !(:result in param_names) && _mentions_sym(pred_raw, (:result,))
             throw(ContractDefinitionError(
                 "`@ensures` references `result` without binding it; use `@ensures result -> $expr_str`",
                 file, line))
@@ -653,36 +565,12 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
             psym = Symbol("#", pfx, "_req_", func_name, "_", uid, "_", length(req_meta_exprs) + 1)
             psig = _wrap_where(Expr(:call, psym, helper_params...), where_params)
             push!(helper_defs, esc(Expr(:function, psig, Expr(:block, LineNumberNode(cl.line, cl.file), Expr(:meta, :inline), cl.body_expr))))
-            push!(req_meta_exprs, :($(ClauseMeta)(:requires, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)), nothing)))
+            push!(req_meta_exprs, :($(ClauseMeta)(:requires, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)))))
         else
-            old_exprs = Tuple{Symbol, Any, Symbol, Int}[]
-            rewritten_body = _hoist_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), old_exprs, cl.file, cl.line)
-
-            needs_snap = !isempty(old_exprs)
-            ssym = nothing
-            old_arg_raw = nothing
-            snap_unpack = Any[]
-            if needs_snap
-                ssym = Symbol("#", pfx, "_snap_", func_name, "_", uid, "_", length(ens_meta_exprs) + 1)
-                ssig = _wrap_where(Expr(:call, ssym, helper_params...), where_params)
-                snap_elems = Any[]
-                snap_stmts = Any[LineNumberNode(cl.line, cl.file), Expr(:meta, :inline)]
-                for (osym, inner_ex, _, _) in old_exprs
-                    push!(snap_stmts, :(local $osym = $(_old_capture)($inner_ex)))
-                    push!(snap_elems, osym)
-                end
-                push!(snap_stmts, :(return $(OldState)(($(snap_elems...),))))
-                push!(helper_defs, esc(Expr(:function, ssig, Expr(:block, snap_stmts...))))
-                old_arg_raw = gensym(:old_state)
-                for (k, (osym, _, _, _)) in enumerate(old_exprs)
-                    push!(snap_unpack, :(local $osym = $(old_arg_raw).values[$k]))
-                end
-            end
-
+            rewritten_body = _rewrite_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), cl.file, cl.line)
             psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", length(ens_meta_exprs) + 1)
             ret_arg_raw = gensym(:ret_val)
-            extra = needs_snap ? Any[ret_arg_raw, Expr(:(::), old_arg_raw, OldState)] : Any[ret_arg_raw]
-            psig = _wrap_where(Expr(:call, psym, extra..., helper_params...), where_params)
+            psig = _wrap_where(Expr(:call, psym, ret_arg_raw, helper_params...), where_params)
             unpack = Any[LineNumberNode(cl.line, cl.file), Expr(:meta, :inline)]
             if cl.binder_kind === :single
                 push!(unpack, :(local $(cl.binder_syms[1]) = $ret_arg_raw))
@@ -693,10 +581,8 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
                     push!(unpack, :(local $tsym = $ret_arg_raw[$ti]))
                 end
             end
-            push!(helper_defs, esc(Expr(:function, psig, Expr(:block, unpack..., snap_unpack..., rewritten_body))))
-            snap_fn_expr = ssym === nothing ? nothing : esc(ssym)
-            push!(ens_meta_exprs, :($(ClauseMeta)(:ensures, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line),
-                                                  $(esc(psym)), $snap_fn_expr)))
+            push!(helper_defs, esc(Expr(:function, psig, Expr(:block, unpack..., rewritten_body))))
+            push!(ens_meta_exprs, :($(ClauseMeta)(:ensures, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)))))
         end
     end
 

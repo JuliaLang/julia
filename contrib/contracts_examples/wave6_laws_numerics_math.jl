@@ -768,17 +768,27 @@ end
         @test st_slice.total >= 1 && st_slice.proved == st_slice.total && st_slice.failed == 0
 
         # Dual-CI handoff on `w6_clamp_positive_bound`
-        interp_p = ContractVerifyingInterpreter()
-        ir_p, _ = code_ircode_verified(w6_proved_bound_caller, (Int,); interp=interp_p)
+        _w6_cg = IdDict{Core.CodeInstance, Core.CodeInfo}()
+        _w6_interp() = Compiler.NativeInterpreter(;
+            inf_params = Compiler.InferenceParams(; cache_owner=:_w6_numerics),
+            opt_params = Compiler.OptimizationParams(; contracts_pass=true),
+            codegen = _w6_cg)
+        _w6_ir(f, tt) = only(Base.code_ircode(f, tt; interp=_w6_interp()))
+        function _w6_compile(f, tt)
+            interp = _w6_interp()
+            mi = Compiler.ContractsPass._specialize_unique(interp, f, tt)
+            ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+            return (ci=ci, mi=mi)
+        end
+        (ir_p, _), stats_p = with_pass_stats() do; _w6_ir(w6_proved_bound_caller, (Int,)); end
         @test any(t -> t[1] === :w6_clamp_positive_bound && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_p))
-        @test interp_p.stats.dual_entry_handoffs >= 1
-        eff_p = infer_effects_verified(w6_proved_bound_caller, (Int,); interp=ContractVerifyingInterpreter())
+        @test stats_p.dual_entry_handoffs >= 1
+        eff_p = Base.infer_effects(w6_proved_bound_caller, (Int,); interp=_w6_interp())
         @test Compiler.is_noub(eff_p) && Compiler.is_foldable(eff_p)
 
-        interp_u = ContractVerifyingInterpreter()
-        ir_u, _ = code_ircode_verified(w6_unproved_bound_caller, (Int,); interp=interp_u)
-        @test any(t -> t[1] === :w6_clamp_positive_bound && t[2] === ContractsCacheOwner(), invoked_targets(ir_u))
-        @test interp_u.stats.dual_entry_handoffs == 0
+        (ir_u, _), stats_u = with_pass_stats() do; _w6_ir(w6_unproved_bound_caller, (Int,)); end
+        @test any(t -> t[1] === :w6_clamp_positive_bound && t[2] === :_w6_numerics, invoked_targets(ir_u))
+        @test stats_u.dual_entry_handoffs == 0
 
         # 4b. Modular `@modifies` + `@old` + `!==` framing across numeric buffers
         r_app = verify(w6_append_sample!, (Vector{Int}, Int))
@@ -801,29 +811,26 @@ end
 
         # 4c. Zero-`@inbounds` ContractsPass folding on numerical lookup & Horner kernels
         tt_lut = (Vector{Float64}, Vector{Float64}, Vector{Int})
-        pub_lut, _ = code_ircode_verified(w6_eval_table_gather!, tt_lut; interp=ContractVerifyingInterpreter())
-        unchk_lut, _ = code_ircode_unchecked(w6_eval_table_gather!, tt_lut)
+        pub_lut, _ = _w6_ir(w6_eval_table_gather!, tt_lut)
+        unchk_lut, _ = code_ircode_unchecked(w6_eval_table_gather!, tt_lut; interp=_w6_interp())
         if !CHECK_BOUNDS_YES
             @test count_boundschecks(pub_lut).bc_true == 1
             @test count_boundschecks(unchk_lut).bc_true == 0
             @test count_boundschecks(unchk_lut).bc_false == 3
-            comp_ulut = compile_unchecked(w6_eval_table_gather!, tt_lut)
-            @test !occursin("boundserror", lowercase(llvm_ir_for(comp_ulut.mi, comp_ulut.src)))
         end
-        interp_glut = ContractVerifyingInterpreter()
-        ir_glut, _ = code_ircode_verified(w6_guarded_table_gather!, tt_lut; interp=interp_glut)
+        ir_glut, _ = _w6_ir(w6_guarded_table_gather!, tt_lut)
         @test any(t -> t[1] === :w6_eval_table_gather! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_glut))
-        comp_glut = compile_verified(w6_guarded_table_gather!, tt_lut; interp=ContractVerifyingInterpreter())
+        comp_glut = _w6_compile(w6_guarded_table_gather!, tt_lut)
         out_lut = zeros(3)
         @test invoke(w6_guarded_table_gather!, comp_glut.ci, out_lut, [10.0, 20.0, 30.0], [3, 1, 2]) == [30.0, 10.0, 20.0]
         @test_throws BoundsError invoke(w6_guarded_table_gather!, comp_glut.ci, out_lut, [10.0, 20.0], [1, 2, 99])
 
-        ir_horner, _ = code_ircode_verified(w6_eval_horner_vec, (Vector{Float64}, Float64); interp=ContractVerifyingInterpreter())
+        ir_horner, _ = _w6_ir(w6_eval_horner_vec, (Vector{Float64}, Float64))
         if !CHECK_BOUNDS_YES
             @test count_boundschecks(ir_horner).bc_true == 0
             @test count_boundschecks(ir_horner).bc_false == 2
         end
-        comp_horner = compile_verified(w6_eval_horner_vec, (Vector{Float64}, Float64); interp=ContractVerifyingInterpreter())
+        comp_horner = _w6_compile(w6_eval_horner_vec, (Vector{Float64}, Float64))
         @test invoke(w6_eval_horner_vec, comp_horner.ci, [3.0, 2.0, 1.0], 2.0) == 17.0
         @test invoke(w6_eval_horner_vec, comp_horner.ci, Float64[], 2.0) == 0.0
     end

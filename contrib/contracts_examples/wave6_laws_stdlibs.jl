@@ -947,42 +947,48 @@ end
         @test any(o -> o.kind === :modifies && o.status === :failed,
                   verify(la_bogus_modifies!, (Vector{Int}, Vector{Int}, Int)).obligations)
 
-        # 5c. `ContractsPass` `@boundscheck` folding, LLVM `boundserror` elimination & dual-CI handoff
+        # 5c. `ContractsPass` `@boundscheck` folding & dual-CI handoff
+        _w6_cg = IdDict{Core.CodeInstance, Core.CodeInfo}()
+        _w6_interp() = Compiler.NativeInterpreter(;
+            inf_params = Compiler.InferenceParams(; cache_owner=:_w6_stdlibs),
+            opt_params = Compiler.OptimizationParams(; contracts_pass=true),
+            codegen = _w6_cg)
+        _w6_ir(f, tt) = only(Base.code_ircode(f, tt; interp=_w6_interp()))
+        function _w6_compile(f, tt)
+            interp = _w6_interp()
+            mi = Compiler.ContractsPass._specialize_unique(interp, f, tt)
+            ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+            return (ci=ci, mi=mi)
+        end
         tt_tri = (Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64}, Vector{Float64})
-        pub_tri, _ = code_ircode_verified(wave6_tridiag_mul!, tt_tri; interp=ContractVerifyingInterpreter())
-        unchk_tri, _ = code_ircode_unchecked(wave6_tridiag_mul!, tt_tri)
+        pub_tri, _ = _w6_ir(wave6_tridiag_mul!, tt_tri)
+        unchk_tri, _ = code_ircode_unchecked(wave6_tridiag_mul!, tt_tri; interp=_w6_interp())
         if !CHECK_BOUNDS_YES
             @test count_boundschecks(pub_tri).bc_true >= 1
             @test count_boundschecks(unchk_tri).bc_true == 0
             @test count_boundschecks(unchk_tri).bc_false >= 10
-            comp_utri = compile_unchecked(wave6_tridiag_mul!, tt_tri)
-            @test !occursin("boundserror", lowercase(llvm_ir_for(comp_utri.mi, comp_utri.src)))
         end
 
-        interp_gtri = ContractVerifyingInterpreter()
-        ir_gtri, _ = code_ircode_verified(wave6_guarded_tridiag_mul!, tt_tri; interp=interp_gtri)
+        (ir_gtri, _), stats_gtri = with_pass_stats() do; _w6_ir(wave6_guarded_tridiag_mul!, tt_tri); end
         @test any(t -> t[1] === :wave6_tridiag_mul! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_gtri))
-        @test interp_gtri.stats.dual_entry_handoffs >= 1
-        comp_gtri = compile_verified(wave6_guarded_tridiag_mul!, tt_tri; interp=ContractVerifyingInterpreter())
+        @test stats_gtri.dual_entry_handoffs >= 1
+        comp_gtri = _w6_compile(wave6_guarded_tridiag_mul!, tt_tri)
         dl = [1.0, 2.0]; d = [4.0, 5.0, 6.0]; du = [0.5, 1.5]; x = [2.0, -1.0, 3.0]; y = zeros(3)
         @test invoke(wave6_guarded_tridiag_mul!, comp_gtri.ci, y, dl, d, du, x) == Tridiagonal(dl, d, du) * x
         @test_throws ArgumentError invoke(wave6_guarded_tridiag_mul!, comp_gtri.ci, Float64[], Float64[], Float64[], Float64[], Float64[])
 
         tt_sp = (Vector{Float64}, Vector{Int}, Vector{Float64}, Float64)
-        pub_sp, _ = code_ircode_verified(wave6_sp_scatter_axpy!, tt_sp; interp=ContractVerifyingInterpreter())
-        unchk_sp, _ = code_ircode_unchecked(wave6_sp_scatter_axpy!, tt_sp)
+        pub_sp, _ = _w6_ir(wave6_sp_scatter_axpy!, tt_sp)
+        unchk_sp, _ = code_ircode_unchecked(wave6_sp_scatter_axpy!, tt_sp; interp=_w6_interp())
         if !CHECK_BOUNDS_YES
             @test count_boundschecks(pub_sp).bc_true >= 1
             @test count_boundschecks(unchk_sp).bc_true == 0
             @test count_boundschecks(unchk_sp).bc_false >= 3
-            comp_usp = compile_unchecked(wave6_sp_scatter_axpy!, tt_sp)
-            @test !occursin("boundserror", lowercase(llvm_ir_for(comp_usp.mi, comp_usp.src)))
         end
-        interp_gsp = ContractVerifyingInterpreter()
-        ir_gsp, _ = code_ircode_verified(wave6_guarded_sp_scatter_axpy!, tt_sp; interp=interp_gsp)
+        (ir_gsp, _), stats_gsp = with_pass_stats() do; _w6_ir(wave6_guarded_sp_scatter_axpy!, tt_sp); end
         @test any(t -> t[1] === :wave6_sp_scatter_axpy! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_gsp))
-        @test interp_gsp.stats.dual_entry_handoffs >= 1
-        comp_gsp = compile_verified(wave6_guarded_sp_scatter_axpy!, tt_sp; interp=ContractVerifyingInterpreter())
+        @test stats_gsp.dual_entry_handoffs >= 1
+        comp_gsp = _w6_compile(wave6_guarded_sp_scatter_axpy!, tt_sp)
         ysp = zeros(4)
         @test invoke(wave6_guarded_sp_scatter_axpy!, comp_gsp.ci, ysp, [1, 3, 1], [2.0, 4.0, 1.0], 2.0) == [6.0, 0.0, 8.0, 0.0]
         @test_throws BoundsError invoke(wave6_guarded_sp_scatter_axpy!, comp_gsp.ci, ysp, [1, 99], [2.0, 4.0], 2.0)

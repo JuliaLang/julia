@@ -447,7 +447,12 @@ end
 
         # 1b. `ContractsPass` `@boundscheck` folding & same-MI dual-CodeInstance handoff
         tt_g = (Vector{Float64}, Vector{Float64}, Vector{Int})
-        unchk_ir, _ = code_ircode_unchecked(gather_token_weights!, tt_g)
+        _w6_cg = IdDict{Core.CodeInstance, Core.CodeInfo}()
+        _w6_interp() = Compiler.NativeInterpreter(;
+            inf_params = Compiler.InferenceParams(; cache_owner=:_w6_frontend),
+            opt_params = Compiler.OptimizationParams(; contracts_pass=true),
+            codegen = _w6_cg)
+        unchk_ir, _ = code_ircode_unchecked(gather_token_weights!, tt_g; interp=_w6_interp())
         c_unchk = count_boundschecks(unchk_ir)
         if CHECK_BOUNDS_YES
             @test c_unchk.bc_true == 3 && c_unchk.bc_false == 0
@@ -455,22 +460,24 @@ end
             @test c_unchk.bc_true == 0 && c_unchk.bc_false == 3
         end
 
-        interp_g = ContractVerifyingInterpreter()
-        pcall_ir, _ = code_ircode_verified(guarded_gather_token_weights!, tt_g; interp=interp_g)
+        (pcall_ir, _), stats_g = with_pass_stats() do
+            only(Base.code_ircode(guarded_gather_token_weights!, tt_g; interp=_w6_interp()))
+        end
         @test any(t -> t[1] === :gather_token_weights! && t[2] isa UncheckedContractCacheOwner,
                   _invoked_targets(pcall_ir))
-        @test interp_g.stats.dual_entry_handoffs >= 1
-        comp_g = compile_verified(guarded_gather_token_weights!, tt_g; interp=ContractVerifyingInterpreter())
+        @test stats_g.dual_entry_handoffs >= 1
+        interp_cg = _w6_interp()
+        mi_cg = Compiler.ContractsPass._specialize_unique(interp_cg, guarded_gather_token_weights!, tt_g)
+        ci_cg = Compiler.typeinf_ext_toplevel(interp_cg, mi_cg, Compiler.SOURCE_MODE_ABI)
         out_g = zeros(Float64, 3)
-        @test invoke(guarded_gather_token_weights!, comp_g.ci, out_g, [10.0, 20.0, 30.0], [3, 1, 2]) == [30.0, 10.0, 20.0]
-        @test_throws BoundsError invoke(guarded_gather_token_weights!, comp_g.ci, out_g, [10.0, 20.0], [1, 2, 99])
+        @test invoke(guarded_gather_token_weights!, ci_cg, out_g, [10.0, 20.0, 30.0], [3, 1, 2]) == [30.0, 10.0, 20.0]
+        @test_throws BoundsError invoke(guarded_gather_token_weights!, ci_cg, out_g, [10.0, 20.0], [1, 2, 99])
 
         # `count_valid_annot_spans` verification + handoff
         r_hl = @test_verified count_valid_annot_spans(Vector{Int}, Vector{Int}, Int)
         @test all(o -> o.status === :proved, r_hl.obligations)
-        interp_hl = ContractVerifyingInterpreter()
-        ir_ghl, _ = code_ircode_verified(guarded_count_valid_annot_spans,
-                                         (Vector{Int}, Vector{Int}, Int); interp=interp_hl)
+        ir_ghl, _ = only(Base.code_ircode(guarded_count_valid_annot_spans,
+                                          (Vector{Int}, Vector{Int}, Int); interp=_w6_interp()))
         @test any(t -> t[1] === :count_valid_annot_spans && t[2] isa UncheckedContractCacheOwner,
                   _invoked_targets(ir_ghl))
         @test guarded_count_valid_annot_spans([1, 4, 9], [3, 6, 8], 10) == 2

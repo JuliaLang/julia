@@ -148,8 +148,18 @@ function src_inlining_policy(interp::AbstractInterpreter, mi::MethodInstance,
     @nospecialize(src), @nospecialize(info::CallInfo), stmt_flag::UInt32)
     # If we have a generator, but we can't invoke it (because argument type information is lacking),
     # don't inline so we defer its invocation to runtime where we'll have precise type information.
-    if isa(mi.def, Method) && hasgenerator(mi)
-        may_invoke_generator(mi) || return false
+    if isa(mi.def, Method)
+        if hasgenerator(mi)
+            may_invoke_generator(mi) || return false
+        end
+        if isdefined(Compiler, :ContractsPass)
+            opt_p = OptimizationParams(interp)
+            if opt_p.preserve_contract_boundaries
+                ContractsPass._should_preserve_boundary(interp, mi, stmt_flag) && return false
+            elseif opt_p.contracts_pass
+                ContractsPass._is_array_checkbounds(mi) && !is_stmt_inline(stmt_flag) && return false
+            end
+        end
     end
     return src_inlining_policy(interp, src, info, stmt_flag)
 end
@@ -1122,8 +1132,22 @@ end
 
 # run the optimization work
 function optimize(interp::AbstractInterpreter, opt::OptimizationState{I}, caller::InferenceResult) where {I<:AbstractInterpreter}
-    @zone "CC: OPTIMIZER" ir = run_passes_ipo_safe(opt.src, opt)
+    is_unchecked = isdefined(Compiler, :ContractsPass) &&
+                   isdefined(caller, :ci) &&
+                   caller.ci.owner isa ContractsPass.UncheckedContractCacheOwner &&
+                   caller.ci.owner.root === opt.linfo
+    @zone "CC: OPTIMIZER" ir = is_unchecked ?
+        ContractsPass.with_unchecked_root(opt.linfo) do
+            run_passes_ipo_safe(opt.src, opt)
+        end :
+        run_passes_ipo_safe(opt.src, opt)
+    if is_unchecked && pop!(task_local_storage(), ContractsPass._SELF_INVOKING_FLAG, false) === true
+        ContractsPass._mark_self_invoking_ci!(caller.ci)
+    end
     ipo_dataflow_analysis!(interp, opt, ir, caller)
+    if is_unchecked
+        caller.ipo_effects = Effects(caller.ipo_effects; noub=ALWAYS_FALSE)
+    end
     finishopt!(interp, opt, ir)
     return nothing
 end
@@ -1170,6 +1194,9 @@ function run_passes_ipo_safe(
     if made_changes
         @pass "CC: COMPACT_3" ir = compact!(ir, true)
     end
+    @pass "CC: CONTRACTS" ir = (isdefined(Compiler, :ContractsPass) &&
+                                OptimizationParams(sv.inlining.interp).contracts_pass) ?
+                               ContractsPass.contracts_pass!(ir, sv) : ir
     if is_asserts()
         @zone "CC: VERIFY_3" begin
             verify_ir(ir, true, false, optimizer_lattice(sv.inlining.interp), sv.linfo)

@@ -777,18 +777,30 @@ w6_bug6_isdef_empty(x::W6Empty, k::Float64) = isdefined(x, k)
         @test all(o -> o.status === :proved, r_ru.obligations)
 
         # Dual-CodeInstance handoff + unchecked @boundscheck folding on ids_root_union_step!
+        _w6_cg = IdDict{Core.CodeInstance, Core.CodeInfo}()
+        _w6_interp(; contracts_pass=true) = C.NativeInterpreter(;
+            inf_params = C.InferenceParams(; cache_owner=:_w6_compiler),
+            opt_params = C.OptimizationParams(; contracts_pass=contracts_pass),
+            codegen = _w6_cg)
+        function _w6_compile(f, tt)
+            interp = _w6_interp()
+            mi = C.ContractsPass._specialize_unique(interp, f, tt)
+            ci = C.typeinf_ext_toplevel(interp, mi, C.SOURCE_MODE_ABI)
+            return (ci=ci, mi=mi)
+        end
         tt_ru = (Vector{Int}, Vector{Int}, Int, Int)
-        nat_ru = count_boundschecks(code_ircode_verified(ids_root_union_step!, tt_ru; interp=C.NativeInterpreter())[1])
-        unc_ru = count_boundschecks(code_ircode_unchecked(ids_root_union_step!, tt_ru)[1])
+        nat_ru = count_boundschecks(only(Base.code_ircode(ids_root_union_step!, tt_ru; interp=_w6_interp(; contracts_pass=false)))[1])
+        unc_ru = count_boundschecks(code_ircode_unchecked(ids_root_union_step!, tt_ru; interp=_w6_interp())[1])
         if !CHECK_BOUNDS_YES
             @test nat_ru.bc_true >= 3
             @test unc_ru.bc_true == 0 && unc_ru.bc_false == nat_ru.bc_true
         end
-        interp_ru = ContractVerifyingInterpreter()
-        ir_ru_caller, _ = code_ircode_verified(proved_ids_root_union_caller!, tt_ru; interp=interp_ru)
+        (ir_ru_caller, _), stats_ru = with_pass_stats() do
+            only(Base.code_ircode(proved_ids_root_union_caller!, tt_ru; interp=_w6_interp()))
+        end
         @test any(t -> t[1] === :ids_root_union_step! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_ru_caller))
-        @test interp_ru.stats.dual_entry_handoffs >= 1
-        comp_ru = compile_verified(proved_ids_root_union_caller!, tt_ru; interp=ContractVerifyingInterpreter())
+        @test stats_ru.dual_entry_handoffs >= 1
+        comp_ru = _w6_compile(proved_ids_root_union_caller!, tt_ru)
         ps, rs = [1, 2, 3], [0, 0, 0]
         @test invoke(proved_ids_root_union_caller!, comp_ru.ci, ps, rs, 1, 2) === 1
         @test ps == [1, 1, 3] && rs == [1, 0, 0]
@@ -812,14 +824,13 @@ w6_bug6_isdef_empty(x::W6Empty, k::Float64) = isdefined(x, k)
         tt_cru = (Vector{Int}, Vector{Int}, Int)
         r_cru = verify(compact_record_use!, tt_cru)
         @test all(o -> o.status === :proved, r_cru.obligations)
-        unc_cru = count_boundschecks(code_ircode_unchecked(compact_record_use!, tt_cru)[1])
+        unc_cru = count_boundschecks(code_ircode_unchecked(compact_record_use!, tt_cru; interp=_w6_interp())[1])
         if !CHECK_BOUNDS_YES
             @test unc_cru.bc_true == 0 && unc_cru.bc_false >= 2
         end
-        interp_cru = ContractVerifyingInterpreter()
-        ir_cru_caller, _ = code_ircode_verified(proved_compact_record_use_caller!, tt_cru; interp=interp_cru)
+        ir_cru_caller, _ = only(Base.code_ircode(proved_compact_record_use_caller!, tt_cru; interp=_w6_interp()))
         @test any(t -> t[1] === :compact_record_use! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_cru_caller))
-        comp_cru = compile_verified(proved_compact_record_use_caller!, tt_cru; interp=ContractVerifyingInterpreter())
+        comp_cru = _w6_compile(proved_compact_record_use_caller!, tt_cru)
         u_vec, lf_vec = [0, 0, 0], Int[]
         @test invoke(proved_compact_record_use_caller!, comp_cru.ci, u_vec, lf_vec, 2) === nothing
         @test u_vec == [0, 1, 0] && lf_vec == [2]

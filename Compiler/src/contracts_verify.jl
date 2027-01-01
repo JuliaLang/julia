@@ -14,10 +14,7 @@ using ..Compiler: IRCode, CFG, BasicBlock, SSAValue, Argument, PhiNode, PiNode,
                   has_flag, block_for_inst, argextype, singleton_type, widenconst,
                   get_ci_mi, decode_effects, construct_domtree, dominates,
                   DFSTree, DFS!, stmt_effect_flags,
-                  NativeInterpreter, AbstractInterpreter,
-                  CachedMethodTable, InternalMethodTable, InferenceCache,
-                  InferenceParams, OptimizationParams, CallInfo, hasgenerator,
-                  may_invoke_generator, is_stmt_inline, userefs
+                  NativeInterpreter, InferenceParams, OptimizationParams, userefs
 using ..Compiler: Compiler as CC
 using ..IRShow: buildLineInfoNode
 
@@ -30,58 +27,18 @@ end
 
 struct _VerifyCacheOwner end
 
-struct _VerifyInterpreter <: AbstractInterpreter
-    world::UInt
-    method_table::CachedMethodTable{InternalMethodTable}
-    inf_cache::InferenceCache
-    inf_params::InferenceParams
-    opt_params::OptimizationParams
-end
-
-function _VerifyInterpreter(world::UInt = Base.get_world_counter())
-    curr_max_world = Base.get_world_counter()
-    if world == typemax(UInt)
-        world = curr_max_world
-    end
-    mt = CachedMethodTable(InternalMethodTable(world))
-    return _VerifyInterpreter(world, mt, InferenceCache(), InferenceParams(), OptimizationParams())
-end
-
-CC.InferenceParams(interp::_VerifyInterpreter) = interp.inf_params
-CC.OptimizationParams(interp::_VerifyInterpreter) = interp.opt_params
-CC.get_inference_world(interp::_VerifyInterpreter) = interp.world
-CC.get_inference_cache(interp::_VerifyInterpreter) = interp.inf_cache
-CC.cache_owner(::_VerifyInterpreter) = _VerifyCacheOwner()
-CC.method_table(interp::_VerifyInterpreter) = interp.method_table
-CC.may_discard_trees(::_VerifyInterpreter) = false
-
-# Treat `@axiom` methods as modular `:invoke` boundaries during static `verify` so
-# ground-truth Base mutators (`Base._push!`, `Base.pop!`, `Base.empty!`, etc.) are
-# consumed via their `@axiom` specs instead of exposing internal `@inbounds` loops.
-function CC.src_inlining_policy(interp::_VerifyInterpreter, mi::Core.MethodInstance,
-                                @nospecialize(src), @nospecialize(info::CallInfo), stmt_flag::UInt32)
-    if mi.def isa Method
-        if hasgenerator(mi) && !may_invoke_generator(mi)
-            return false
-        end
-        if isdefined(Base.Experimental, :Contracts) && !is_stmt_inline(stmt_flag)
-            cmeta = _contracts_mod().contract_of(mi.def::Method; world=interp.world)
-            if cmeta !== nothing && cmeta.is_axiom
-                return false
-            end
-        end
-    end
-    return CC.src_inlining_policy(interp, src, info, stmt_flag)
-end
-
 function _get_ircode(@nospecialize(f), @nospecialize(argtypes::Tuple);
                      optimize_until::Union{Int, String, Nothing}=nothing,
                      world::UInt=Base.get_world_counter())
-    return Base.code_ircode(f, argtypes; interp=_VerifyInterpreter(world), optimize_until=optimize_until)
+    interp = NativeInterpreter(world;
+        inf_params = InferenceParams(; cache_owner=_VerifyCacheOwner()),
+        opt_params = OptimizationParams(; contracts_pass=false, preserve_contract_boundaries=true))
+    return Base.code_ircode(f, argtypes; interp=interp, optimize_until=optimize_until)
 end
 
 function _get_effects(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    return Base.infer_effects(f, argtypes; interp=NativeInterpreter())
+    return Base.infer_effects(f, argtypes;
+        interp=NativeInterpreter(; opt_params=OptimizationParams(; contracts_pass=false)))
 end
 
 # ============================================================================
@@ -95,40 +52,8 @@ struct LostFact
     reason::String
 end
 
-"""
-    AuditSite
-
-Diagnostic record for a single `@inbounds`-elided bounds check, propagated
-`@boundscheck`, or uninlined `IR_FLAG_INBOUNDS` call site.
-
-`status` is one of:
-- `:proved`              — bounds check is statically discharged by Stage 1 solver
-- `:needs_precondition`  — unproved, with a concrete suggested `@requires` clause
-- `:unproved`            — unproved (with fact-loss provenance if a fact was invalidated)
-- `:skipped`             — skipped in v1 (floating-point/NaN, closure, or non-vector target)
-"""
-struct AuditSite
-    kind::Symbol              # :boundscheck_false | :boundscheck_propagate | :inbounds_call
-    status::Symbol            # :proved | :needs_precondition | :unproved | :skipped
-    stmt_idx::Int
-    file::Symbol
-    line::Int
-    need_desc::String
-    suggestion::String
-    provenance::Vector{String}
-end
-
-struct AuditReport
-    func_name::Symbol
-    method::Union{Method, Nothing}
-    argtypes::Tuple
-    sites::Vector{AuditSite}
-    warnings::Vector{String}
-    inference_ok::Bool
-end
-
 struct VerificationObligation
-    kind::Symbol              # :boundscheck | :inbounds_call | :callee_requires | :ensures | :inference | :rcjulia
+    kind::Symbol              # :boundscheck | :inbounds_call | :callee_requires | :ensures | :modifies | :inference | :rcjulia
     status::Symbol            # :proved | :needs_precondition | :failed | :skipped | :trusted
     stmt_idx::Int
     file::Symbol
@@ -145,37 +70,43 @@ struct VerificationReport
     obligations::Vector{VerificationObligation}
     warnings::Vector{String}
     rcjulia_ok::Bool
+    consulted_contracts::Vector{Tuple{Method, Any, Tuple, Any}}
+end
+VerificationReport(func_name::Symbol, method::Union{Method, Nothing}, argtypes::Tuple,
+                   obligations::Vector{VerificationObligation}, warnings::Vector{String},
+                   rcjulia_ok::Bool) =
+    VerificationReport(func_name, method, argtypes, obligations, warnings, rcjulia_ok,
+                       Tuple{Method, Any, Tuple, Any}[])
+
+const _CONSULTED_STACK_KEY = :_ContractsVerifier_consulted_stack
+
+function _push_consulted_tracker!()
+    tls = task_local_storage()
+    stack = get(tls, _CONSULTED_STACK_KEY, nothing)
+    if stack === nothing
+        stack = Vector{Vector{Tuple{Method, Any, Tuple, Any}}}()
+        tls[_CONSULTED_STACK_KEY] = stack
+    end
+    buf = Tuple{Method, Any, Tuple, Any}[]
+    push!(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}}, buf)
+    return stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}}, buf
 end
 
-function Base.show(io::IO, r::AuditReport)
-    n_proved = count(s -> s.status === :proved, r.sites)
-    n_needs  = count(s -> s.status === :needs_precondition, r.sites)
-    n_unp    = count(s -> s.status === :unproved, r.sites)
-    n_skip   = count(s -> s.status === :skipped, r.sites)
-    println(io, "AuditReport for ", r.func_name, r.argtypes,
-            " — ", length(r.sites), " site(s): ",
-            n_proved, " proved, ", n_needs, " needs precondition, ",
-            n_unp, " unproved, ", n_skip, " skipped")
-    for s in r.sites
-        tag, color = s.status === :proved             ? ("PROVED", :green) :
-                     s.status === :needs_precondition ? ("NEEDS ", :yellow) :
-                     s.status === :skipped            ? ("SKIP  ", :cyan) :
-                                                        ("FAILED", :red)
-        print(io, "  ")
-        printstyled(io, tag; bold=true, color=color)
-        println(io, "  ", s.file, ":", s.line, "  (", s.kind, " %", s.stmt_idx, ")  needs ", s.need_desc)
-        if !isempty(s.suggestion)
-            printstyled(io, "          suggest: "; color=:yellow)
-            println(io, s.suggestion)
-        end
-        for p in s.provenance
-            println(io, "          ", p)
-        end
+function _record_consulted_contract!(m::Method, cmeta, @nospecialize(pred_argtypes::Tuple), @nospecialize(ret_t)=nothing)
+    stack = get(task_local_storage(), _CONSULTED_STACK_KEY, nothing)
+    if stack !== nothing && !isempty(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})
+        push!((stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})[end], (m, cmeta, pred_argtypes, ret_t))
     end
-    for w in r.warnings
-        printstyled(io, "  NOTE    "; color=:light_black)
-        println(io, w)
+    return nothing
+end
+
+function _merge_consulted_contracts!(entries::Vector{Tuple{Method, Any, Tuple, Any}})
+    isempty(entries) && return nothing
+    stack = get(task_local_storage(), _CONSULTED_STACK_KEY, nothing)
+    if stack !== nothing && !isempty(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})
+        append!((stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})[end], entries)
     end
+    return nothing
 end
 
 function Base.show(io::IO, r::VerificationReport)
@@ -337,11 +268,6 @@ struct SSATerm <: AbstractTerm
     id::Int
 end
 
-# Separate SSA namespace strictly for `@requires` / `@ensures` predicate IR (prevents SSA ID leaks!)
-struct PredSSATerm <: AbstractTerm
-    id::Int
-end
-
 # Return-value placeholder term used in `@ensures` predicate summaries
 struct RetTerm <: AbstractTerm end
 
@@ -433,6 +359,9 @@ mutable struct FactState
     half_diff::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
     # Midpoint upper bound `m => (u1, u2)` means `2 * m <= u1 + u2` in Z
     midpoint_upper::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
+    # Raw syntactic `Int64` affine offset `ssa_id => (base, off)` for predicate constraint export
+    # (overflow-checked at use/application time via `_term_offset_no_ovf`)
+    raw_affine::Dict{Int, Tuple{AbstractTerm, Int64}}
 end
 
 function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
@@ -462,6 +391,7 @@ function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
         Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
         Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
         Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
+        Dict{Int, Tuple{AbstractTerm, Int64}}(),
     )
 end
 
@@ -492,6 +422,7 @@ function _copy_state(st::FactState)
         copy(st.nonneg_sum),
         copy(st.half_diff),
         copy(st.midpoint_upper),
+        copy(st.raw_affine),
     )
 end
 
@@ -531,8 +462,6 @@ function _term_name(st::FactState, t::AbstractTerm)
         return "@old(" * _term_name(st, t.inner) * ")"
     elseif t isa SSATerm
         return "%$(t.id)"
-    elseif t isa PredSSATerm
-        return "p%$(t.id)"
     elseif t isa LenTerm
         return "length(" * _term_name(st, t.arr) * ")"
     elseif t isa DimTerm
@@ -1197,9 +1126,9 @@ end
 # 4. Shared Statement Effect Classifier & IR Utilities (Default = HAVOC!)
 # ============================================================================
 
-function _val_to_term(x; pred_mode::Bool=false)
+function _val_to_term(x)
     if x isa SSAValue
-        return pred_mode ? PredSSATerm(x.id) : SSATerm(x.id)
+        return SSATerm(x.id)
     elseif x isa Argument
         return ArgTerm(x.n)
     elseif x isa Int64
@@ -1438,7 +1367,7 @@ function _compute_rpo(cfg::CFG)
 end
 
 # ============================================================================
-# 5. Sound Precondition, Snapshot & Postcondition Fact Analysis
+# 5. Sound Precondition & Postcondition Fact Analysis (Unified on `_analyze_ircode`)
 # ============================================================================
 
 function _ingest_own_requires!(st::FactState, meta, argtypes::Tuple;
@@ -1448,15 +1377,11 @@ function _ingest_own_requires!(st::FactState, meta, argtypes::Tuple;
     for cl in meta.requires
         pf = cmod.predicate_function(meta, cl)
         pf === nothing && continue
-        pirs = try
-            _get_ircode(pf, argtypes; optimize_until="CC: COMPACT_1", world=world)
-        catch
-            Any[]
-        end
-        isempty(pirs) && continue
-        pir = pirs[1].first
-        pir isa IRCode || continue
-        _extract_predicate_facts_sound!(st, pir, cl.line, cl.expr_str)
+        pres = _get_pred_summary(pf, argtypes, world, false, st.arg_names, cl.line, cl.expr_str)
+        (pres === nothing || pres.necessary === nothing) && continue
+        off = meta.has_self_param ? 1 : 0
+        arg_map = Dict{Int, AbstractTerm}(i => ArgTerm(i - off) for i in 2:max(length(argtypes) + 1, 16))
+        _export_state_facts!(st, pres.necessary, nothing, arg_map, cl.line, "@requires $(cl.expr_str)")
         ingested = true
     end
     return ingested
@@ -1479,7 +1404,7 @@ function _constraint_is_exportable(cf)
     elseif k === :not
         return _constraint_is_exportable(cf[2])
     elseif k === :le || k === :lt || k === :eq || k === :mightalias || k === :egal_arr ||
-           k === :checkbounds_arr || k === :checkbounds_scalar
+           k === :checkbounds_arr || k === :checkbounds_scalar || k === :ult_bounds
         return _is_exportable_term(cf[2]) && _is_exportable_term(cf[3])
     elseif k === :le_off || k === :lt_off || k === :eq_off
         return _is_exportable_term(cf[2]) && _is_exportable_term(cf[4])
@@ -1509,354 +1434,270 @@ function _subst_term(t::AbstractTerm, ret_term::Union{AbstractTerm, Nothing}, ar
     return nothing
 end
 
-# Extract entry-state symbolic terms for each slot `k` of `OldState((v1, v2, ...))`
-# returned by a clause's snapshot function `sf`. Maps `@old(length(v))` to
-# `EntryTerm(LenTerm(ArgTerm(k), 0))` (at entry `h_size = 0`).
-function _extract_snapshot_terms(sir::IRCode)
-    cmod = _contracts_mod()
-    s_terms = Dict{Int, AbstractTerm}()
-    s_tuples = Dict{Int, Vector{Union{AbstractTerm, Nothing}}}()
-    s_oldstates = Dict{Int, Vector{Union{AbstractTerm, Nothing}}}()
-
-    function resolve_sval(x)
-        if x isa SSAValue
-            return get(s_terms, x.id, nothing)
-        elseif x isa Argument
-            return ArgTerm(x.n)
-        elseif x isa Int64
-            return ConstTerm(x)
-        elseif x isa Core.Const && x.val isa Int64
-            return ConstTerm(x.val)
-        end
-        return nothing
+# Remap `@ensures` predicate terms: `Argument(2)` is `RetTerm()`, `Argument(k >= 3)` is `ArgTerm(k - 1)`.
+function _remap_ensures_term(t::AbstractTerm)
+    if t isa ArgTerm
+        return t.id == 2 ? RetTerm() : ArgTerm(t.id - 1)
+    elseif t isa EntryTerm
+        return EntryTerm(_remap_ensures_term(t.inner))
+    elseif t isa LenTerm
+        return LenTerm(_remap_ensures_term(t.arr), t.h_size)
+    elseif t isa DimTerm
+        return DimTerm(_remap_ensures_term(t.arr), t.dim, t.h_size)
     end
-
-    ret_slots = nothing
-    n_returns = 0
-
-    for i in 1:length(sir.stmts)
-        stmt = sir.stmts.stmt[i]
-        if stmt isa ReturnNode && isdefined(stmt, :val)
-            n_returns += 1
-            rv = stmt.val
-            if rv isa SSAValue && haskey(s_oldstates, rv.id)
-                ret_slots = s_oldstates[rv.id]
-            else
-                ret_slots = nothing
-            end
-            continue
-        end
-        if Meta.isexpr(stmt, :new) && length(stmt.args) >= 2
-            lt = try widenconst(argextype(SSAValue(i), sir)) catch; Any end
-            if lt <: cmod.OldState && stmt.args[2] isa SSAValue && haskey(s_tuples, stmt.args[2].id)
-                s_oldstates[i] = s_tuples[stmt.args[2].id]
-            end
-            continue
-        end
-        callee = _resolve_callee(stmt, sir)
-        args = _call_args(stmt)
-        if callee === Base.length && length(args) == 1 &&
-           (_is_vector_type(sir, args[1]) || _is_memory_type(sir, args[1]))
-            at = resolve_sval(args[1])
-            at !== nothing && (s_terms[i] = EntryTerm(LenTerm(at, 0)))
-        elseif callee === cmod._old_capture && length(args) >= 1
-            t = resolve_sval(args[1])
-            t !== nothing && (s_terms[i] = t)
-        elseif callee === Core.tuple
-            elems = Union{AbstractTerm, Nothing}[resolve_sval(a) for a in args]
-            s_tuples[i] = elems
-        elseif callee === cmod.OldState && length(args) == 1 &&
-               args[1] isa SSAValue && haskey(s_tuples, args[1].id)
-            s_oldstates[i] = s_tuples[args[1].id]
-        end
-    end
-
-    out = Dict{Int, AbstractTerm}()
-    if n_returns == 1 && ret_slots !== nothing
-        for (k, t) in enumerate(ret_slots)
-            if t !== nothing && _is_exportable_term(t)
-                out[k] = t
-            end
-        end
-    end
-    return out
+    return t
 end
 
-# Analyze a predicate's `COMPACT_1` IR into a `FactState` (for assuming necessary facts)
-# AND an optional `Vector{Any}` of exact conjunctive constraints (only populated when the
-# predicate has a single pure conjunctive true-return path with all exportable terms —
-# sound for proving `@ensures` and callee `@requires`!).
-# When `is_ensures=true`:
-# - without snapshots (`snap_terms === nothing`): `Argument(2)` is `RetTerm()`, `Argument(k >= 3)` -> `ArgTerm(k - 1)`.
-# - with snapshots (`snap_terms !== nothing`): `Argument(2)` is `RetTerm()`, `Argument(3)` is `OldState`,
-#   `Argument(k >= 4)` -> `ArgTerm(k - 2)`, and `Argument(3).values[slot]` -> `snap_terms[slot]`.
-function _analyze_predicate_ir(pir::IRCode, arg_names::Dict{Int, Symbol}, line::Int, desc::String;
-                               is_ensures::Bool=false,
-                               snap_terms::Union{Dict{Int, AbstractTerm}, Nothing}=nothing)
-    rpo = _compute_rpo(pir.cfg)
-    nbb = length(pir.cfg.blocks)
-    in_edges = Dict{Tuple{Int, Int}, FactState}()
-    true_return_states = FactState[]
-    has_unmodeled_cond = false
-
-    p_len = Dict{Int, AbstractTerm}()
-    p_affine = Dict{Int, Tuple{AbstractTerm, Int64}}()
-    p_bool = Dict{Int, Any}()
-    old_values_ssas = Set{Int}()
-    has_snap = snap_terms !== nothing
-
-    function map_val(x)
-        if x isa Argument
-            if is_ensures
-                if x.n == 2
-                    return RetTerm()
-                elseif has_snap
-                    return x.n >= 4 ? ArgTerm(x.n - 2) : nothing
-                else
-                    return x.n >= 3 ? ArgTerm(x.n - 1) : nothing
-                end
-            else
-                return ArgTerm(x.n)
-            end
-        end
-        return _val_to_term(x; pred_mode=true)
+function _remap_ensures_constraint(cf)
+    k = cf[1]
+    if k === :and
+        return (:and, _remap_ensures_constraint(cf[2]), _remap_ensures_constraint(cf[3]))
+    elseif k === :not
+        return (:not, _remap_ensures_constraint(cf[2]))
+    elseif k === :le || k === :lt || k === :eq || k === :egal_arr || k === :ult_bounds
+        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]))
+    elseif k === :mightalias || k === :checkbounds_scalar
+        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]), cf[4])
+    elseif k === :checkbounds_arr
+        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]), cf[4], cf[5], cf[6])
+    elseif k === :le_off || k === :lt_off || k === :eq_off
+        return (k, _remap_ensures_term(cf[2]), cf[3], _remap_ensures_term(cf[4]), cf[5])
     end
+    return cf
+end
 
-    pterm(x) = (x isa SSAValue && haskey(p_len, x.id)) ? p_len[x.id] : map_val(x)
-    function paffine(x)
-        if x isa SSAValue && haskey(p_affine, x.id)
-            return p_affine[x.id]
-        end
-        t = pterm(x)
-        return t === nothing ? nothing : (t, Int64(0))
+function _remap_ensures_state(src::FactState)
+    dst = FactState(src.arg_names)
+    for (t, (lo, hi)) in src.intervals
+        _is_exportable_term(t) || continue
+        _tighten_interval!(dst, _remap_ensures_term(t), lo, hi)
     end
+    for ((a, b), c) in src.diffs
+        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
+        _add_diff!(dst, _remap_ensures_term(a), _remap_ensures_term(b), c)
+    end
+    for (arr, eb) in src.elem_bounds
+        (_is_exportable_term(arr) && _is_exportable_term(eb.lo) && _is_exportable_term(eb.hi)) || continue
+        dst.elem_bounds[_remap_ensures_term(arr)] = ElemBound(
+            _remap_ensures_term(eb.lo), _remap_ensures_term(eb.hi),
+            0, 0, eb.elem_type, eb.established_line, eb.desc)
+    end
+    for (a, b) in src.non_aliasing
+        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
+        push!(dst.non_aliasing, (_remap_ensures_term(a), _remap_ensures_term(b)))
+    end
+    for (a, b) in src.not_egal
+        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
+        push!(dst.not_egal, (_remap_ensures_term(a), _remap_ensures_term(b)))
+    end
+    return dst
+end
 
-    for i in 1:length(pir.stmts)
-        stmt = pir.stmts.stmt[i]
-        callee = _resolve_callee(stmt, pir)
-        args = _call_args(stmt)
-
-        if has_snap && (callee === Base.getproperty || callee === Core.getfield) &&
-           length(args) == 2 && args[1] isa Argument && args[1].n == 3 &&
-           (args[2] === QuoteNode(:values) || args[2] === :values || args[2] === 1)
-            push!(old_values_ssas, i)
-        elseif has_snap && (callee === Base.getindex || callee === Core.getfield) &&
-               length(args) == 2 && args[1] isa SSAValue && (args[1].id in old_values_ssas) &&
-               args[2] isa Integer
-            slot = Int(args[2])
-            if haskey(snap_terms, slot)
-                p_len[i] = snap_terms[slot]
-            end
-        elseif callee === Base.length && length(args) == 1 &&
-               (_is_vector_type(pir, args[1]) || _is_memory_type(pir, args[1]))
-            at = map_val(args[1])
-            at !== nothing && (p_len[i] = LenTerm(at, 0))
-        elseif (callee === Base.:(+) || callee === Base.Intrinsics.add_int) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                if a2[1] isa ConstTerm
-                    c_add, o1 = Base.Checked.add_with_overflow(a2[1].val, a2[2])
-                    if !o1
-                        if a1[1] isa ConstTerm
-                            v1, o2 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
-                            v2, o3 = Base.Checked.add_with_overflow(v1, c_add)
-                            (!o2 && !o3) && (p_len[i] = ConstTerm(v2))
-                        else
-                            noff, o2 = Base.Checked.add_with_overflow(a1[2], c_add)
-                            !o2 && (p_affine[i] = (a1[1], noff))
-                        end
-                    end
-                elseif a1[1] isa ConstTerm
-                    c_add, o1 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
-                    if !o1
-                        noff, o2 = Base.Checked.add_with_overflow(a2[2], c_add)
-                        !o2 && (p_affine[i] = (a2[1], noff))
-                    end
-                end
-            end
-        elseif (callee === Base.:(-) || callee === Base.Intrinsics.sub_int) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing && a2[1] isa ConstTerm
-                c_sub, o1 = Base.Checked.add_with_overflow(a2[1].val, a2[2])
-                if !o1
-                    if a1[1] isa ConstTerm
-                        v1, o2 = Base.Checked.add_with_overflow(a1[1].val, a1[2])
-                        v2, o3 = Base.Checked.sub_with_overflow(v1, c_sub)
-                        (!o2 && !o3) && (p_len[i] = ConstTerm(v2))
-                    else
-                        noff, o2 = Base.Checked.sub_with_overflow(a1[2], c_sub)
-                        !o2 && (p_affine[i] = (a1[1], noff))
-                    end
-                end
-            end
-        elseif callee === Base.isempty && length(args) == 1 &&
-               (_is_vector_type(pir, args[1]) || _is_memory_type(pir, args[1]))
-            at = map_val(args[1])
-            # `isempty(v)` <==> `length(v) <= 0` (since `length(v) >= 0`); `!isempty(v)` <==> `1 <= length(v)`!
-            at !== nothing && (p_bool[i] = (:le, LenTerm(at, 0), ConstTerm(0)))
-        elseif callee === Base.checkbounds && length(args) == 3
-            a1t = try singleton_type(argextype(args[1], pir)) catch; nothing end
-            if a1t === Bool && _is_array_or_memory_type(pir, args[2])
-                tgt = map_val(args[2])
-                idx = map_val(args[3])
-                if tgt !== nothing && idx !== nothing
-                    elT = _array_eltype(pir, args[3])
-                    if elT <: Integer && elT !== Bool && _is_array_or_memory_type(pir, args[3])
-                        p_bool[i] = (:checkbounds_arr, tgt, idx, elT, 0, 0)
-                    elseif (try widenconst(argextype(args[3], pir)) catch; Any end) <: Integer
-                        p_bool[i] = (:checkbounds_scalar, tgt, idx, 0)
-                    end
-                end
-            end
-        elseif callee === Base.mightalias && length(args) == 2
-            t1, t2 = map_val(args[1]), map_val(args[2])
-            if t1 !== nothing && t2 !== nothing &&
-               _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
-                p_bool[i] = (:mightalias, t1, t2, 0)
-            end
-        elseif (callee === Core.:(===) || callee === Base.:(!==)) && length(args) == 2 &&
-               _is_array_or_memory_type(pir, args[1]) && _is_array_or_memory_type(pir, args[2])
-            t1, t2 = map_val(args[1]), map_val(args[2])
-            if t1 !== nothing && t2 !== nothing
-                p_bool[i] = callee === Core.:(===) ? (:egal_arr, t1, t2) : (:not, (:egal_arr, t1, t2))
-            end
-        elseif (callee === Base.:(!) || callee === Base.Intrinsics.not_int) && length(args) == 1
-            if args[1] isa SSAValue && haskey(p_bool, args[1].id)
-                p_bool[i] = (:not, p_bool[args[1].id])
-            end
-        elseif (callee === Base.:(&) || callee === Base.Intrinsics.and_int) && length(args) == 2
-            if args[1] isa SSAValue && args[2] isa SSAValue &&
-               haskey(p_bool, args[1].id) && haskey(p_bool, args[2].id)
-                p_bool[i] = (:and, p_bool[args[1].id], p_bool[args[2].id])
-            end
-        elseif (callee === Base.:(<=) || callee === Base.Intrinsics.sle_int) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:le, a1[1], a2[1]) :
-                            (:le_off, a1[1], a1[2], a2[1], a2[2])
-            end
-        elseif (callee === Base.:(<) || callee === Base.Intrinsics.slt_int) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:lt, a1[1], a2[1]) :
-                            (:lt_off, a1[1], a1[2], a2[1], a2[2])
-            end
-        elseif callee === Base.:(>=) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:le, a2[1], a1[1]) :
-                            (:le_off, a2[1], a2[2], a1[1], a1[2])
-            end
-        elseif callee === Base.:(>) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:lt, a2[1], a1[1]) :
-                            (:lt_off, a2[1], a2[2], a1[1], a1[2])
-            end
-        elseif (callee === Base.:(==) || callee === Core.:(===)) && length(args) == 2 &&
-               _is_int64(pir, args[1]) && _is_int64(pir, args[2])
-            a1, a2 = paffine(args[1]), paffine(args[2])
-            if a1 !== nothing && a2 !== nothing
-                p_bool[i] = (a1[2] == 0 && a2[2] == 0) ? (:eq, a1[1], a2[1]) :
-                            (:eq_off, a1[1], a1[2], a2[1], a2[2])
-            end
+# Resolve a term in `st` to `(exportable_base, Int64_offset)` for constraint export.
+function _resolve_exportable_affine(st::FactState, t::AbstractTerm)
+    ct = _canon(st, t)
+    _is_exportable_term(ct) && return (ct, Int64(0))
+    if ct isa SSATerm && haskey(st.raw_affine, ct.id)
+        base, off = st.raw_affine[ct.id]
+        cb = _canon(st, base)
+        _is_exportable_term(cb) && return (cb, off)
+    end
+    lo, hi = _get_interval(st, ct)
+    lo == hi && return (ConstTerm(lo), Int64(0))
+    for ((a, b), off) in st.diffs
+        if a == ct && _is_exportable_term(b) && !(b isa ConstTerm) &&
+           off != typemin(Int64) && get(st.diffs, (b, ct), nothing) === -off
+            return (b, off)
         end
     end
+    return nothing
+end
 
-    # Collect exact conjunctive constraints along a single-path conjunctive predicate
-    exact_conjuncts = Any[]
-    is_pure_conjunction = true
+function _export_bool_constraint(st::FactState, be)
+    be === nothing && return nothing
+    k = be[1]
+    if k === :and
+        ea = _export_bool_constraint(st, be[2])
+        eb = _export_bool_constraint(st, be[3])
+        return (ea === nothing || eb === nothing) ? nothing : (:and, ea, eb)
+    elseif k === :not
+        ei = _export_bool_constraint(st, be[2])
+        return ei === nothing ? nothing : (:not, ei)
+    elseif k === :le || k === :lt || k === :eq
+        aa = _resolve_exportable_affine(st, be[2])
+        bb = _resolve_exportable_affine(st, be[3])
+        (aa === nothing || bb === nothing) && return nothing
+        if aa[2] == 0 && bb[2] == 0
+            return (k, aa[1], bb[1])
+        else
+            ok = k === :le ? :le_off : k === :lt ? :lt_off : :eq_off
+            return (ok, aa[1], aa[2], bb[1], bb[2])
+        end
+    elseif k === :ult_bounds || k === :egal_arr
+        ca, cb = _canon(st, be[2]), _canon(st, be[3])
+        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb) : nothing
+    elseif k === :mightalias || k === :checkbounds_scalar
+        ca, cb = _canon(st, be[2]), _canon(st, be[3])
+        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb, 0) : nothing
+    elseif k === :checkbounds_arr
+        ca, cb = _canon(st, be[2]), _canon(st, be[3])
+        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb, be[4], 0, 0) : nothing
+    end
+    return nothing
+end
 
-    for bb_idx in rpo
+_is_const_bool(x, val::Bool) = x === val || (x isa Core.Const && x.val === val)
+
+# Summarize a predicate's normal inlined IR using the SAME `_analyze_ircode` abstract
+# interpreter: computes both `necessary` (sound join of all true-returning states) and
+# `sufficient` (exact conjunctive constraints when a unique loop-free true-return path exists).
+function _summarize_predicate_ircode(pir::IRCode, pred_argtypes::Tuple, line::Int, desc::String;
+                                     is_ensures::Bool=false, world::UInt=Base.get_world_counter())
+    res = _analyze_ircode(pir, nothing, pred_argtypes, :predicate, line;
+                          world=world, allow_own_requires=false)
+    stmt_states = res.stmt_states
+    in_edges = res.in_edges
+    dead_edges = res.dead_edges
+    has_loops = !isempty(_find_natural_loops(pir))
+
+    true_states = FactState[]
+    # Each entry: `(start_bb, return_constraint_or_nothing, return_cond_ok::Bool)`
+    true_branches = Tuple{Int, Any, Bool}[]
+
+    for bb_idx in 1:length(pir.cfg.blocks)
         bb = pir.cfg.blocks[bb_idx]
-        if bb_idx == 1
-            st = FactState(arg_names)
-        else
-            inc = FactState[]
-            missing_pred = false
-            for p in bb.preds
-                p == 0 && continue
-                haskey(in_edges, (p, bb_idx)) ? push!(inc, in_edges[(p, bb_idx)]) : (missing_pred = true)
-            end
-            if isempty(inc) || missing_pred
-                st = FactState(arg_names)
-                is_pure_conjunction = false
-            else
-                length(inc) > 1 && (is_pure_conjunction = false)
-                st = _copy_state(inc[1])
-                for k in 2:length(inc); st = _join_states(st, inc[k]); end
-            end
-        end
+        ret_idx = bb.stmts.stop
+        stmt = pir.stmts.stmt[ret_idx]
+        (stmt isa ReturnNode && isdefined(stmt, :val) && haskey(stmt_states, ret_idx)) || continue
+        rval = stmt.val
+        _is_const_bool(rval, false) && continue
+        st_ret = stmt_states[ret_idx]
 
-        last_st = pir.stmts.stmt[bb.stmts.stop]
-        if last_st isa GotoIfNot
-            cf = last_st.cond isa SSAValue ? get(p_bool, last_st.cond.id, nothing) : nothing
-            if cf === nothing
-                has_unmodeled_cond = true
-                is_pure_conjunction = false
+        if _is_const_bool(rval, true)
+            push!(true_states, _copy_state(st_ret))
+            push!(true_branches, (bb_idx, nothing, true))
+        elseif rval isa SSAValue
+            rstmt = pir.stmts.stmt[rval.id]
+            if rstmt isa PhiNode && (rval.id in bb.stmts)
+                for k in 1:length(rstmt.edges)
+                    pred = Int(rstmt.edges[k])
+                    ((pred, bb_idx) in dead_edges || !haskey(in_edges, (pred, bb_idx))) && continue
+                    isassigned(rstmt.values, k) || continue
+                    pval = rstmt.values[k]
+                    _is_const_bool(pval, false) && continue
+                    est = _copy_state(in_edges[(pred, bb_idx)])
+                    if _is_const_bool(pval, true)
+                        push!(true_states, est)
+                        push!(true_branches, (pred, nothing, true))
+                    elseif pval isa SSAValue && haskey(est.bool_exprs, pval.id)
+                        be = est.bool_exprs[pval.id]
+                        exp = _export_bool_constraint(est, be)
+                        _apply_bool_fact!(est, be, true, line, desc)
+                        exp !== nothing && _apply_bool_fact!(est, exp, true, line, desc)
+                        push!(true_states, est)
+                        push!(true_branches, (pred, exp, exp !== nothing))
+                    else
+                        push!(true_states, est)
+                        push!(true_branches, (pred, nothing, false))
+                    end
+                end
+            elseif haskey(st_ret.bool_exprs, rval.id)
+                st2 = _copy_state(st_ret)
+                be = st2.bool_exprs[rval.id]
+                exp = _export_bool_constraint(st2, be)
+                _apply_bool_fact!(st2, be, true, line, desc)
+                exp !== nothing && _apply_bool_fact!(st2, exp, true, line, desc)
+                push!(true_states, st2)
+                push!(true_branches, (bb_idx, exp, exp !== nothing))
+            elseif haskey(st_ret.bool_phi_branches, rval.id)
+                t_list = FactState[bs for (b, bs) in st_ret.bool_phi_branches[rval.id] if b]
+                if !isempty(t_list)
+                    jt = _copy_state(t_list[1])
+                    for k in 2:length(t_list); jt = _join_states(jt, t_list[k]); end
+                    push!(true_states, jt)
+                    push!(true_branches, (bb_idx, nothing, false))
+                end
             else
-                # In `a && b`, `GotoIfNot(a, ret_false)` jumps to `return false`
-                dest_bb = pir.cfg.blocks[last_st.dest]
-                dest_last = pir.stmts.stmt[dest_bb.stmts.stop]
-                if dest_last isa ReturnNode && isdefined(dest_last, :val) && dest_last.val === false
-                    push!(exact_conjuncts, cf)
-                else
-                    is_pure_conjunction = false
-                end
-            end
-            if bb_idx + 1 <= nbb && (bb_idx + 1) in bb.succs
-                st_t = _copy_state(st)
-                cf !== nothing && _apply_bool_fact!(st_t, cf, true, line, desc)
-                in_edges[(bb_idx, bb_idx + 1)] = st_t
-            end
-            if last_st.dest in bb.succs
-                st_f = _copy_state(st)
-                cf !== nothing && _apply_bool_fact!(st_f, cf, false, line, desc)
-                in_edges[(bb_idx, last_st.dest)] = st_f
-            end
-        elseif last_st isa GotoNode
-            last_st.label in bb.succs && (in_edges[(bb_idx, last_st.label)] = _copy_state(st))
-        elseif last_st isa ReturnNode && isdefined(last_st, :val)
-            rv = last_st.val
-            if rv === true
-                push!(true_return_states, st)
-            elseif rv isa SSAValue
-                st_t = _copy_state(st)
-                cf = get(p_bool, rv.id, nothing)
-                if cf !== nothing
-                    _apply_bool_fact!(st_t, cf, true, line, desc)
-                    push!(exact_conjuncts, cf)
-                else
-                    has_unmodeled_cond = true
-                    is_pure_conjunction = false
-                end
-                push!(true_return_states, st_t)
-            elseif rv !== false
-                has_unmodeled_cond = true
-                is_pure_conjunction = false
-                push!(true_return_states, st)
+                push!(true_states, _copy_state(st_ret))
+                push!(true_branches, (bb_idx, nothing, false))
             end
         else
-            bb_idx + 1 <= nbb && (bb_idx + 1) in bb.succs && (in_edges[(bb_idx, bb_idx + 1)] = _copy_state(st))
+            push!(true_states, _copy_state(st_ret))
+            push!(true_branches, (bb_idx, nothing, false))
         end
     end
 
-    joined = if isempty(true_return_states)
+    joined = if isempty(true_states)
         nothing
     else
-        j = _copy_state(true_return_states[1])
-        for k in 2:length(true_return_states); j = _join_states(j, true_return_states[k]); end
-        j
+        j = _copy_state(true_states[1])
+        for k in 2:length(true_states); j = _join_states(j, true_states[k]); end
+        is_ensures ? _remap_ensures_state(j) : j
     end
-    sufficient = (is_pure_conjunction && !has_unmodeled_cond && length(true_return_states) == 1 &&
-                  !isempty(exact_conjuncts) && all(_constraint_is_exportable, exact_conjuncts)) ?
-                 exact_conjuncts : nothing
+
+    # SOUNDNESS: If the predicate invokes a contracted callee that may throw, its `@ensures`
+    # may have been ingested into `necessary` without callers proving the throw cannot happen!
+    has_throwing_contract_call = false
+    for i in 1:length(pir.stmts)
+        st_p = pir.stmts.stmt[i]
+        if Meta.isexpr(st_p, :invoke) && !isempty(st_p.args) && st_p.args[1] isa Core.CodeInstance
+            ci_p = st_p.args[1]::Core.CodeInstance
+            mi_p = get_ci_mi(ci_p)
+            if mi_p.def isa Method && _contract_of(mi_p.def::Method; world=world) !== nothing
+                if decode_effects(ci_p.ipo_purity_bits).nothrow !== ALWAYS_TRUE
+                    has_throwing_contract_call = true
+                    break
+                end
+            end
+        end
+    end
+
+    sufficient = nothing
+    if !has_throwing_contract_call && !has_loops && length(true_branches) == 1 && true_branches[1][3]
+        start_bb, ret_exp, _ = true_branches[1]
+        conjuncts = Any[]
+        ret_exp !== nothing && push!(conjuncts, ret_exp)
+        ok = true
+        cur = start_bb
+        visited = Set{Int}()
+        while cur != 1
+            if cur in visited
+                ok = false; break
+            end
+            push!(visited, cur)
+            preds = Int[]
+            for p in pir.cfg.blocks[cur].preds
+                (p != 0 && haskey(in_edges, (p, cur)) && !((p, cur) in dead_edges)) && push!(preds, p)
+            end
+            if length(preds) != 1
+                ok = false; break
+            end
+            p = preds[1]
+            pterm_idx = pir.cfg.blocks[p].stmts.stop
+            pterm = pir.stmts.stmt[pterm_idx]
+            if pterm isa GotoIfNot
+                if pterm.dest == cur && p + 1 == cur
+                    ok = false; break
+                end
+                truth = (pterm.dest != cur)
+                pst = get(stmt_states, pterm_idx, nothing)
+                be = (pst !== nothing && pterm.cond isa SSAValue) ? get(pst.bool_exprs, pterm.cond.id, nothing) : nothing
+                exp = be === nothing ? nothing : _export_bool_constraint(pst, truth ? be : (:not, be))
+                if exp === nothing
+                    ok = false; break
+                end
+                push!(conjuncts, exp)
+            end
+            cur = p
+        end
+        if ok && !isempty(conjuncts)
+            reverse!(conjuncts)
+            if is_ensures
+                conjuncts = Any[_remap_ensures_constraint(c) for c in conjuncts]
+            end
+            all(_constraint_is_exportable, conjuncts) && (sufficient = conjuncts)
+        end
+    end
     return (necessary=joined, sufficient=sufficient)
 end
 
@@ -1929,6 +1770,13 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
             return _proves_constraint(st, (:lt_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
         elseif inner[1] === :lt_off
             return _proves_constraint(st, (:le_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
+        elseif inner[1] === :eq
+            sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
+            sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
+            return sa !== nothing && sb !== nothing && (_proves_lt(st, sa, sb) || _proves_lt(st, sb, sa))
+        elseif inner[1] === :eq_off
+            return _proves_constraint(st, (:lt_off, inner[2], inner[3], inner[4], inner[5]), ret_term, arg_map) ||
+                   _proves_constraint(st, (:lt_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
         elseif inner[1] === :mightalias
             sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
             sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
@@ -1992,6 +1840,10 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
             end
         end
         return false
+    elseif k === :ult_bounds
+        sidx = _subst_term(cf[2], ret_term, arg_map, st.h_size)
+        slen = _subst_term(cf[3], ret_term, arg_map, st.h_size)
+        return sidx !== nothing && slen !== nothing && _proves_inbounds(st, sidx, slen)
     elseif k === :checkbounds_scalar
         stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
         sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
@@ -2003,47 +1855,34 @@ function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Not
     return false
 end
 
-# Thread-safe memoized predicate summary cache: `(pf, pf_argtypes, world, is_ensures, sf)` -> `(necessary, sufficient)`
+# Thread-safe memoized predicate summary cache: `(pf, pf_argtypes, world, is_ensures)` -> `(necessary, sufficient)`
 const _CACHE_LOCK = Base.ReentrantLock()
-const _PRED_SUMMARY_CACHE = Dict{Tuple{Any, Tuple, UInt, Bool, Any}, Any}()
+const _PRED_SUMMARY_CACHE = Dict{Tuple{Any, Tuple, UInt, Bool}, Any}()
 
 function _get_pred_summary(@nospecialize(pf), @nospecialize(pf_argtypes::Tuple),
                            world::UInt, is_ensures::Bool,
-                           @nospecialize(sf), @nospecialize(sf_argtypes::Tuple),
                            arg_names::Dict{Int, Symbol}, line::Int, desc::String)
-    key = (pf, pf_argtypes, world, is_ensures, sf)
+    key = (pf, pf_argtypes, world, is_ensures)
     cached = Base.@lock _CACHE_LOCK get(_PRED_SUMMARY_CACHE, key, nothing)
     cached !== nothing && return cached
 
-    snap_terms = nothing
-    eff_argtypes = pf_argtypes
-    if sf !== nothing
-        sirs = try _get_ircode(sf, sf_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-        (isempty(sirs) || !(sirs[1].first isa IRCode)) && return nothing
-        sir = sirs[1].first::IRCode
-        srt = sirs[1].second
-        st_extracted = _extract_snapshot_terms(sir)
-        isempty(st_extracted) && return nothing
-        snap_terms = st_extracted
-        eff_argtypes = (pf_argtypes[1], srt, pf_argtypes[2:end]...)
+    # Guard against self-referential predicates (e.g. `@axiom g(x) @ensures r -> r == g(x)`)
+    active_preds = get!(() -> Set{Any}(), task_local_storage(), :_ContractsVerifier_active_preds)::Set{Any}
+    key in active_preds && return nothing
+    push!(active_preds, key)
+    res = try
+        pirs = try _get_ircode(pf, pf_argtypes; world=world) catch; Any[] end
+        (isempty(pirs) || !(pirs[1].first isa IRCode)) && return nothing
+        pir = pirs[1].first::IRCode
+        _summarize_predicate_ircode(pir, pf_argtypes, line, desc; is_ensures=is_ensures, world=world)
+    finally
+        delete!(active_preds, key)
     end
-
-    pirs = try _get_ircode(pf, eff_argtypes; optimize_until="CC: COMPACT_1", world=world) catch; Any[] end
-    (isempty(pirs) || !(pirs[1].first isa IRCode)) && return nothing
-    pir = pirs[1].first::IRCode
-    res = _analyze_predicate_ir(pir, arg_names, line, desc; is_ensures=is_ensures, snap_terms=snap_terms)
     Base.@lock _CACHE_LOCK begin
         length(_PRED_SUMMARY_CACHE) > 2048 && empty!(_PRED_SUMMARY_CACHE)
         _PRED_SUMMARY_CACHE[key] = res
     end
     return res
-end
-
-function _extract_predicate_facts_sound!(caller_st::FactState, pir::IRCode, line::Int, desc::String)
-    res = _analyze_predicate_ir(pir, caller_st.arg_names, line, "@requires $desc"; is_ensures=false)
-    res.necessary === nothing && return caller_st
-    arg_map = Dict{Int, AbstractTerm}(i => ArgTerm(i) for i in 2:max(length(pir.argtypes), 16))
-    return _export_state_facts!(caller_st, res.necessary, nothing, arg_map, line, "@requires $desc")
 end
 
 # Refine an integer merge `PhiNode` `%phi_id` when a comparison (`a <= b` or `a < b`)
@@ -2713,7 +2552,7 @@ function _check_callee_requires_at(st_pre::FactState, cmeta, callee_argtypes::Tu
                                               "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (predicate unavailable)", "", String[]))
             continue
         end
-        pres = _get_pred_summary(pf, callee_argtypes, world, false, nothing, (), st_pre.arg_names, ln, req_cl.expr_str)
+        pres = _get_pred_summary(pf, callee_argtypes, world, false, st_pre.arg_names, ln, req_cl.expr_str)
         if pres === nothing
             all_proved = false
             push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
@@ -2905,6 +2744,11 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
         if t1 !== nothing && t2 !== nothing
             t1, t2 = _canon(st, t1), _canon(st, t2)
+            if t2 isa ConstTerm
+                base1, off1 = (t1 isa SSATerm && haskey(st.raw_affine, t1.id)) ? st.raw_affine[t1.id] : (t1, Int64(0))
+                noff, ovf_a = Base.Checked.sub_with_overflow(off1, t2.val)
+                !ovf_a && (st.raw_affine[idx] = (base1, noff))
+            end
             t2 isa ConstTerm && t2.val == 1 && (st.bool_exprs[idx] = (:sub1, t1))
             t2_le_t1 = _proves_le(st, t2, t1)
             if t2_le_t1
@@ -2968,6 +2812,15 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
         if t1 !== nothing && t2 !== nothing
             t1, t2 = _canon(st, t1), _canon(st, t2)
+            if t2 isa ConstTerm
+                base1, off1 = (t1 isa SSATerm && haskey(st.raw_affine, t1.id)) ? st.raw_affine[t1.id] : (t1, Int64(0))
+                noff, ovf_a = Base.Checked.add_with_overflow(off1, t2.val)
+                !ovf_a && (st.raw_affine[idx] = (base1, noff))
+            elseif t1 isa ConstTerm
+                base2, off2 = (t2 isa SSATerm && haskey(st.raw_affine, t2.id)) ? st.raw_affine[t2.id] : (t2, Int64(0))
+                noff, ovf_a = Base.Checked.add_with_overflow(off2, t1.val)
+                !ovf_a && (st.raw_affine[idx] = (base2, noff))
+            end
             lo1, hi1 = _get_interval(st, t1)
             lo2, hi2 = _get_interval(st, t2)
             if lo1 >= 0 && lo2 >= 0
@@ -3222,6 +3075,22 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         return st
     end
 
+    cmod = _contracts_mod()
+    if callee === cmod._old && length(args) == 1
+        at = _val_to_term(args[1])
+        if at !== nothing
+            cat = _canon(st, at)
+            if cat isa LenTerm || cat isa DimTerm
+                et = EntryTerm(cat)
+                st.aliases[lhs] = et
+                _tighten_interval!(st, et, Int64(0), _MAX_DIM)
+            elseif cat isa ConstTerm
+                st.aliases[lhs] = cat
+            end
+        end
+        return st
+    end
+
     # Boolean comparisons tracked for path-sensitivity at `GotoIfNot`
     if callee === Base.Intrinsics.ult_int && length(args) == 2
         a1 = args[1] isa SSAValue ? get(st.bool_exprs, args[1].id, nothing) : nothing
@@ -3307,7 +3176,6 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
     # SOUNDNESS: For `:invoke` calls to contracted callees, check ALL callee `@requires`
     # against the PRE-CALL state BEFORE any heap havoc! Never ingest callee `@ensures`
     # unless EVERY callee `@requires` clause is statically proved here!
-    cmod = _contracts_mod()
     invoke_cm = nothing
     invoke_cmeta = nothing
     invoke_callee_argtypes = ()
@@ -3322,6 +3190,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
         invoke_callee_argtypes = rc.callee_argtypes
         invoke_pred_argtypes = rc.pred_argtypes
         invoke_arg_map = rc.arg_map
+        _record_consulted_contract!(invoke_cm, invoke_cmeta, invoke_pred_argtypes, widenconst(ir.stmts.type[idx]))
         if !isempty(invoke_cmeta.requires)
             req_res = _check_callee_requires_at(st, invoke_cmeta, invoke_pred_argtypes, invoke_arg_map, idx, f_sym, ln; world=world)
             all_callee_req_proved = req_res.all_proved
@@ -3491,9 +3360,8 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
             is_est || continue
             pf = cmod.predicate_function(invoke_cmeta, cl)
             pf === nothing && continue
-            sf = cl.snap_fn
             pres = _get_pred_summary(pf, (ret_t, invoke_pred_argtypes...), world, true,
-                                     sf, invoke_pred_argtypes, st.arg_names, ln,
+                                     st.arg_names, ln,
                                      "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)")
             pres === nothing && continue
             pres.necessary !== nothing && _export_state_facts!(st, pres.necessary, lhs, invoke_arg_map, ln,
@@ -3878,6 +3746,8 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
     arg_terms = ArgTerm[ArgTerm(i) for i in 2:length(ir.argtypes)]
     warnings = String[]
 
+    cstack, consulted = _push_consulted_tracker!()
+    try
     # 1. Initialize entry FactState + seed type-disjoint `a !== b` pairs + ingest own `@requires`
     entry_state = FactState(arg_names)
     for i in 2:length(ir.argtypes)
@@ -4019,8 +3889,14 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
         end
     end
 
-    return (stmt_states=stmt_states, warnings=warnings, own_meta=own_meta,
-            callee_obs=callee_obs, ingested_own_requires=ingested_own_requires)
+    return (stmt_states=stmt_states, in_edges=in_edges, dead_edges=dead_edges,
+            warnings=warnings, own_meta=own_meta,
+            callee_obs=callee_obs, ingested_own_requires=ingested_own_requires,
+            consulted_contracts=consulted)
+    finally
+        pop!(cstack)
+        _merge_consulted_contracts!(consulted)
+    end
 end
 
 # ============================================================================
@@ -4044,21 +3920,6 @@ function _compute_ssa_use_counts(ir::IRCode)
     return counts
 end
 
-function _count_ssa_uses(ir::IRCode, target_id::Int)
-    n = 0
-    target = SSAValue(target_id)
-    for i in 1:length(ir.stmts)
-        stmt = ir.stmts.stmt[i]
-        stmt === nothing && continue
-        for ur in userefs(stmt)
-            if ur[] === target
-                n += 1
-            end
-        end
-    end
-    return n
-end
-
 function _phi_val_from_pred(phi::PhiNode, pred_bb::Int)
     for k in 1:length(phi.edges)
         if Int(phi.edges[k]) == pred_bb
@@ -4079,7 +3940,7 @@ function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict
     end
     # Soundness guard: `%bc` must ONLY feed this `GotoIfNot` (never an unverified
     # `memoryrefnew` / `getfield` or return value!).
-    n_uses = use_counts !== nothing ? use_counts[bc_idx] : _count_ssa_uses(ir, bc_idx)
+    n_uses = use_counts !== nothing ? use_counts[bc_idx] : _compute_ssa_use_counts(ir)[bc_idx]
     n_uses == 1 || return (Any[], true)
     skip_bb = term.dest
     check_bb_idx = bc_bb_idx + 1
@@ -4245,15 +4106,19 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
     irs = try
         _get_ircode(f, argtypes; world=world)
     catch e
-        rep = AuditReport(fname, m, argtypes, AuditSite[], ["failed to obtain IRCode: $(typeof(e))"], false)
-        return (audit=rep, analyses=Any[])
+        warns = ["failed to obtain IRCode: $(typeof(e))"]
+        obs = [VerificationObligation(:inference, :failed, 0, :unknown, 0,
+                                      "inference must produce typed IRCode", "", warns)]
+        return (audit=VerificationReport(fname, m, argtypes, obs, warns, true), analyses=Any[])
     end
     if isempty(irs)
-        rep = AuditReport(fname, m, argtypes, AuditSite[], ["inference produced no IRCode"], false)
-        return (audit=rep, analyses=Any[])
+        warns = ["inference produced no IRCode"]
+        obs = [VerificationObligation(:inference, :failed, 0, :unknown, 0,
+                                      "inference must produce typed IRCode", "", warns)]
+        return (audit=VerificationReport(fname, m, argtypes, obs, warns, true), analyses=Any[])
     end
 
-    sites = AuditSite[]
+    obs = VerificationObligation[]
     all_warnings = String[]
     inference_ok = true
     analyses = Any[]
@@ -4284,15 +4149,14 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
                 is_prop  = isempty(stmt.args)
                 (is_false || is_prop) || continue
 
-                kind = is_false ? :boundscheck_false : :boundscheck_propagate
                 f_sym, ln = _stmt_line_info(ir, idx, fb_file, fb_line)
                 checks, has_unrec = _find_all_bounds_checks_in_region(ir, idx, stmt_states;
                                                                       use_counts=use_counts, domtree=dt)
                 if isempty(checks) || has_unrec
-                    push!(sites, AuditSite(kind, :skipped, idx, f_sym, ln,
-                                           has_unrec ? "compound or custom @boundscheck with unmodeled check" :
-                                                       "non-vector or custom @boundscheck block",
-                                           "", String[]))
+                    push!(obs, VerificationObligation(:boundscheck, :skipped, idx, f_sym, ln,
+                                                      has_unrec ? "compound or custom @boundscheck with unmodeled check" :
+                                                                  "non-vector or custom @boundscheck block",
+                                                      "", String[]))
                     continue
                 end
 
@@ -4317,7 +4181,7 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
 
                 need_desc = join(need_parts, " && ")
                 if all_proved
-                    push!(sites, AuditSite(kind, :proved, idx, f_sym, ln, need_desc, "", unique(prov)))
+                    push!(obs, VerificationObligation(:boundscheck, :proved, idx, f_sym, ln, need_desc, "", unique(prov)))
                 else
                     ch, st_use = first_unproved
                     uprov = String[]
@@ -4326,25 +4190,30 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
                         push!(uprov, "lost at line $(lf.lost_line): $(lf.reason)")
                     end
                     sug = _suggest_precondition(st_use, ch.idx_term, ch.len_term, ir)
-                    status = isempty(sug) ? :unproved : :needs_precondition
-                    push!(sites, AuditSite(kind, status, idx, f_sym, ln, need_desc, sug, uprov))
+                    status = isempty(sug) ? :failed : :needs_precondition
+                    push!(obs, VerificationObligation(:boundscheck, status, idx, f_sym, ln, need_desc, sug, uprov))
                 end
             elseif has_flag(ir.stmts.flag[idx], IR_FLAG_INBOUNDS) && (Meta.isexpr(stmt, :invoke) || Meta.isexpr(stmt, :call))
                 callee = _resolve_callee(stmt, ir)
                 (callee isa Core.Builtin || callee isa Core.IntrinsicFunction) && continue
                 f_sym, ln = _stmt_line_info(ir, idx, fb_file, fb_line)
                 cname = callee === nothing ? "dynamic call" : string(callee)
-                push!(sites, AuditSite(:inbounds_call, :skipped, idx, f_sym, ln,
-                                       "uninlined `@inbounds` call to `$cname`", "", String[]))
+                push!(obs, VerificationObligation(:inbounds_call, :skipped, idx, f_sym, ln,
+                                                  "uninlined `@inbounds` call to `$cname`", "", String[]))
             end
         end
     end
 
-    return (audit=AuditReport(fname, m, argtypes, sites, all_warnings, inference_ok), analyses=analyses)
+    if !inference_ok
+        pushfirst!(obs, VerificationObligation(:inference, :failed, 0, :unknown, 0,
+                                               "inference must produce typed IRCode", "", copy(all_warnings)))
+    end
+
+    return (audit=VerificationReport(fname, m, argtypes, obs, all_warnings, true), analyses=analyses)
 end
 
 """
-    audit_inbounds(f, argtypes::Tuple) -> AuditReport
+    audit_inbounds(f, argtypes::Tuple) -> VerificationReport
 
 Read-only Phase 0 auditor for existing `@inbounds` sites in `(f, argtypes)`.
 Audits ALL matching specializations returned by `code_ircode(f, argtypes)`.
@@ -4379,7 +4248,10 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
     memo_key = m_top !== nothing ? (tt_full, world, own_meta) : nothing
     if memo_key !== nothing
         cached = Base.@lock _CACHE_LOCK get(_VERIFY_MEMO, memo_key, nothing)
-        cached !== nothing && return cached
+        if cached !== nothing
+            _merge_consulted_contracts!(cached.consulted_contracts)
+            return cached
+        end
     end
 
     vstack = _get_verify_stack()
@@ -4389,8 +4261,11 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
         pushed = true
     end
     cycle_flags = _push_cycle_tracker!()
+    cstack, consulted = _push_consulted_tracker!()
     try
         rep = _verify_impl(f, argtypes; world=world)
+        rep = VerificationReport(rep.func_name, rep.method, rep.argtypes, rep.obligations,
+                                 rep.warnings, rep.rcjulia_ok, copy(consulted))
         hit_cycle = cycle_flags[end]
         if memo_key !== nothing && !hit_cycle
             Base.@lock _CACHE_LOCK begin
@@ -4400,6 +4275,8 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
         end
         return rep
     finally
+        pop!(cstack)
+        _merge_consulted_contracts!(consulted)
         pop!(cycle_flags)
         pushed && pop!(vstack)
     end
@@ -4526,20 +4403,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
     aa = _audit_and_analyze(f, argtypes; world=world)
     audit = aa.audit
     analyses = aa.analyses
-    obs = VerificationObligation[]
-
-    # SOUNDNESS: fail closed if inference failed!
-    if !audit.inference_ok
-        push!(obs, VerificationObligation(:inference, :failed, 0, :unknown, 0,
-                                          "inference must produce typed IRCode", "", copy(audit.warnings)))
-    end
-
-    for s in audit.sites
-        st = s.status === :unproved ? :failed : s.status
-        ob_kind = s.kind === :inbounds_call ? :inbounds_call : :boundscheck
-        push!(obs, VerificationObligation(ob_kind, st, s.stmt_idx, s.file, s.line,
-                                          s.need_desc, s.suggestion, s.provenance))
-    end
+    obs = copy(audit.obligations)
 
     rc_ok = true
     warnings = copy(audit.warnings)
@@ -4584,9 +4448,8 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
                     continue
                 end
 
-                sf = cl.snap_fn
                 pres = _get_pred_summary(pf, (ret_t, pred_base_argtypes...), world, true,
-                                         sf, pred_base_argtypes, m_arg_names, cl.line, cl.expr_str)
+                                         m_arg_names, cl.line, cl.expr_str)
                 if pres === nothing
                     push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
                                                       "`@ensures $(cl.expr_str)` (predicate/snapshot IR unavailable)", "", String[]))

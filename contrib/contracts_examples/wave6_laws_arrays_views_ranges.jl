@@ -330,25 +330,35 @@ end
         @test any(o -> o.kind === :modifies && o.status === :failed, r_wrong.obligations)
 
         # 1b. Dual-CodeInstance handoff & `@boundscheck` folding on `checked_vec_get`
-        interp_sum = ContractVerifyingInterpreter()
-        ir_sum, _ = code_ircode_verified(proved_vec_range_sum, (Vector{Float64},); interp=interp_sum)
+        _w6_cg = IdDict{Core.CodeInstance, Core.CodeInfo}()
+        _w6_interp() = Compiler.NativeInterpreter(;
+            inf_params = Compiler.InferenceParams(; cache_owner=:_w6_arrays),
+            opt_params = Compiler.OptimizationParams(; contracts_pass=true),
+            codegen = _w6_cg)
+        _w6_ir(f, tt) = only(Base.code_ircode(f, tt; interp=_w6_interp()))
+        function _w6_compile(f, tt)
+            interp = _w6_interp()
+            mi = Compiler.ContractsPass._specialize_unique(interp, f, tt)
+            ci = Compiler.typeinf_ext_toplevel(interp, mi, Compiler.SOURCE_MODE_ABI)
+            return (ci=ci, mi=mi)
+        end
+        (ir_sum, _), stats_sum = with_pass_stats() do; _w6_ir(proved_vec_range_sum, (Vector{Float64},)); end
         tgts_sum = invoked_targets(ir_sum)
         @test any(t -> t[1] === :checked_vec_get && t[2] isa UncheckedContractCacheOwner, tgts_sum)
-        @test interp_sum.stats.dual_entry_handoffs >= 1
+        @test stats_sum.dual_entry_handoffs >= 1
 
-        comp_sum = compile_verified(proved_vec_range_sum, (Vector{Float64},); interp=ContractVerifyingInterpreter())
+        comp_sum = _w6_compile(proved_vec_range_sum, (Vector{Float64},))
         @test invoke(proved_vec_range_sum, comp_sum.ci, [1.0, 2.5, 3.5]) == 7.0
 
-        # Unproved caller stays on public `ContractsCacheOwner` and throws BoundsError on OOB
-        interp_unp = ContractVerifyingInterpreter()
-        ir_unp, _ = code_ircode_verified(unproved_vec_get, (Vector{Float64}, Int); interp=interp_unp)
-        @test any(t -> t[1] === :checked_vec_get && t[2] === ContractsCacheOwner(), invoked_targets(ir_unp))
-        comp_unp = compile_verified(unproved_vec_get, (Vector{Float64}, Int); interp=ContractVerifyingInterpreter())
+        # Unproved caller stays on public cache owner and throws BoundsError on OOB
+        ir_unp, _ = _w6_ir(unproved_vec_get, (Vector{Float64}, Int))
+        @test any(t -> t[1] === :checked_vec_get && t[2] === :_w6_arrays, invoked_targets(ir_unp))
+        comp_unp = _w6_compile(unproved_vec_get, (Vector{Float64}, Int))
         @test_throws BoundsError invoke(unproved_vec_get, comp_unp.ci, [1.0, 2.0], 5)
 
         # 1c. Same-type `Vector{Int}` gather with `!Base.mightalias(dest, idx)` folds all 3 bounds checks
         tt_g = (Vector{Int}, Vector{Int}, Vector{Int})
-        ir_g, _ = code_ircode_unchecked(guarded_gather_copy!, tt_g)
+        ir_g, _ = code_ircode_unchecked(guarded_gather_copy!, tt_g; interp=_w6_interp())
         c_g = count_boundschecks(ir_g)
         if CHECK_BOUNDS_YES
             @test c_g.bc_true == 3
@@ -359,21 +369,19 @@ end
         end
         # Proved caller hands off to unchecked CodeInstance on `guarded_gather_f64!`
         tt_f = (Vector{Float64}, Vector{Float64}, Vector{Int})
-        interp_drv = ContractVerifyingInterpreter()
-        ir_drv, _ = code_ircode_verified(proved_gather_driver!, tt_f; interp=interp_drv)
+        ir_drv, _ = _w6_ir(proved_gather_driver!, tt_f)
         @test any(t -> t[1] === :guarded_gather_f64! && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_drv))
-        comp_drv = compile_verified(proved_gather_driver!, tt_f; interp=ContractVerifyingInterpreter())
+        comp_drv = _w6_compile(proved_gather_driver!, tt_f)
         out_g = zeros(Float64, 3)
         @test invoke(proved_gather_driver!, comp_drv.ci, out_g, [10.0, 20.0, 30.0], [3, 1, 2]) == [30.0, 10.0, 20.0]
         @test_throws BoundsError invoke(proved_gather_driver!, comp_drv.ci, out_g, [10.0, 20.0], [3, 1, 2])
 
         # 1d. Range guard pruning via dual-CodeInstance handoff on `checked_slice_len`
-        ir_slen_u, _ = code_ircode_unchecked(checked_slice_len, (Int, Int))
+        ir_slen_u, _ = code_ircode_unchecked(checked_slice_len, (Int, Int); interp=_w6_interp())
         @test !any(s -> s isa Compiler.ReturnNode && !isdefined(s, :val), ir_slen_u.stmts.stmt)
-        interp_sl = ContractVerifyingInterpreter()
-        ir_sl, _ = code_ircode_verified(proved_slice_len_caller, (Int, Int); interp=interp_sl)
+        ir_sl, _ = _w6_ir(proved_slice_len_caller, (Int, Int))
         @test any(t -> t[1] === :checked_slice_len && t[2] isa UncheckedContractCacheOwner, invoked_targets(ir_sl))
-        comp_sl = compile_verified(proved_slice_len_caller, (Int, Int); interp=ContractVerifyingInterpreter())
+        comp_sl = _w6_compile(proved_slice_len_caller, (Int, Int))
         @test invoke(proved_slice_len_caller, comp_sl.ci, 2, 5) == 4
         @test invoke(proved_slice_len_caller, comp_sl.ci, 5, 2) == 0
     end

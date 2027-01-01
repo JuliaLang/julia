@@ -592,7 +592,10 @@ end
 
         # 1c. ContractsPass zero-`@inbounds` `@boundscheck` folding & dual-CodeInstance handoff
         tt_f = (Vector{Float64}, Vector{Float64}, Vector{Int})
-        ir_unchk, _ = code_ircode_unchecked(wave6_apply_perm!, tt_f)
+        _w6_interp() = Compiler.NativeInterpreter(;
+            inf_params = Compiler.InferenceParams(; cache_owner=:_w6_collections),
+            opt_params = Compiler.OptimizationParams(; contracts_pass=true))
+        ir_unchk, _ = code_ircode_unchecked(wave6_apply_perm!, tt_f; interp=_w6_interp())
         c_unchk = count_boundschecks(ir_unchk)
         if CHECK_BOUNDS_YES
             @test c_unchk.bc_true == 3 && c_unchk.bc_false == 0
@@ -600,13 +603,14 @@ end
             @test c_unchk.bc_true == 0 && c_unchk.bc_false == 3
         end
 
-        interp = ContractVerifyingInterpreter()
-        ir_grd, _ = code_ircode_verified(wave6_guarded_apply_perm!, tt_f; interp)
+        (ir_grd, _), stats_grd = with_pass_stats() do
+            only(Base.code_ircode(wave6_guarded_apply_perm!, tt_f; interp=_w6_interp()))
+        end
         @test any(t -> t[1] === :wave6_apply_perm! && t[2] isa UncheckedContractCacheOwner,
                   invoked_targets(ir_grd))
-        @test interp.stats.dual_entry_handoffs >= 1
+        @test stats_grd.dual_entry_handoffs >= 1
 
-        ir_int, _ = code_ircode_unchecked(wave6_apply_perm_int!, (Vector{Int}, Vector{Int}, Vector{Int}))
+        ir_int, _ = code_ircode_unchecked(wave6_apply_perm_int!, (Vector{Int}, Vector{Int}, Vector{Int}); interp=_w6_interp())
         c_int = count_boundschecks(ir_int)
         if CHECK_BOUNDS_YES
             @test c_int.bc_true == 3 && c_int.bc_false == 0
@@ -614,8 +618,7 @@ end
             @test c_int.bc_true == 0 && c_int.bc_false == 3
         end
 
-        ir_srt, _ = code_ircode_verified(wave6_check_sorted, (Vector{Int},);
-                                         interp=ContractVerifyingInterpreter())
+        ir_srt, _ = only(Base.code_ircode(wave6_check_sorted, (Vector{Int},); interp=_w6_interp()))
         c_srt = count_boundschecks(ir_srt)
         if CHECK_BOUNDS_YES
             @test c_srt.bc_true == 2 && c_srt.bc_false == 0
