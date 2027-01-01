@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 import ..Compiler: NativeInterpreter, argtypes_to_type, compileable_specialization_for_call,
-    threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table
+    threads_deferred_call_type, is_threads_call_def, foreign_library_type, _libdl_dlopen, _compileable_methods, method_table,
+    partition_owner, partition_singleton, globalref_leaf_partition
 
 using ..Compiler:
      # operators
@@ -92,6 +93,8 @@ function unwrap_stmt(codeinfo::CodeInfo, @nospecialize(stmt))
             isexpr(stmt, :(=)) && (stmt = stmt.args[2])
         elseif stmt isa PiNode
             stmt = stmt.val
+        elseif isexpr(stmt, :call, 4) && stmt.args[1] == GlobalRef(Core, :getglobal_partition)
+            return (stmt.args[2]::QuoteNode).value::GlobalRef
         else
             return stmt
         end
@@ -123,9 +126,11 @@ end
 
 function print_value(io::IO, codeinfo::CodeInfo, @nospecialize(stmt), stable::Bool)
     stmt = unwrap_stmt(codeinfo, stmt)
-    if stmt isa GlobalRef
-        # TODO: This is not correct.
-        print_value(io, stmt.name, stable)
+    stmt isa GlobalRef && (stmt = globalref_leaf_partition(stmt, codeinfo))
+    if stmt isa Core.BindingPartition
+        # Print functions and types as themselves, and other globals qualified by their module
+        val = partition_singleton(stmt)
+        print_value(io, val isa Callable ? Base.repr(val) : partition_owner(stmt).globalref, stable)
     elseif stmt isa Core.Argument
         print_value(io, argument_name(codeinfo, stmt), stable)
     elseif stmt isa QuoteNode && stmt.value isa Symbol
@@ -151,7 +156,7 @@ function print_typed(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState}, @nos
 end
 
 function should_elide_type(@nospecialize(stmt), @nospecialize(typ))
-    stmt isa GlobalRef && isdispatchelem(typ) && return true
+    (stmt isa GlobalRef || stmt isa Core.BindingPartition) && isdispatchelem(typ) && return true
     stmt isa Callable && return true
     return false
 end
@@ -174,13 +179,28 @@ function print_stmt_colored(io::IO, codeinfo::CodeInfo, sptypes::Vector{VarState
         farg = startidx <= length(stmt.args) ? stmt.args[startidx] : nothing
         nargs = length(stmt.args) - startidx
 
+        # Print `getfield(x, :name)` as `x.name`
+        if nargs == 2 && singleton_type(argextype(farg, codeinfo, sptypes)) === Core.getfield
+            obj, name = stmt.args[startidx + 1], stmt.args[startidx + 2]
+            if name isa QuoteNode && name.value isa Symbol
+                if unwrap_stmt(codeinfo, obj) isa Core.Argument
+                    print_value(io, codeinfo, obj, stable)
+                else
+                    print(io, "(")
+                    print_typed(io, codeinfo, sptypes, obj, stable; depth=depth+1, indent)
+                    print(io, ")")
+                end
+                return print_value(io, Base.string(".", name.value), stable)
+            end
+        end
+
         # Print function call
         if farg !== nothing
             fstmt = unwrap_stmt(codeinfo, farg)
             ftyp = argextype_widened(farg, codeinfo, sptypes)
             needs_type = !should_elide_type(fstmt, ftyp)
             needs_type && print(io, "(")
-            print_value(io, codeinfo, farg, stable)
+            print_stmt_colored(io, codeinfo, sptypes, farg; depth=depth+1, stable, indent)
             if needs_type
                 printstyled(io, "::"; color=:light_black)
                 print_type_colored(io, ftyp)
