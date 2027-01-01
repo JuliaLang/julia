@@ -43,10 +43,9 @@ The specification model is deliberately minimal and orthogonal:
 | Declaration | Trust Status | Ownership & Redefinition Behavior |
 | :--- | :--- | :--- |
 | **`@contract`** | **Untrusted** (must be proved by `verify`) | Keyed by exact method signature (`_contract_for(::Type{sig})`). Survives method redefinition so the new body is automatically re-verified against the contract. |
-| **`@axiom`** | **Trusted ground truth** (own-only concrete method) | Bound to the specific `Method` identity (`_axiom_for(::Type{m.sig}) -> (m, meta)`). Supports `@requires`, `@ensures` (including `@old`), and `@modifies`. Automatically invalidated if the method is redefined. |
+| **`@axiom`** | **Trusted ground truth** (specific concrete method) | Bound to the specific `Method` identity (`_axiom_for(::Type{m.sig}) -> (m, meta)`). Supports `@requires`, `@ensures` (including `@old`), and `@modifies`. Automatically invalidated if the method is redefined. |
 
-- **Exact-signature matching & Revise compatibility:** Both `@contract` and `@axiom` require exact signature equality with an existing method (supporting regular functions, `where T`, `Vararg`, and callable structs `(s::MyType{T})(x::T)`). `@axiom` is enforced own-only at declaration time and lookup time (`Base.moduleroot(mod) === Base.moduleroot(m.module)`). Non-exact signatures and cross-module/cross-file duplicates (or `@contract` vs `@axiom` conflicts) are rejected with `ContractDefinitionError`; re-evaluating the same kind in the same `(mod, file)` cleanly overwrites even if line numbers shift under `Revise`.
-- **Same-root-module isolation in codegen:** `Compiler.ContractsPass` and `Compiler.ContractsVerifier` ignore foreign `@axiom`s unconditionally and ignore foreign `@contract`s in codegen mode (`for_codegen = true`) whenever the defining module does not share `Base.moduleroot` with the target method's module—preventing cross-package piracy from influencing code generation.
+- **Exact-signature matching, Revise compatibility & piracy:** Both `@contract` and `@axiom` require exact signature equality with an existing method (supporting regular functions, `where T`, `Vararg`, and callable structs `(s::MyType{T})(x::T)`). Non-exact signatures and cross-module/cross-file duplicates (or `@contract` vs `@axiom` conflicts) are rejected with `ContractDefinitionError`; re-evaluating the same kind in the same `(mod, file)` cleanly overwrites even if line numbers shift under `Revise`. Attaching a `@contract` or `@axiom` to a foreign method is discouraged just like Julia type piracy (and trivially lintable via `meta.mod` vs `m.module`), rather than hard-blocked.
 - **Inherited contracts (advisory in v1):** Contracts on strictly less-specific supertype methods (`inherited_contracts(m)`) currently surface as advisory warnings during `verify` (never as caller assumptions). Concrete methods intentionally diverging from a supertype contract opt out with `@contract inherit=false "reason"`.
 
 ### 2.3 Established Postconditions & Same-`MethodInstance` Dual-`CodeInstance` Handoff
@@ -86,7 +85,7 @@ Predicates are ordinary Julia boolean functions (no custom logic DSL):
 
 ### 3.3 Two-Stage Solver Architecture
 1. **Stage 1 — Native Julia Verifier (`Compiler.ContractsVerifier`, Always-On, Zero External Dependencies):**
-   Shared single-pass forward RPO abstract interpreter over `IRCode`, consumed by both `verify`/`audit_inbounds` (`for_codegen = false`) and `Compiler.ContractsPass` (`for_codegen = true`):
+   Shared single-pass forward RPO abstract interpreter over `IRCode`, consumed identically by `verify`/`audit_inbounds` and `Compiler.ContractsPass`:
    - **Domains:** `Int64` intervals (`lo <= x <= hi`), difference bounds (`x - y <= c`), equality/alias classes, edge-sensitive `Bool` and `Int64` `PhiNode` branch facts, and heap-versioned bounded-element array facts (`∀ i, lo <= a[i] <= hi`).
    - **Field- and element-type-split versioned heap:** Structural metadata (`h_size`) is versioned separately from element payloads (`h_data[elT]`), so writes to `Vector{Float64}` preserve bounded-element facts on `perm::Vector{Int}`, while same-type `Vector{Int}` writes require `@requires !Base.mightalias(y, perm)`.
    - **Precise effect framing:** Across unmodeled calls, heap versions survive only when `Effects.effect_free === ALWAYS_TRUE`.

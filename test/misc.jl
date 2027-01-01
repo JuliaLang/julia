@@ -2127,7 +2127,7 @@ end
         @test contract_of(which(redef_clamp, (Int, Int, Int))) !== nothing
         @test any(o -> o.kind === :ensures && o.status === :failed, verify(redef_clamp, (Int, Int, Int)).obligations)
 
-        # Exact-signature, kwarg, Revise same-file redefinition, and cross-module duplicate/foreign-axiom guards
+        # Exact-signature, kwarg, Revise same-file redefinition, and cross-module duplicate guards
         plain_real(x::Real) = x
         @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
             @contract plain_real(x::Int) begin
@@ -2150,14 +2150,6 @@ end
         @test_throws ContractDefinitionError Core.eval(@__MODULE__, quote
             @axiom clamped_add(x::Int, y::Int) begin
                 @requires x >= 0
-            end
-        end)
-        # Foreign `@axiom` from another root module is rejected at declaration time
-        foreign_mod = Module(:_ForeignAxiomMod)
-        Core.eval(foreign_mod, :(using Base.Experimental.Contracts))
-        @test_throws ContractDefinitionError Core.eval(foreign_mod, quote
-            @axiom Base.sin(x::Float64) begin
-                @ensures r -> r == r
             end
         end)
 

@@ -23,17 +23,9 @@ using ..IRShow: buildLineInfoNode
 
 @inline _contracts_mod() = Base.Experimental.Contracts
 
-# Shared trusted-contract lookup:
-# - Foreign `@axiom`s (root module != target method's root module) are NEVER trusted.
-# - Foreign `@contract`s are ignored in `for_codegen` mode.
-function _trusted_contract_of(m::Method; world::UInt=Base.get_world_counter(), for_codegen::Bool=false)
+function _contract_of(m::Method; world::UInt=Base.get_world_counter())
     isdefined(Base.Experimental, :Contracts) || return nothing
-    cmeta = _contracts_mod().contract_of(m; world=world)
-    cmeta === nothing && return nothing
-    if (cmeta.is_axiom || for_codegen) && Base.moduleroot(cmeta.mod) !== Base.moduleroot(m.module)
-        return nothing
-    end
-    return cmeta
+    return _contracts_mod().contract_of(m; world=world)
 end
 
 struct _VerifyCacheOwner end
@@ -2623,7 +2615,7 @@ const _VERIFY_STACK_KEY = :_ContractsVerifier_verify_stack
 const _VERIFY_CYCLE_KEY = :_ContractsVerifier_cycle_hit
 # Key includes full `tt_full` (`Tuple{Core.Typeof(f), argtypes...}`) so callable structs with
 # different type parameters (`Act{Int}` vs `Act{String}`) NEVER collide in the memo cache!
-const _VERIFY_MEMO = Dict{Tuple{Any, UInt, Bool, Any}, VerificationReport}()
+const _VERIFY_MEMO = Dict{Tuple{Any, UInt, Any}, VerificationReport}()
 
 function _get_verify_stack()
     tls = task_local_storage()
@@ -2659,13 +2651,13 @@ function _push_cycle_tracker!()
 end
 
 # Shared call-site contract resolution used by `_step_stmt!`, `_verify_modifies`, and `ContractsPass`.
-function _resolve_contract_call(stmt, ir::IRCode, st::FactState, world::UInt, for_codegen::Bool)
+function _resolve_contract_call(stmt, ir::IRCode, st::FactState, world::UInt)
     (Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance) || return nothing
     ci = stmt.args[1]::Core.CodeInstance
     mi = get_ci_mi(ci)
     mi.def isa Method || return nothing
     cm = mi.def::Method
-    cmeta = _trusted_contract_of(cm; world=world, for_codegen=for_codegen)
+    cmeta = _contract_of(cm; world=world)
     cmeta === nothing && return nothing
     raw_params = Base.unwrap_unionall(mi.specTypes).parameters
     callee_argtypes = Tuple(raw_params[2:end])
@@ -2751,8 +2743,7 @@ end
 function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol, fallback_line::Int,
                      warnings::Vector{String}, arg_terms::Vector{ArgTerm},
                      callee_obs::Union{Dict{Int, Vector{VerificationObligation}}, Nothing};
-                     world::UInt=Base.get_world_counter(),
-                     for_codegen::Bool=false)
+                     world::UInt=Base.get_world_counter())
     stmt = ir.stmts.stmt[idx]
     lhs = SSATerm(idx)
     f_sym, ln = _stmt_line_info(ir, idx, fallback_file, fallback_line)
@@ -3324,7 +3315,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
     invoke_arg_map = Dict{Int, AbstractTerm}()
     all_callee_req_proved = true
 
-    rc = _resolve_contract_call(stmt, ir, st, world, for_codegen)
+    rc = _resolve_contract_call(stmt, ir, st, world)
     if rc !== nothing
         invoke_cm = rc.method
         invoke_cmeta = rc.meta
@@ -3381,7 +3372,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
                     if invoke_cm in vstack
                         _mark_verify_cycle_hit!()
                     else
-                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world)
                     end
                 end
             end
@@ -3482,7 +3473,7 @@ function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol,
                         if invoke_cm in vstack
                             _mark_verify_cycle_hit!()
                         else
-                            cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world, for_codegen=for_codegen)
+                            cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world)
                         end
                     end
                 end
@@ -3520,8 +3511,7 @@ function _run_block!(bb_idx::Int, st::FactState, ir::IRCode, in_edges::Dict{Tupl
                      stmt_states::Dict{Int, FactState}, fallback_file::Symbol, fallback_line::Int,
                      warnings::Vector{String}, arg_terms::Vector{ArgTerm},
                      callee_obs::Union{Dict{Int, Vector{VerificationObligation}}, Nothing};
-                     world::UInt=Base.get_world_counter(),
-                     for_codegen::Bool=false)
+                     world::UInt=Base.get_world_counter())
     bb = ir.cfg.blocks[bb_idx]
     nbb = length(ir.cfg.blocks)
 
@@ -3612,7 +3602,7 @@ function _run_block!(bb_idx::Int, st::FactState, ir::IRCode, in_edges::Dict{Tupl
             # Terminal
         else
             _step_stmt!(st, ir, idx, fallback_file, fallback_line, warnings, arg_terms, callee_obs;
-                        world=world, for_codegen=for_codegen)
+                        world=world)
         end
     end
 
@@ -3877,11 +3867,10 @@ function _apply_loop_header_havoc!(st::FactState, ir::IRCode, header_bb::Int, bo
 end
 
 # Main sound forward RPO abstract interpreter with inductive loop invariant verification.
-# Shared by both `ContractsVerifier` (`for_codegen=false`) and `ContractsPass` (`for_codegen=true`).
+# Shared by both `ContractsVerifier` and `ContractsPass`.
 function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
                          fallback_file::Symbol, fallback_line::Int;
                          world::UInt=Base.get_world_counter(),
-                         for_codegen::Bool=false,
                          allow_own_requires::Bool=true,
                          own_meta_override=nothing)
     cmod = _contracts_mod()
@@ -3903,7 +3892,7 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
         end
     end
     own_meta = own_meta_override !== nothing ? own_meta_override :
-               (m !== nothing ? _trusted_contract_of(m; world=world, for_codegen=for_codegen) : nothing)
+               (m !== nothing ? _contract_of(m; world=world) : nothing)
     ingested_own_requires = false
     if allow_own_requires && own_meta !== nothing
         req_argtypes = own_meta.has_self_param ? (widenconst(ir.argtypes[1]), argtypes...) : argtypes
@@ -3973,7 +3962,7 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
                 hst = _copy_state(base_header_st)
                 _apply_all_cands!(hst, cands)
 
-                _run_block!(bb_idx, hst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world, for_codegen=for_codegen)
+                _run_block!(bb_idx, hst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world)
 
                 for b in loop_rpo
                     b == bb_idx && continue
@@ -3984,7 +3973,7 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
                     else
                         _handle_nonloop_phis!(b, bst, ir, trial_edges, trial_dead)
                     end
-                    _run_block!(b, bst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world, for_codegen=for_codegen)
+                    _run_block!(b, bst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world)
                 end
 
                 surviving = _InductiveCand[]
@@ -4021,12 +4010,12 @@ function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
 
             final_hst = _copy_state(base_header_st)
             _apply_all_cands!(final_hst, get(verified_loop_cands, bb_idx, _InductiveCand[]))
-            _run_block!(bb_idx, final_hst, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world, for_codegen=for_codegen)
+            _run_block!(bb_idx, final_hst, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world)
         else
             if !haskey(loop_bodies, bb_idx)
                 _handle_nonloop_phis!(bb_idx, st, ir, in_edges, dead_edges)
             end
-            _run_block!(bb_idx, st, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world, for_codegen=for_codegen)
+            _run_block!(bb_idx, st, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world)
         end
     end
 
@@ -4247,8 +4236,7 @@ end
 # Shared single-pass IR retrieval + analysis used by BOTH `audit_inbounds` and `verify`
 # so `verify` never runs `code_ircode` or `_analyze_ircode` twice!
 function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                            world::UInt=Base.get_world_counter(),
-                            for_codegen::Bool=false)
+                            world::UInt=Base.get_world_counter())
     fname = f isa Function ? nameof(f) : Symbol(string(f))
     tt_full = Tuple{Core.Typeof(f), argtypes...}
     matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
@@ -4282,7 +4270,7 @@ function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
                 (length(irs) == 1 ? m : nothing)
         fb_file = cur_m === nothing ? :unknown : cur_m.file
         fb_line = cur_m === nothing ? 0 : Int(cur_m.line)
-        res = _analyze_ircode(ir, cur_m, argtypes, fb_file, fb_line; world=world, for_codegen=for_codegen)
+        res = _analyze_ircode(ir, cur_m, argtypes, fb_file, fb_line; world=world)
         append!(all_warnings, res.warnings)
         push!(analyses, (ir=ir, ret_t=ret_t, method=cur_m, res=res))
         stmt_states = res.stmt_states
@@ -4362,9 +4350,8 @@ Read-only Phase 0 auditor for existing `@inbounds` sites in `(f, argtypes)`.
 Audits ALL matching specializations returned by `code_ircode(f, argtypes)`.
 """
 function audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                        world::UInt=Base.get_world_counter(),
-                        for_codegen::Bool=false)
-    return _audit_and_analyze(f, argtypes; world=world, for_codegen=for_codegen).audit
+                        world::UInt=Base.get_world_counter())
+    return _audit_and_analyze(f, argtypes; world=world).audit
 end
 
 # ============================================================================
@@ -4384,13 +4371,12 @@ Checks:
 5. Inherited-contract obligations.
 """
 function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                world::UInt=Base.get_world_counter(),
-                for_codegen::Bool=false)
+                world::UInt=Base.get_world_counter())
     tt_full = Tuple{Core.Typeof(f), argtypes...}
     matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
     m_top = (matches !== nothing && length(matches) == 1) ? matches[1].method : nothing
-    own_meta = m_top !== nothing ? _trusted_contract_of(m_top; world=world, for_codegen=for_codegen) : nothing
-    memo_key = m_top !== nothing ? (tt_full, world, for_codegen, own_meta) : nothing
+    own_meta = m_top !== nothing ? _contract_of(m_top; world=world) : nothing
+    memo_key = m_top !== nothing ? (tt_full, world, own_meta) : nothing
     if memo_key !== nothing
         cached = Base.@lock _CACHE_LOCK get(_VERIFY_MEMO, memo_key, nothing)
         cached !== nothing && return cached
@@ -4404,7 +4390,7 @@ function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
     end
     cycle_flags = _push_cycle_tracker!()
     try
-        rep = _verify_impl(f, argtypes; world=world, for_codegen=for_codegen)
+        rep = _verify_impl(f, argtypes; world=world)
         hit_cycle = cycle_flags[end]
         if memo_key !== nothing && !hit_cycle
             Base.@lock _CACHE_LOCK begin
@@ -4430,8 +4416,7 @@ end
 # Verify that every reachable mutating statement in `ir` modifies ONLY arguments listed
 # in `own_meta.modifies` (or freshly allocated local arrays), and never assigns an unknown
 # external `:ref` into any modified array (preserving caller `!mightalias` invariants).
-function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState}, world::UInt;
-                          for_codegen::Bool=false)
+function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState}, world::UInt)
     own_meta.modifies === nothing && return true
     cmod = _contracts_mod()
     allowed_args = Set{AbstractTerm}(ArgTerm(own_meta.has_self_param ? k - 1 : k) for k in own_meta.modifies)
@@ -4491,7 +4476,7 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
             return false
         end
 
-        rc_m = _resolve_contract_call(stmt, ir, st, world, for_codegen)
+        rc_m = _resolve_contract_call(stmt, ir, st, world)
         if rc_m !== nothing
             cm = rc_m.method
             cmeta = rc_m.meta
@@ -4510,7 +4495,7 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
                 if cm in vstack
                     _mark_verify_cycle_hit!()
                 else
-                    srep = verify(callee, c_callee_argtypes; world=world, for_codegen=for_codegen)
+                    srep = verify(callee, c_callee_argtypes; world=world)
                     if srep.method === cm && _is_report_clean_for_callee(srep)
                         for o in srep.obligations
                             if o.kind === :modifies && o.status === :proved
@@ -4536,10 +4521,9 @@ function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState
 end
 
 function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                      world::UInt=Base.get_world_counter(),
-                      for_codegen::Bool=false)
+                      world::UInt=Base.get_world_counter())
     cmod = _contracts_mod()
-    aa = _audit_and_analyze(f, argtypes; world=world, for_codegen=for_codegen)
+    aa = _audit_and_analyze(f, argtypes; world=world)
     audit = aa.audit
     analyses = aa.analyses
     obs = VerificationObligation[]
@@ -4632,7 +4616,7 @@ function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
 
         # 3. Verify own `@modifies` framing clause (for untrusted `@contract`; `@axiom` is trusted)
         if own_meta !== nothing && own_meta.modifies !== nothing
-            mod_ok = own_meta.is_axiom || _verify_modifies(ir, own_meta, stmt_states, world; for_codegen=for_codegen)
+            mod_ok = own_meta.is_axiom || _verify_modifies(ir, own_meta, stmt_states, world)
             mod_desc = isempty(own_meta.modifies) ? "`@modifies ()`" :
                 "`@modifies " * join([_term_name(FactState(_arg_names_for_method(cur_m)),
                                                  ArgTerm(own_meta.has_self_param ? k - 1 : k))

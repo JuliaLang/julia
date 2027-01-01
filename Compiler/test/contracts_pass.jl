@@ -1015,15 +1015,6 @@ end
         end
         @test comp_ax.ci.max_world < Base.get_world_counter()
 
-        # Bug 5: Foreign `@axiom` rejected both at declaration time AND by `_trusted_contract_of`
-        foreign_ax_mod = Module(:_ForeignAxPiracyTest)
-        Core.eval(foreign_ax_mod, :(using Base.Experimental.Contracts))
-        @test_throws ContractDefinitionError Core.eval(foreign_ax_mod, quote
-            @axiom Base.cos(x::Float64) begin
-                @ensures r -> r == r
-            end
-        end)
-
         # Bug 6: Unknown-eltype `::Vector` element write MUST invalidate `elem_bounds` on `p::Vector{Int}`
         ir_unk, _ = code_ircode_verified(write_unknown_vec_eltype!, (Vector, Vector{Float64}, Vector{Int});
                                          interp=ContractVerifyingInterpreter())

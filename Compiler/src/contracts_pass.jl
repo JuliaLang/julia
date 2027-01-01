@@ -46,19 +46,19 @@ end
 # 1. Unified Out-of-Line Contract Metadata Queries & Invalidation Edges
 # ============================================================================
 
-function _trusted_contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
+function _contract_of(m::Method; world::Union{UInt, Nothing}=nothing)
     w = world === nothing ? Base.get_world_counter() : world
-    return CV._trusted_contract_of(m; world=w, for_codegen=true)
+    return CV._contract_of(m; world=w)
 end
 
 """
     has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing) -> Bool
 
-Return `true` if `m` has an out-of-line `@contract` or `@axiom` (from its own root
-module) with at least one `@requires` clause eligible for dual-`CodeInstance` handoff.
+Return `true` if `m` has an out-of-line `@contract` or `@axiom` with at least
+one `@requires` clause eligible for dual-`CodeInstance` handoff.
 """
 function has_contract_requires(m::Method; world::Union{UInt, Nothing}=nothing)
-    cmeta = _trusted_contract_of(m; world=world)
+    cmeta = _contract_of(m; world=world)
     return cmeta !== nothing && !isempty(cmeta.requires)
 end
 
@@ -406,7 +406,7 @@ function fold_proved_boundschecks!(ir::IRCode, m::Union{Method, Nothing}, @nospe
     fb_file = m === nothing ? :unknown : m.file
     fb_line = m === nothing ? 0 : Int(m.line)
     res = CV._analyze_ircode(ir, m, argtypes, fb_file, fb_line;
-                             world=world, for_codegen=true, allow_own_requires=allow_own_requires)
+                             world=world, allow_own_requires=allow_own_requires)
     fres = _fold_proved_boundschecks_with_analysis!(ir, res.stmt_states, interp)
     return (folded=fres.folded, total=fres.total,
             used_own_requires=(res.ingested_own_requires && fres.folded > 0))
@@ -464,7 +464,7 @@ function handoff_dual_entries!(ir::IRCode, sv::CC.OptimizationState{ContractVeri
         st_call = get(stmt_states, idx, nothing)
         st_call === nothing && continue
 
-        rc = CV._resolve_contract_call(stmt, ir, st_call, world, true)
+        rc = CV._resolve_contract_call(stmt, ir, st_call, world)
         rc === nothing && continue
         mi_pub = rc.mi
         m_pub = rc.method
@@ -542,7 +542,7 @@ function _run_contracts_passes!(ir::IRCode, sv::CC.OptimizationState{ContractVer
 
     # Record invalidation edges for own contract when present (so updating `@contract`/`@axiom` recompiles)
     if m !== nothing
-        own_cmeta = _trusted_contract_of(m; world=world)
+        own_cmeta = _contract_of(m; world=world)
         if own_cmeta !== nothing
             own_pred_at = own_cmeta.has_self_param ? Tuple(Base.unwrap_unionall(sv.linfo.specTypes).parameters) : argtypes
             _record_contract_edges!(sv, interp, m, own_cmeta, own_pred_at)
@@ -556,7 +556,7 @@ function _run_contracts_passes!(ir::IRCode, sv::CC.OptimizationState{ContractVer
     end
     try
         analysis = CV._analyze_ircode(ir, m, argtypes, fb_file, fb_line;
-                                      world=world, for_codegen=true,
+                                      world=world,
                                       allow_own_requires=is_trusted_root)
         n_handoffs = handoff_dual_entries!(ir, sv, analysis.stmt_states)
         fres = _fold_proved_boundschecks_with_analysis!(ir, analysis.stmt_states, interp)
@@ -631,7 +631,7 @@ function _specialize_unique(interp::CC.AbstractInterpreter, @nospecialize(f), @n
 end
 
 function _root_owner_for(interp::ContractVerifyingInterpreter, mi::Core.MethodInstance)
-    cmeta = mi.def isa Method ? _trusted_contract_of(mi.def::Method; world=interp.world) : nothing
+    cmeta = mi.def isa Method ? _contract_of(mi.def::Method; world=interp.world) : nothing
     return UncheckedContractCacheOwner(mi, cmeta)
 end
 

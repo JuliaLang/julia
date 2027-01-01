@@ -709,40 +709,22 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
 
     decl_sig_expr = _wrap_where(Expr(:curly, :Tuple, head_type_expr, arg_types...), where_params)
     dsym, msym, prevsym, metasym = esc(gensym(:decl_sig)), esc(gensym(:target_m)), esc(gensym(:prev_meta)), esc(gensym(:meta))
-    reg_expr = if is_axiom
-        quote
-            let $dsym = $(esc(decl_sig_expr))
-                $msym = $(_find_exact_method)($dsym, "@axiom", $(QuoteNode(file)), $line)
-                if Base.moduleroot($mod) !== Base.moduleroot($msym.module)
-                    throw($(ContractDefinitionError)(
-                        "`@axiom` may only be declared in the root module that owns the target method",
-                        $(QuoteNode(file)), $line))
-                end
-                $prevsym = $(contract_of)($msym)
-                if $prevsym !== nothing && !($prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
-                    throw($(ContractDefinitionError)(
-                        "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
-                        $(QuoteNode(file)), $line))
-                end
-                $metasym = $meta_expr
-                $(Contracts)._axiom_for(::Type{$msym.sig}) = ($msym, $metasym)
-                $msym
+    macro_name = is_axiom ? "@axiom" : "@contract"
+    bind_expr = is_axiom ?
+        :($(Contracts)._axiom_for(::Type{$msym.sig}) = ($msym, $metasym)) :
+        :($(Contracts)._contract_for(::Type{$dsym}) = ($dsym, $metasym))
+    reg_expr = quote
+        let $dsym = $(esc(decl_sig_expr))
+            $msym = $(_find_exact_method)($dsym, $macro_name, $(QuoteNode(file)), $line)
+            $prevsym = $(contract_of)($msym)
+            if $prevsym !== nothing && !($prevsym.is_axiom == $is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
+                throw($(ContractDefinitionError)(
+                    "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
+                    $(QuoteNode(file)), $line))
             end
-        end
-    else
-        quote
-            let $dsym = $(esc(decl_sig_expr))
-                $msym = $(_find_exact_method)($dsym, "@contract", $(QuoteNode(file)), $line)
-                $prevsym = $(contract_of)($msym)
-                if $prevsym !== nothing && !(!$prevsym.is_axiom && $prevsym.mod === $mod && $prevsym.file === $(QuoteNode(file)))
-                    throw($(ContractDefinitionError)(
-                        "method already has a `@contract` or `@axiom`; duplicate contracts are disallowed",
-                        $(QuoteNode(file)), $line))
-                end
-                $metasym = $meta_expr
-                $(Contracts)._contract_for(::Type{$dsym}) = ($dsym, $metasym)
-                $msym
-            end
+            $metasym = $meta_expr
+            $bind_expr
+            $msym
         end
     end
     return Expr(:block, helper_defs..., reg_expr)
