@@ -403,6 +403,18 @@ wc_aiw2 = get_world_counter()
 @test Base.invoke_in_world(wc_aiw1, g_inworld, 2, y=3) == "world one; x=2, y=3"
 @test Base.invoke_in_world(wc_aiw2, g_inworld, 2, y=3) == "world two; x=2, y=3"
 
+redefined_twice(x) = 1
+let first_world = Base.get_world_counter(), call(world) = Base.invoke_in_world(world, redefined_twice, 0)
+    @eval redefined_twice(x) = 2
+    second_world = Base.get_world_counter()
+    @test @invokelatest(precompile(redefined_twice, (Int,)))
+    @test call(first_world) == 1
+    @test call(first_world) == 1
+    # This leaves alone the cache entry for `first_world` that the call site holds.
+    @eval redefined_twice(x) = 3
+    @test call(second_world) == 2
+end
+
 # logging
 mc48954(x, y) = false
 mc48954(x::Int, y::Int) = x == y
