@@ -209,3 +209,27 @@ Within 10 points everywhere, over a tenfold range. It is too high at small headr
 | page, Linux, 4 threads, 8 cores, noisy | 74% | 9% | 85% | 468-697 ms |
 
 There is no room left when marking starts. The same work is done either way. More GC threads make it likelier that one wakes up after the request. With 4 threads the wake-up order does not separate long from short stops (53 of 59 against 11 of 11), so it is not the full condition there.
+
+## Correction: GC thread count alone does not decide the split
+
+The Mac with 4 GC threads is 7% stopped and 48% otherwise held, with 1% of cycles cut (`mac-finalmark.md`). The thread count matters on Linux, not there.
+
+Proposed by the Mac session: a cycle is cut when the first worker wakes after the request. Measured here, as stated: refuted. All 10 cycles with a late first worker were cut, but so were 85 of 286 where it woke before. Its head start over the request matters (`linux-lead.py`, quiet runs, cut / all cycles):
+
+| GC threads | under 3 us | 3 to 7 us | over 7 us |
+|---|---|---|---|
+| 2 | 62 / 100 | 13 / 110 | 9 / 273 |
+| 4 | 29 / 37 | 8 / 20 | 13 / 13 |
+
+- 2 threads: a race with a margin of about 3 us. Likely reason, not measured: a woken worker needs that long to take a packet.
+- 4 threads: not explained. Long head starts were cut every time.
+
+## Marking time in the system image (measured directly)
+
+`linux-image-count.patch` counts, in each packet, the objects that lie in MMTk's space for images. 3 runs, 30 cycles, float 256, 2 GC threads. The count itself adds time: marking is 501 ms per cycle here, against 426 ms without it.
+
+- 1.57 million image objects per cycle, and 3.06 million others.
+- Least squares over packets: 197 ns per image object, 308 ms per cycle. 60 ns per other object, 182 ms per cycle.
+- Without a fit: packets with over 90% image objects take 259 ms, under 10% take 178 ms, and mixed ones 61 ms.
+
+So about 60% of marking goes to the image, which stock does not visit.
