@@ -191,3 +191,21 @@ long stops, ms in the pause: stop | roots satb overflow
 - The live trees are about a third of the marking time. The rest goes to about 1.6 million objects outside them, at several times the cost per object. That is in line with the nearly empty process of `linux-markspeed.jl` (336 ms with one thread).
 - Leftover in long stops is roots and SATB buffers, never overflow, as on the Mac. SATB matters more here.
 - Not shown directly: that the other objects are the system image. No packet records which space its objects are in.
+
+## The Mac session's formula, tested at other settings (measured)
+
+share held = held / max(B / demand, held + B / peak). B is the memory allocated per cycle, from the trace. Peak (5.31 MiB/ms) is fitted once, at float 256 with 2 GC threads, and reused. Held is an input, so the formula explains the cycle period, not the held time. Held itself is marking work / GC threads, less the time before the first request.
+
+Quiet runs, 2 GC threads, percent, measured / formula: float 64: 85 / 95. 128: 85 / 90. 256: 82 / 83 (the fit). 512: 68 / 66. 1024: 29 / 23. 4096: 9 / 7.
+
+Within 10 points everywhere, over a tenfold range. It is too high at small headroom and too low at large headroom. In the noisy campaign it is off by up to 15 points. It does not apply at demands of 0 and 300 MB/s (34 / 93 and 67 / 42): B / demand ignores what the requests allocate.
+
+## Service suite, 1,200 MB/s, default heap policy (measured, 4 quiet runs each on 4 cores)
+
+| GC threads | stopped | held otherwise | cycles marked wholly in the pause | marking work per cycle |
+|---|---|---|---|---|
+| 2 | 22% | 66% | 16% | 437-453 ms |
+| 4 | 63% | 21% | 74% | 465-480 ms |
+| page, Linux, 4 threads, 8 cores, noisy | 74% | 9% | 85% | 468-697 ms |
+
+There is no room left when marking starts. The same work is done either way. More GC threads make it likelier that one wakes up after the request. With 4 threads the wake-up order does not separate long from short stops (53 of 59 against 11 of 11), so it is not the full condition there.
