@@ -99,3 +99,5 @@ Proposed reason: REQUEST is logged too late. `GCTrigger::request` first disables
 Prediction for Linux, with 4 GC threads above all: the same pattern in nearly all cut cycles with a long head start. With `mac-disable.patch`, those cycles have a short or negative head start over the disabling, and a long lag until REQUEST.
 
 Not shown: this link on a cut cycle with the new event, because the Mac had none in those runs.
+
+Confirmed on Linux afterwards, see the end of `linux-finalmark.md`: with 4 GC threads, 42 of 42 cycles were cut when no worker woke before the disabling, and 0 of 20 otherwise.
