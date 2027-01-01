@@ -852,6 +852,17 @@ static int params_never_equal(jl_value_t *x, jl_value_t *y) JL_CANSAFEPOINT
            super_named(dy, dx->name, 1) == jl_any_type;
 }
 
+// Whether the type parameter `t` may be `Union{}`, as `Union{T,S}` may.
+static int may_be_bottom(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    t = jl_unwrap_unionall(t);
+    if (jl_is_typevar(t))
+        return may_be_bottom(((jl_tvar_t*)t)->lb);
+    if (jl_is_uniontype(t))
+        return may_be_bottom(((jl_uniontype_t*)t)->a) && may_be_bottom(((jl_uniontype_t*)t)->b);
+    return t == jl_bottom_type;
+}
+
 // `covariant`: `a` and `b` are compared as sets of values (not as invariant parameters),
 // so a typevar admits only the values of its upper bound
 static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, int covariant) JL_CANSAFEPOINT
@@ -953,6 +964,8 @@ static int obviously_disjoint_(jl_value_t *a, jl_value_t *b, int specificity, in
                 if (jl_is_type(bi)) {
                     if (istuple && (ai == jl_bottom_type || bi == jl_bottom_type))
                         ; // TODO: this can return 1 if and when Tuple{Union{}} === Union{}
+                    else if ((ai == jl_bottom_type && may_be_bottom(bi)) || (bi == jl_bottom_type && may_be_bottom(ai)))
+                        ; // comparing one member of a union at a time would miss this
                     else if (obviously_disjoint_(ai, bi, specificity, istuple && covariant))
                         return 1;
                 }

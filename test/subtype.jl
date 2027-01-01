@@ -3888,6 +3888,7 @@ end
 # and compares invariant typevars by their bounds
 @testset "obviously_disjoint with typevar bounds" begin
     f = typeof(identity)
+    nested(s, t) = Union{s, X} where X<:t # a union with a `UnionAll` member, if nested
     for (a, b, empty) in Any[
             (Tuple{f, Type{Int8}, Type{UInt8}}, Tuple{f, Core.TypeEgal{Int64}, Core.TypeEgal{Float64}}, true),
             (Tuple{f, Type{T}} where T<:Integer, Tuple{f, Type{Int}}, false),
@@ -3902,10 +3903,17 @@ end
             (Tuple{f, T, T} where T<:AbstractString, Tuple{f, Int, Nothing}, true),
             (Tuple{f, Union{T, Nothing}} where T<:AbstractString, Tuple{f, Int}, true),
             (Tuple{f, Union{T, Nothing}} where T<:Integer, Tuple{f, Int}, false),
-            (Tuple{f, Ref{T}} where T<:AbstractString, Tuple{f, Ref{S}} where S<:Integer, false)]
+            (Tuple{f, Ref{T}} where T<:AbstractString, Tuple{f, Ref{S}} where S<:Integer, false),
+            # all members of an invariant union can be `Union{}`
+            (Tuple{f, Ref{Union{}}}, Tuple{f, Ref{Union{T, S}}} where {T, S<:Integer}, false),
+            (Tuple{f, Vector{Ref{Union{}}}}, Tuple{f, AbstractVector{Ref{Union{T, S}}}} where {T, S}, false),
+            (Tuple{f, Ref{Union{}}}, Tuple{f, Ref{nested(S, nested(S, nested(T, R)))}} where {R, T, S}, false),
+            (Tuple{f, Ref{Union{}}}, Tuple{f, Ref{Union{T, Int}}} where T, true),
+            (Tuple{f, Ref{Union{}}}, Tuple{f, Ref{Union{T, S}}} where {T>:Int, S}, true)]
         @test (typeintersect(a, b) === Union{}) == empty
         @test (typeintersect(b, a) === Union{}) == empty
     end
+    @test Base.morespecific(Tuple{f, Ref{Union{}}}, Tuple{f, Ref{Union{T, S}}} where {T, S})
 end
 
 struct Q61645{T,S} end
