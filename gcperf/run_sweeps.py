@@ -115,6 +115,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--suite", action="append", choices=suites()); ap.add_argument("--reps", type=int, default=5)
     ap.add_argument("--out", default=HERE + "/raw-sweeps"); ap.add_argument("--list", action="store_true")
+    ap.add_argument("--gcthreads", type=int, help="instead of the suite's number"); ap.add_argument("--no-keeper", action="store_true", help="without the busy thread that keeps service runs on fast cores")
     a = ap.parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     if a.list:
@@ -134,6 +135,7 @@ def main():
             out = f"{a.out}/{name}"
             if os.path.exists(out + "/trial.json"):
                 continue
+            t = dict(t, gcthreads=a.gcthreads or t["gcthreads"], opts={**t["opts"], "keep": 0} if a.no_keeper and "opts" in t else t.get("opts", {}))
             for k in range(R.RETRIES + 1):
                 r = run_once(dict(t, id=name, attempt=k), out)
                 print(f"{name} {t['arm']} foreign={r['foreign'] or 0:.2f} peak={r['peak_mb']:.0f} {r['rejected'] or 'ok'}", flush=True)

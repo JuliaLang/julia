@@ -1,0 +1,47 @@
+# ConcurrentImmix's final pause on the Mac
+
+Companion to `linux-finalmark.md`. Apple M4, 4 fast cores, same mmtk-core 5025c5c without the final-mark fix. Setting: 128 MiB live, 1,500 MB/s, 6 s runs. "Busy thread" is a plain thread of the process that never sleeps (`keep=1`, `probe.c`). The collector does not know about it.
+
+## What is left for the pause (measured, one trace event per marking packet, 128 cycles)
+
+Root packets that no worker had taken when the request disabled the bucket. Not overflow, and hardly any SATB work.
+
+| ms of worker time per cycle inside the pause | overflow | SATB | roots |
+|---|---|---|---|
+| long stops, 4 runs | 0 | 0 to 0.6 | 46 to 66 |
+| short stops, 4 runs | 0 | 0 to 1.0 | 0 to 3 |
+
+Overflow does not reach the disabled bucket: while the bucket is open, `add_work` keeps up to 16 packets in the worker's own buffer (read from code). The large block is always about 1.398 million objects and 40 ms, the live data of one background thread (64 MiB of 48-byte objects, calculated). So the pause grows by whole blocks.
+
+## When it is left (measured, `mac-race.py`, 803 cycles with 2 or 4 GC threads)
+
+The request comes about 13 us after marking starts. A stop is over 20 ms in 331 of 589 cycles where a marking worker woke up after the request or not at all, and in 6 of 214 where all woke before it. The busy thread makes late wake-ups common with 2 GC threads: 292 of 352 cycles, against 52 of 192 without it.
+
+## Why the request comes at once (measured, `mac-room.py`, 2 GC threads)
+
+| Headroom | Room left when marking starts | First request | Stops over 20 ms |
+|---|---|---|---|
+| 64, 128, 256 MiB | 0 MiB | 0.01 ms | common |
+| 512 MiB | 74 MiB | 40 ms | none |
+
+With a full heap every allocating thread waits, and the first to poll asks.
+
+## Predictions of `linux-finalmark.md`
+
+- P1, blocked within 10% of packet time / 2: holds without the busy thread (0.96 to 0.99), fails with it (0.84 to 0.88). The marking work is the same (about 217 ms per cycle), but it is shared less evenly.
+- P2, sum steady while the split varies: holds.
+- P3: holds. Packet time inside long stops accounts for them.
+- P4, all requests from a mutator: holds.
+- P5: waits for the fix.
+- "Long stops are mostly overflow packets": refuted here, see above.
+
+## GC threads and the busy thread (4 runs each, medians)
+
+| GC threads | Busy | stopped | stopped + blocked | marking work per cycle | p99 delay |
+|---|---|---|---|---|---|
+| 2 | no | 9% | 58% | 212 ms | 118 ms |
+| 2 | yes | 18% | 64% | 217 ms | 126 ms |
+| 4 | no | 5% | 40% | 220 ms | 80 ms |
+| 4 | yes | 13% | 48% | 246 ms | 101 ms |
+
+With 4 GC threads and the busy thread, 13% to 15% of CPU time was on slow cores, over the limit of 5%.

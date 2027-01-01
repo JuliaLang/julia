@@ -1,0 +1,59 @@
+diff --git a/src/plan/concurrent/concurrent_marking_work.rs b/src/plan/concurrent/concurrent_marking_work.rs
+index b367ae98a..37de3c8b8 100644
+--- a/src/plan/concurrent/concurrent_marking_work.rs
++++ b/src/plan/concurrent/concurrent_marking_work.rs
+@@ -21,6 +21,8 @@ pub struct ConcurrentTraceObjects<
+     initial_objects: Vec<ObjectReference>,
+     /// `true` if the `initial_objects` are already marked.
+     already_marked: bool,
++    /// 0 = roots, 1 = SATB buffer
++    origin: u64,
+     phantom_data: PhantomData<(VM, P)>,
+ }
+ 
+@@ -34,6 +36,7 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
+         Self {
+             initial_objects,
+             already_marked,
++            origin: 0,
+             phantom_data: PhantomData,
+         }
+     }
+@@ -50,6 +53,8 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
+     fn do_work(&mut self, worker: &mut GCWorker<VM>, mmtk: &'static MMTK<VM>) {
+         let tls = worker.tls;
+         let trace = PlanTrace::<P, KIND>::from_mmtk(mmtk);
++        let probe_start = crate::scheduler::trace::now();
++        let mut offloaded = 0u64;
+ 
+         // These are initial objects.  They may not have been marked.
+         let initial_objects = std::mem::take(&mut self.initial_objects);
+@@ -86,6 +91,7 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
+             if queue.len() >= Self::CONCURRENT_TRACE_OVERFLOW {
+                 let offloaded_objects = queue.drain(..Self::SATB_BUFFER_SIZE).collect();
+                 let w = Self::new(offloaded_objects, true);
++                offloaded += 1;
+                 // If concurrent marking was interrupted, the remaining marking work runs in the
+                 // `FinalMark` pause, where the `Concurrent` bucket is disabled.  Keep the overflow
+                 // in the pause, or it would only be traced after this pause's `Release`.
+@@ -100,6 +106,12 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
+             }
+         }
+ 
++        if probe_start != 0 {
++            use crate::scheduler::trace;
++            let origin = if self.already_marked { 2 } else { self.origin };
++            trace::emit(21, trace::now() - probe_start, (origin << 56) | (offloaded << 40) | num_initial_objects as u64);
++            trace::emit(22, num_queued_objects as u64, 0);
++        }
+         probe!(
+             mmtk,
+             concurrent_trace_objects,
+@@ -149,6 +161,7 @@ impl<VM: VMBinding, P: ConcurrentPlan<VM = VM> + PlanTraceObject<VM>, const KIND
+         } else {
+             return;
+         };
++        w.origin = 1;
+         GCWork::do_work(&mut w, worker, mmtk);
+     }
+ }
