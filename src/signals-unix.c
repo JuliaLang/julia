@@ -387,6 +387,9 @@ static void jl_exit_thread0_wake(jl_ptls_t ptls2, int signo) JL_NOTSAFEPOINT JL_
 #include <sys/eventfd.h>
 #include <link.h>
 
+extern pthread_mutex_t in_signal_lock;
+static int suspend_with_signal_lock(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT;
+
 typedef struct {
     int16_t tid;
     bt_context_t *ctx;
@@ -396,7 +399,7 @@ static int with_dl_iterate_phdr_lock(struct dl_phdr_info *info, size_t size, voi
 {
     jl_lock_profile();
     callback_data_t *cb_data = (callback_data_t*)data;
-    cb_data->success = jl_thread_suspend_and_get_state(cb_data->tid, 1, cb_data->ctx);
+    cb_data->success = suspend_with_signal_lock(cb_data->tid, 1, cb_data->ctx);
     jl_unlock_profile();
     return 1; // only call this once
 }
@@ -404,7 +407,12 @@ static int with_dl_iterate_phdr_lock(struct dl_phdr_info *info, size_t size, voi
 int jl_thread_suspend(int16_t tid, bt_context_t *ctx)
 {
     callback_data_t cb_data = {tid, ctx, 0};
+    // The caller unwinds with the signal lock held, and unwinding takes the loader's lock.
+    // So take them in that order here too, or two callers can wait for each other forever.
+    pthread_mutex_lock(&in_signal_lock);
     dl_iterate_phdr(with_dl_iterate_phdr_lock, &cb_data);
+    if (!cb_data.success)
+        pthread_mutex_unlock(&in_signal_lock);
     return cb_data.success;
 }
 
@@ -573,17 +581,15 @@ static int exit_signal_cond = -1;
 static int signal_caught_cond = -1;
 static int signals_inflight = 0;
 
-static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1)
+static int suspend_with_signal_lock(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT
 {
     if (tid < 0 || tid >= jl_atomic_load_acquire(&jl_n_threads))
         return 0;
     int err;
-    pthread_mutex_lock(&in_signal_lock);
     jl_ptls_t ptls2 = jl_atomic_load_relaxed(&jl_all_tls_states)[tid];
     jl_task_t *ct2 = ptls2 ? jl_atomic_load_relaxed(&ptls2->current_task) : NULL;
     if (ct2 == NULL) {
         // this thread is not alive or already dead
-        pthread_mutex_unlock(&in_signal_lock);
         return 0;
     }
     while (signals_inflight) {
@@ -595,7 +601,6 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
         } while (err == -1 && errno == EINTR);
         if (err == -1 || (event.revents & POLLIN) == 0) {
             // not ready after timeout: cancel this request
-            pthread_mutex_unlock(&in_signal_lock);
             return 0;
         }
         // consume it before continuing
@@ -629,7 +634,6 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
         // not ready after timeout: try to cancel this request
         if (jl_atomic_cmpswap(&ptls2->signal_request, &request, 0)) {
             signals_inflight--;
-            pthread_mutex_unlock(&in_signal_lock);
             return 0;
         }
     }
@@ -648,6 +652,15 @@ static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *c
     jl_atomic_store_release(&ptls2->signal_request, 4); // prepare to resume normally, but later code may change this
     *ctx = *usr2_signal_context;
     return 1;
+}
+
+static int jl_thread_suspend_and_get_state(int tid, int timeout, bt_context_t *ctx) JL_NOTSAFEPOINT_ENTER_CONDITIONAL(1)
+{
+    pthread_mutex_lock(&in_signal_lock);
+    int success = suspend_with_signal_lock(tid, timeout, ctx);
+    if (!success)
+        pthread_mutex_unlock(&in_signal_lock);
+    return success;
 }
 
 void jl_thread_resume(int tid)
