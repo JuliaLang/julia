@@ -1233,6 +1233,7 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
         𝕃ₒ = optimizer_lattice(state.interp)
         ub = ub::Type
         newT = widenconst(tmeet(𝕃ₒ, tmerge(𝕃ₒ, lb, info.unspec.rt), ub))::Type
+        newT <: ub || return # the intersection can be too large
         if newT != ub
             # N.B.: Narrowing the ub requires a backedge on the mi whose type
             # information we're using, since a change in that function may

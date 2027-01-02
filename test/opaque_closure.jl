@@ -357,6 +357,11 @@ for f in (const_int, const_int_barrier)
         @test_throws TypeError eval_oc_spec(oc_mismatch)
     end
 end
+# The intersection of the inferred type and the upper bound isn't a subtype of the bound here.
+let oc_expr = Expr(:opaque_closure, Tuple{Int}, Union{}, Tuple{Type{T},T} where T, true, :(x -> (String, x)))
+    @test_throws TypeError eval(oc_expr)(1)
+    @test_throws TypeError eval(:((() -> $oc_expr)()))(1)
+end
 
 @testset "OC stacktraces" begin
     local oc = (@opaque (x::Bool, y::String)->throw(y))
