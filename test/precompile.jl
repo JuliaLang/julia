@@ -1915,6 +1915,56 @@ precompile_test_harness("Issue #38312") do load_path
           pointer_from_objref((@eval (using Bar38312; Bar38312)).TheType)
 end
 
+# With several CPU targets, the address of a function is known only when the image is loaded,
+# also where it is in a constant, such as those that codegen makes for the fields of a closure
+if Base.JLOptions().use_pkgimages == 1
+    precompile_test_harness("Constants with functions for several CPU targets") do load_path
+        write(joinpath(load_path, "FunctionConstants.jl"),
+            """
+            module FunctionConstants
+            using Base.Experimental: @opaque
+            callee(x) = 2x
+            create() = @opaque (x::Int)->callee(x)
+            precompile(create, ())
+            # `@sumto` has a loop, so it is also cloned for the target without `clone_all`
+            sumto(n::Int64) = Base.llvmcall((\"""
+                @table = private unnamed_addr constant { i64, ptr } { i64 1, ptr @sumto }
+                define internal i64 @sumto(i64 %n) noinline {
+                top:
+                    br label %loop
+                loop:
+                    %i = phi i64 [ 0, %top ], [ %inext, %loop ]
+                    %s = phi i64 [ 0, %top ], [ %snext, %loop ]
+                    %snext = add i64 %s, %i
+                    %inext = add i64 %i, 1
+                    %more = icmp ule i64 %inext, %n
+                    br i1 %more, label %loop, label %done
+                done:
+                    ret i64 %snext
+                }
+                define i64 @entry(i64 %n) {
+                    %p = getelementptr { i64, ptr }, ptr @table, i64 0, i32 1
+                    %f = load ptr, ptr %p
+                    %r = call i64 %f(i64 %n)
+                    ret i64 %r
+                }
+                \""", "entry"), Int64, Tuple{Int64}, n)
+            precompile(sumto, (Int64,))
+            end
+            """)
+        withenv("JULIA_CPU_TARGET" => "native;native,clone_all;native,base(1)") do
+            Base.compilecache(Base.PkgId("FunctionConstants"))
+        end
+        M = @eval (using FunctionConstants; FunctionConstants)
+        invokelatest() do
+            oc = M.create()
+            @test oc(4) === 8
+            @test Any[oc][1](4) === 8 # the entry point for boxed arguments
+            @test M.sumto(Int64(4)) === Int64(10)
+        end
+    end
+end
+
 precompile_test_harness("Opaque Closure") do load_path
     write(joinpath(load_path, "OCPrecompile.jl"),
         """
