@@ -3020,11 +3020,24 @@ function _dim_stack(dims::Integer, ::Type{T}, ::Type{S}, A) where {T,S}
     N1 = length(ax1)+1
     dims in 1:N1 || throw(ArgumentError(LazyString("cannot stack slices ndims(x) = ", N1-1, " along dims = ", dims)))
 
-    newaxis = _vec_axis(A)
-    outax = ntuple(d -> d==dims ? newaxis : ax1[d - (d>dims)], N1)
-    B = similar(_ensure_array(x1), T, outax...)
+    B = _similar_dim_stack(_ensure_array(x1), T, Int(dims), _vec_axis(A), ax1, ax1)
     _dim_stack!(Int(dims), B, x1, xrest)
     B
+end
+
+# Allocate the output of `_dim_stack`, whose axes are the axes `ax` of a slice with `newaxis`
+# inserted at position `dims`. `after` is the part of `ax` that follows `newaxis` at the position
+# being tried: all of it at first, for `dims == 1`, then one axis less in each recursive call.
+# The axes may differ in type, and their order can decide the type of the output. Calling
+# `similar` separately for each position lets inference see the exact types of the axes
+# without having to know `dims`.
+function _similar_dim_stack(x, ::Type{T}, dims::Int, newaxis, ax::Tuple, after::Tuple) where {T}
+    nbefore = length(ax) - length(after)
+    if dims == nbefore + 1
+        before = ntuple(d -> ax[d], Val(nbefore))
+        return similar(x, T, before..., newaxis, after...)
+    end
+    return _similar_dim_stack(x, T, dims, newaxis, ax, tail(after))
 end
 
 # Fill the preallocated output `B` with the slices `x1, xrest...`, the k'th slice going
