@@ -565,7 +565,9 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         add_local_decls!(ctx, body_stmts, ex, newscope)
         thisfunction = get(ctx.thisfunction_var, newscope.id, nothing)
         if thisfunction !== nothing
-            tfself = arg_bindings[1] # different from self_id in kw cases
+            tfself = arg_bindings[1]
+            # In the body method of a function with keywords, the marked argument is not
+            # `self_id`
             for i in eachindex(children(ex[1]))
                 getmeta(ex[1][i], :thisfunction_original, false) &&
                     (tfself = arg_bindings[i])

@@ -2050,6 +2050,10 @@ end
             foo2() === foo2
         end
         """; edition=JL_OLD_EDITION)
+        # With keywords, the first argument is an internal function
+        kw_code = "@generated g(; k=1) = (f = @__FUNCTION__; :(\$f isa Function && @__FUNCTION__)); g() === g"
+        @test jl_eval(@newmod(), kw_code; edition=JL_OLD_EDITION)
+        @test fl_eval(@newmod(), kw_code)
 
         # Struct constructors
         let
@@ -2082,6 +2086,16 @@ end
         @test fl_eval(@newmod(), code)
         # The argument types are evaluated outside of the function
         @test_throws LoweringError jl_eval(@newmod(), "f(x::typeof(@__FUNCTION__))::Int = 1")
+    end
+
+    @testset "Default values" begin
+        for run in (jl_eval, fl_eval)
+            @test run(@newmod(), "f(x, y...=@__FUNCTION__; k=1) = only(y); f(0; k=2) === f")
+            @test run(@newmod(), "f(; j=1, k=@__FUNCTION__) = k; f(; j=2) === f")
+        end
+        # JuliaLowering validates the default values in these forms separately
+        @test jl_eval(@newmod(), "f(x, y=(@__FUNCTION__,)...) = y; f(0) === f")
+        @test jl_eval(@newmod(), "f = (x; k=@__FUNCTION__) -> k; f(0) === f")
     end
 
     @test jl_eval(test_mod, """

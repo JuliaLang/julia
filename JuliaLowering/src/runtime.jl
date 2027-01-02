@@ -239,8 +239,11 @@ function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Meth
     @jl_assert base_layer(sc).mod == __module__ ex0
     ex0 = fill_context(ex0, sc)
     ctx1 = MacroExpansionContext(ex0, world, true)
+    args = _gen_args_from_syms(ctx1, ex0, g.argnames, sc)
+    # See `keywords_method_def_expr`: the function itself follows the keywords
+    source.nkw > 0 && setmeta!(args[source.nkw+2], :thisfunction_original, true)
     ex0 = @ast _ ex0 [:generated_lambda
-        [:block _gen_args_from_syms(ctx1, ex0, g.argnames, sc)...]
+        [:block args...]
         [:block _gen_args_from_syms(ctx1, ex0, g.spnames, sc)...]
         ex0
     ]

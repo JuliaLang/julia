@@ -635,6 +635,10 @@
             ;; propagate method metadata to keyword sorter
             ,@(map propagate-method-meta (filter meta? prologue))
             ,@(filter argwide-nospecialize-meta? prologue)
+            ;; in default values, `@__FUNCTION__` is the function, not `kwcall`
+            ,@(if (has-thisfunction? `(block ,@argl))
+                  `((meta thisfunction-original ,(arg-name (car pargl))))
+                  '())
             ,@(let ((lnns (filter linenum? prologue)))
                 (if (pair? lnns)
                     (list (car lnns))
@@ -5863,7 +5867,7 @@ f(x) = yt(x)
              (let ((first-arg (and (pair? (lam:args lam)) (car (lam:args lam)))))
                (if first-arg
                    (let* ((arg-name (arg-name first-arg))
-                          ;; Check for thisfunction-original metadata in keyword wrapper functions
+                          ;; Check for thisfunction-original metadata in functions with keywords
                           (original-name (let ((body (lam:body lam)))
                                           (and (pair? body) (pair? (cdr body))
                                                (let loop ((stmts (cdr body)))
