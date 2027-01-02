@@ -1005,7 +1005,7 @@ vst1_assign_lhs(vcx, st; in_const=false, in_tuple=false) = @stm st begin
     # [:(::) [:tuple _...] t] -> ???
     [:... x] -> !in_tuple ?
         @fail(st, "splat on left side of assignment must be in a tuple") :
-        vst1_assign_lhs_nontuple(vcx, x; in_const)
+        vst1_assign_lhs(vcx, x; in_const)
     ([:parameters _...], when=in_tuple) -> @fail(st, """
         property destructuring must use a single `;` before the property \
         names, e.g. `(; a, b) = rhs`""")

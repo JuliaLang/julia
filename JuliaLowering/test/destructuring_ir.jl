@@ -87,6 +87,15 @@ syntax: multiple `...` in destructuring assignment are ambiguous
 └────────────┘
 
 ########################################
+# Error: Slurping into another slurp that is not in a tuple
+(x, (ys...)...) = as
+#---------------------
+syntax: splat on left side of assignment must be in a tuple
+@ :1
+(x, (ys...)...) = as
+#    └───┘
+
+########################################
 # Recursive destructuring
 let
     ((x,y), (z,w)) = as
