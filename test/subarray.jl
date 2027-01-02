@@ -1017,6 +1017,29 @@ end
     @test_throws BoundsError view(A, :, 3, 2, CartesianIndices(()), 1)
 end
 
+@testset "omitted and extra trailing dimensions with offset axes" begin
+    A = reshape(collect(1:24), 4, 3, 2)
+    r = Base.IdentityUnitRange(2:3)
+    for (V, I, J) in ((view(A, [1, 2], r, 1:1), 1:2, 2:3),
+                      (view(A, r, [1, 2], 2:2), 2:3, 1:2),
+                      (view(A, [3, 1], r, Base.IdentityUnitRange(2:2)), 1:2, 2:3))
+        k = first(axes(V, 3))
+        X = [V[i, j, k] for i in I, j in J]
+        IJ = [CartesianIndex(i, j) for i in I, j in J]
+        @test V[I, J] == V[IJ] == X
+        @test V[I, 2] == V[I, 2, k, 1] == [V[i, 2, k] for i in I]
+        @test V[2, J] == V[2, J, k, 1] == [V[2, j, k] for j in J]
+        @test V[I, J, k, 1:1] == reshape(X, 2, 2, 1)
+        @test V[2:4] == X[2:4] # linear indexing
+
+        for inds in ((I, J), (IJ,), (I, J, k, 1))
+            B = copy(A)
+            view(B, parentindices(V)...)[inds...] = -X
+            @test B == [a in X ? -a : a for a in A]
+        end
+    end
+end
+
 @testset "replace_in_print_matrix" begin
     struct MyIdentity <: AbstractMatrix{Bool}
         n :: Int
