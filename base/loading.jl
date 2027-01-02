@@ -1430,6 +1430,7 @@ end
 const package_callbacks = Any[]
 # to notify downstream consumers that a file has been included into a particular module
 # Callbacks take the form (mod::Module, filename::String) -> nothing
+# For a file that is evaluated in a module from `new_toplevel_module`, `mod` is `__toplevel__` instead.
 # WARNING: This is an experimental feature and might change later, without deprecation.
 const include_callbacks = Any[]
 
@@ -1720,7 +1721,7 @@ function check_for_hint(into, mod)
 end
 
 function __require(into::Module, mod::Symbol)
-    if into === __toplevel__ && generating_output(#=incremental=#true)
+    if is_toplevel_module(into) && generating_output(#=incremental=#true)
         error("`using/import $mod` outside of a Module detected. Importing a package outside of a module \
          is not allowed during package precompilation.")
     end
@@ -1920,7 +1921,7 @@ function module_build_id(m::Module)
 end
 
 @constprop :none function register_root_module(m::Module)
-    # n.b. This is called from C after creating a new module in `Base.__toplevel__`,
+    # n.b. This is called from C after creating a new module in a `__toplevel__` module,
     # instead of adding them to the binding table there.
     @lock require_lock begin
     key = PkgId(m, String(nameof(m)))
@@ -1952,7 +1953,7 @@ register_root_module(Core)
 register_root_module(Base)
 register_root_module(Main)
 
-# This is used as the current module when loading top-level modules.
+# This is used as the current module when precompiling a package.
 # It has the special behavior that modules evaluated in it get added
 # to the loaded_modules table instead of getting bindings.
 baremodule __toplevel__
@@ -1961,6 +1962,22 @@ using Base
 # Used for version checking of precompiled cache files only
 global _internal_syntax_version::UInt8 = 0
 end
+
+# Create the module that is used instead of `__toplevel__` when loading `pkg` from source, with the
+# same special behavior. A root module gets its UUID and edition from the module in which it is
+# evaluated, so loads that overlap need one each. The runtime recognizes these modules by their
+# name and parent, see `jl_is__toplevel__mod`.
+function new_toplevel_module(pkg::PkgId, edition::Tuple{Int, Int})
+    m = ccall(:jl_new_module, Ref{Module}, (Any, Any), :__toplevel__, Base)
+    Core._using(m, Base)
+    uuid = pkg.uuid
+    if uuid !== nothing
+        ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), m, convert(NTuple{2, UInt64}, uuid))
+    end
+    Core.set_edition(m, edition)
+    return m
+end
+is_toplevel_module(m::Module) = nameof(m) === :__toplevel__ && parentmodule(m) === Base
 
 # get a top-level Module from the given key
 # this is similar to `require`, but worse in almost every possible way
@@ -2189,24 +2206,23 @@ function __require_prelocked(pkg::PkgId, env)
 
     # just load the file normally via include
     # for unknown dependencies
-    uuid = pkg.uuid
-    uuid = (uuid === nothing ? (UInt64(0), UInt64(0)) : convert(NTuple{2, UInt64}, uuid))
-    old_uuid = ccall(:jl_module_uuid, NTuple{2, UInt64}, (Any,), __toplevel__)
-    if uuid !== old_uuid
-        ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), __toplevel__, uuid)
-    end
-    old_toplevel_edition = Core.get_edition(__toplevel__)
-    Core.set_edition(__toplevel__, spec.julia_edition)
+    toplevel = new_toplevel_module(pkg, spec.julia_edition)
+    # While this task evaluates the file, `include_string` replaces `__toplevel__` by `toplevel`. So the
+    # file can use `Base.include(Base.__toplevel__, path)` as it can when the package is precompiled.
+    tls = task_local_storage()
+    old_toplevel = get(tls, :TOPLEVEL_MODULE, nothing) # set by an outer load, if any
+    tls[:TOPLEVEL_MODULE] = toplevel
     unlock(require_lock)
     try
         include(__toplevel__, path)
         loaded = maybe_root_module(pkg)
     finally
-        Core.set_edition(__toplevel__, old_toplevel_edition)
-        lock(require_lock)
-        if uuid !== old_uuid
-            ccall(:jl_set_module_uuid, Cvoid, (Any, NTuple{2, UInt64}), __toplevel__, old_uuid)
+        if old_toplevel === nothing
+            delete!(tls, :TOPLEVEL_MODULE)
+        else
+            tls[:TOPLEVEL_MODULE] = old_toplevel
         end
+        lock(require_lock)
     end
     return loaded
 end
@@ -2361,6 +2377,9 @@ actually evaluates `mapexpr(expr)`.  If it is omitted, `mapexpr` defaults to [`i
 """
 function include_string(mapexpr::Function, mod::Module, code::AbstractString,
                         filename::AbstractString="string")
+    if mod === __toplevel__
+        mod = get(task_local_storage(), :TOPLEVEL_MODULE, mod)::Module # see `__require_prelocked`
+    end
     loc = LineNumberNode(1, filename)
     try
         s = Meta.parseall(code; filename, mod, type=Syntax)
@@ -2429,11 +2448,13 @@ Base.include # defined in Base.jl
 # Full include() implementation which is used after bootstrap
 function _include(mapexpr::Function, mod::Module, _path::AbstractString)
     @noinline # Workaround for module availability in _simplify_include_frames
-    path, prev = _include_dependency(mod, _path)
+    # tools such as Revise compare with `__toplevel__` to recognize the file of a root module
+    reported_mod = is_toplevel_module(mod) ? __toplevel__ : mod
+    path, prev = _include_dependency(reported_mod, _path)
     # Record a non-identity transform so it survives precompilation and can be re-applied on revision.
-    _record_include_mapexpr!(mod, path, mapexpr)
+    _record_include_mapexpr!(reported_mod, path, mapexpr)
     for callback in include_callbacks # to preserve order, must come before eval in include_string
-        invokelatest(callback, mod, path)
+        invokelatest(callback, reported_mod, path)
     end
     code = read(path, String)
     tls = task_local_storage()

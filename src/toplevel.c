@@ -126,17 +126,16 @@ jl_array_t *jl_get_loaded_modules(void)
     return NULL;
 }
 
-static int jl_is__toplevel__mod(jl_module_t *mod, jl_task_t *ct) JL_CANSAFEPOINT
+// `Base.__toplevel__`, or one of the modules that `Base.new_toplevel_module` creates
+static int jl_is__toplevel__mod(jl_module_t *mod) JL_NOTSAFEPOINT
 {
-    return jl_base_module &&
-        (jl_value_t*)mod == jl_get_global_value(jl_base_module, jl_symbol("__toplevel__"), ct->world_age);
+    return mod->parent == jl_base_module && mod->name == jl_symbol("__toplevel__");
 }
 
 JL_DLLEXPORT jl_module_t *jl_begin_new_module(jl_module_t *parent_module, jl_sym_t *name,
                                               int std_imports, const char *filename, int lineno) JL_CANSAFEPOINT
 {
-    jl_task_t *ct = jl_current_task;
-    int is_parent__toplevel__ = jl_is__toplevel__mod(parent_module, ct);
+    int is_parent__toplevel__ = jl_is__toplevel__mod(parent_module);
     // If we have `Base`, don't also try to import `Core` - the `Base` exports are a superset.
     // While we allow multiple imports of the same binding from different modules, various error printing
     // performs reflection on which module a binding came from and we'd prefer users see "Base" here.
@@ -816,7 +815,7 @@ JL_DLLEXPORT void jl_check_top_level_effect(jl_module_t *m, const char *fname) J
                 }
             }
             JL_UNLOCK(&jl_modules_mutex);
-            if (!open && !jl_is__toplevel__mod(m, jl_current_task)) {
+            if (!open && !jl_is__toplevel__mod(m)) {
                 const char* name = jl_symbol_name(m->name);
                 jl_errorf("Evaluation into the closed module `%s` breaks incremental compilation "
                           "because the side effects will not be permanent. "
