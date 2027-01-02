@@ -1964,16 +1964,20 @@ static void construct_vars(Module &M, Partition &partition, StringRef suffix) {
     gidxs_var->setDSOLocal(true);
 }
 
+// Returns false, without calling `cb`, if the thread could not be created.
 template<typename CB>
-static inline void schedule_uv_thread(uv_thread_t *worker, CB &&cb)
+static inline bool schedule_uv_thread(uv_thread_t *worker, CB &&cb)
 {
     auto func = new CB(std::move(cb));
     // Use libuv thread to avoid issues with stack sizes
-    uv_thread_create(worker, [] (void *arg) {
+    int err = uv_thread_create(worker, [] (void *arg) {
         auto func = static_cast<CB*>(arg);
         (*func)();
         delete func;
     }, func);
+    if (err)
+        delete func;
+    return err == 0;
 }
 
 // Entrypoint to optionally-multithreaded image compilation. This handles global coordination of the threading,
@@ -2087,9 +2091,61 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
         unsigned live_threads = 0;
         std::vector<uv_thread_t> worker_threads(threads);
         unsigned spawned = 0;
+        bool create_failed = false;
+        auto compile_partitions = [&]() {
+            while (true) {
+                unsigned i = next_partition.fetch_add(1, std::memory_order_relaxed);
+                if (i >= threads)
+                    break;
+                LLVMContext ctx;
+                ctx.setDiscardValueNames(true);
+                // Lazily deserialize the entire module
+                timers[i].deserialize.startTimer();
+                auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
+                // Make sure this also fails with only julia, but not LLVM assertions enabled,
+                // otherwise, the first error we hit is the LLVM module verification failure,
+                // which will look very confusing, because the module was partially deserialized.
+                bool deser_succeeded = (bool)EM;
+                auto M = cantFail(std::move(EM), "Error loading module");
+                assert(deser_succeeded); (void)deser_succeeded;
+                timers[i].deserialize.stopTimer();
+
+                timers[i].materialize.startTimer();
+                materializePreserved(*M, partitions[i]);
+                timers[i].materialize.stopTimer();
+
+                timers[i].construct.startTimer();
+                std::string suffix = "_" + std::to_string(i);
+                construct_vars(*M, partitions[i], suffix);
+                M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
+                // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
+                // or it may skip emitting debug info for that file. Here set it to ./julia#N
+                DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
+                if (M->getNamedMetadata("llvm.dbg.cu"))
+                    for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
+                        CU->replaceOperandWith(0, topfile);
+                timers[i].construct.stopTimer();
+
+                outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
+            }
+        };
+        // For a worker that is out of work or could not be created.
+        auto retire_worker = [&]() {
+            if (jobserver) {
+                // Return the surplus token so siblings can scale into it. The
+                // baseline token covers one thread, so keep held_tokens at
+                // live_threads - 1.
+                std::lock_guard<std::mutex> lock(pool_mutex);
+                live_threads--;
+                if (held_tokens > 0 && held_tokens >= live_threads) {
+                    held_tokens--;
+                    jobserver->release(1);
+                }
+            }
+        };
         auto spawn_worker = [&]() {
-            unsigned t = spawned++;
-            schedule_uv_thread(&worker_threads[t], [&, t]() {
+            unsigned t = spawned;
+            bool created = schedule_uv_thread(&worker_threads[t], [&, t]() {
                 // Initialize time trace profiler for this thread if enabled
                 if (jl_is_timing_trace)
                     timeTraceProfilerInitialize(jl_timing_trace_granularity, ("aot_thread_" + std::to_string(t)).c_str());
@@ -2097,56 +2153,19 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 std::string tracy_thread_name = "AOT thread " + std::to_string(t);
                 TracyCSetThreadName(tracy_thread_name.c_str());
 #endif
-                while (true) {
-                    unsigned i = next_partition.fetch_add(1, std::memory_order_relaxed);
-                    if (i >= threads)
-                        break;
-                    LLVMContext ctx;
-                    ctx.setDiscardValueNames(true);
-                    // Lazily deserialize the entire module
-                    timers[i].deserialize.startTimer();
-                    auto EM = getLazyBitcodeModule(MemoryBufferRef(StringRef(serialized.data(), serialized.size()), "Optimized"), ctx);
-                    // Make sure this also fails with only julia, but not LLVM assertions enabled,
-                    // otherwise, the first error we hit is the LLVM module verification failure,
-                    // which will look very confusing, because the module was partially deserialized.
-                    bool deser_succeeded = (bool)EM;
-                    auto M = cantFail(std::move(EM), "Error loading module");
-                    assert(deser_succeeded); (void)deser_succeeded;
-                    timers[i].deserialize.stopTimer();
-
-                    timers[i].materialize.startTimer();
-                    materializePreserved(*M, partitions[i]);
-                    timers[i].materialize.stopTimer();
-
-                    timers[i].construct.startTimer();
-                    std::string suffix = "_" + std::to_string(i);
-                    construct_vars(*M, partitions[i], suffix);
-                    M->setModuleFlag(Module::Error, "julia.mv.suffix", MDString::get(M->getContext(), suffix));
-                    // The DICompileUnit file is not used for anything, but ld64 requires it be a unique string per object file
-                    // or it may skip emitting debug info for that file. Here set it to ./julia#N
-                    DIFile *topfile = DIFile::get(M->getContext(), "julia#" + std::to_string(i), ".");
-                    if (M->getNamedMetadata("llvm.dbg.cu"))
-                        for (auto CU: M->getNamedMetadata("llvm.dbg.cu")->operands())
-                            CU->replaceOperandWith(0, topfile);
-                    timers[i].construct.stopTimer();
-
-                    outputs[i] = add_output_impl(*M, TM, timers[i], unopt_out, opt_out, obj_out, asm_out);
-                }
+                compile_partitions();
                 // Merge this thread's time trace into the main thread
                 if (jl_is_timing_trace)
                     timeTraceProfilerFinishThread();
-                if (jobserver) {
-                    // Out of work: return the surplus token so siblings can scale
-                    // into it. The baseline token covers one thread, so keep
-                    // held_tokens at live_threads - 1.
-                    std::lock_guard<std::mutex> lock(pool_mutex);
-                    live_threads--;
-                    if (held_tokens > 0 && held_tokens >= live_threads) {
-                        held_tokens--;
-                        jobserver->release(1);
-                    }
-                }
+                retire_worker();
             });
+            if (created) {
+                spawned++;
+            }
+            else {
+                create_failed = true;
+                retire_worker();
+            }
         };
 
         unsigned initial_pool = workers;
@@ -2157,12 +2176,12 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
             initial_pool = 1 + held_tokens;
         }
         live_threads = initial_pool;
-        while (spawned < initial_pool)
+        for (unsigned k = 0; k < initial_pool; k++)
             spawn_worker();
 
         // Elastic scale-up: while unclaimed partitions remain, grow the pool
         // as sibling precompile workers return tokens to the budget.
-        while (jobserver && spawned < workers) {
+        while (jobserver && !create_failed && spawned < workers) {
             unsigned claimed = next_partition.load(std::memory_order_relaxed);
             if (claimed >= threads)
                 break;
@@ -2181,6 +2200,11 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
                 uv_sleep(100);
             }
         }
+
+        // One worker is enough to compile all partitions. If none could be created
+        // (e.g. at a limit on threads or memory), do it on this thread.
+        if (spawned == 0)
+            compile_partitions();
 
         // Wait for all of the worker threads to finish
         for (unsigned t = 0; t < spawned; t++)

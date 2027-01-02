@@ -8113,6 +8113,68 @@ Sys.iswindows() && @testset "precompile jobserver skips a stale pool" begin
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "1"
 end
 
+# If no thread can be created (at a limit on threads or memory), package images should be
+# compiled on the main thread instead of being written empty, and the object cache, whose
+# writer is a thread, should be off. Emulate this with a stack size limit of 1 PiB: new threads
+# get stacks of that size, which do not fit into the address space.
+Sys.islinux() && Sys.WORD_SIZE == 64 && success(`sh -c "ulimit -S -s 1099511627776"`) &&
+precompile_test_harness("no threads for imaging and the object cache") do load_path
+    write(joinpath(load_path, "NoThreads.jl"),
+          raw"""
+          module NoThreads
+          function raise_stack_limit()
+              RLIMIT_STACK = 3
+              lim = Ref((Culong(0), Culong(0)))
+              ccall(:getrlimit, Cint, (Cint, Ref{NTuple{2, Culong}}), RLIMIT_STACK, lim) == 0 || return false
+              lim[] = (Culong(1) << 50, lim[][2])
+              return ccall(:setrlimit, Cint, (Cint, Ref{NTuple{2, Culong}}), RLIMIT_STACK, lim) == 0
+          end
+          precompile(raise_stack_limit, ())
+          # enough code for several shards
+          for i in 1:60
+              f = Symbol(:f, i)
+              @eval $f(x::Vector{Float64}) = string(sum(sin.(x .+ $i)), length(x), x)
+              @eval precompile($f, (Vector{Float64},))
+          end
+          raise_stack_limit() || error("could not raise the stack size limit")
+          end
+          """)
+    ntokens = 4
+    jobserver = Base.Precompilation.setup_precompile_jobserver!(ntokens)
+    cachefile, ocachefile = try
+        cachefiles = withenv("JULIA_IMAGE_THREADS" => "4") do
+            Base.compilecache(Base.PkgId("NoThreads"))
+        end
+        # the tokens for threads that could not be created are returned
+        @test jobserver !== :created ||
+            count(_ -> ccall(:jl_precompile_jobserver_acquire, Cint, ()) == 1, 1:ntokens) == ntokens
+        cachefiles
+    finally
+        jobserver === :created && Base.Precompilation.teardown_precompile_jobserver!()
+    end
+    @test isfile(cachefile)
+    @test ocachefile === nothing || isfile(ocachefile)
+
+    # Nothing may be compiled before the limit is raised, since that starts the writer
+    script = """
+        using NoThreads
+        ARGS[1] == "raise" && !NoThreads.raise_stack_limit() && exit(1)
+        notice = ccall(:jl_objcache_disabled_notice, Ptr{UInt8}, ())
+        print(ccall(:jl_objcache_kv_enabled, Cint, ()) != 0, " ",
+              notice == C_NULL ? "" : unsafe_string(notice))
+        """
+    objcache(arg) = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script $arg`,
+                                "JULIA_LOAD_PATH" => load_path,
+                                "JULIA_DEPOT_PATH" => join(DEPOT_PATH, ':'),
+                                "JULIA_OBJCACHE" => "1",
+                                "JULIA_OBJCACHE_PATH" => joinpath(load_path, "objcache")), String)
+    if ocachefile === nothing || objcache("keep") != "true "
+        @test_skip false # raise_stack_limit is not in an image, or no cache here
+    else
+        @test objcache("raise") == "false its writer thread could not be created"
+    end
+end
+
 precompile_test_harness("@ccallable name conflicts") do load_path
     # unrelated packages using the same name
     for (name, val) in (("CCallableConflictA", 1), ("CCallableConflictD", 4))

@@ -321,14 +321,17 @@ void ObjCache::initDB()
     }
 
 #ifndef __clang_gcanalyzer__
-    uv_thread_create(
-        &WriterThread,
-        [](void *arg) {
-            auto *OC = static_cast<ObjCache *>(arg);
-            OC->writerThread();
-            OC->WriterExited.store(true, memory_order_release);
-        },
-        this);
+    if (uv_thread_create(
+            &WriterThread,
+            [](void *arg) {
+                auto *OC = static_cast<ObjCache *>(arg);
+                OC->writerThread();
+                OC->WriterExited.store(true, memory_order_release);
+            },
+            this)) {
+        DisabledNotice = "its writer thread could not be created";
+        goto cleanup_env;
+    }
 #endif
     Started = true;
     goto done;
