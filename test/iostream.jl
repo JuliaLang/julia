@@ -176,6 +176,60 @@ end
     end
 end
 
+@testset "read errors are not the end of the file (#36605)" begin
+    errnum(f, args...) = try; f(args...); 0; catch e; e isa SystemError ? e.errnum : rethrow(); end
+    out, outio = mktemp()
+    reads = [
+        eof, peek, read, readavailable, readline, readlines, countlines,
+        io -> read(io, String),
+        io -> read(io, UInt8),
+        io -> read(io, Int32),
+        io -> read(io, Char),
+        io -> read(io, 10),
+        io -> read(io, 10, all=false),
+        io -> read(io, 100_000), # more than the size of the buffer
+        io -> read(io, 100_000, all=false),
+        io -> read!(io, zeros(UInt8, 10)),
+        io -> readuntil(io, 0x0a),
+        io -> readuntil(io, 'a'),
+        io -> readuntil(io, "ab"),
+        io -> copyuntil(IOBuffer(), io, 0x0a),
+        io -> copyuntil(outio, io, 0x0a),
+    ]
+    # a file that is not open for reading
+    open(tempname(), "w") do io
+        for f in reads, _ in 1:2 # trying again does not help
+            @test errnum(f, io) == Libc.EBADF
+            @test !islocked(io.lock)
+        end
+    end
+    if Sys.isunix() # elsewhere `open` fails for a directory
+        mktempdir() do dir
+            for f in reads
+                @test errnum(open, f, dir) == Libc.EISDIR
+            end
+            @test_throws "reading from <file $dir>" read(dir)
+            # an error after some data
+            for (f, errors) in (
+                    (io -> readline(io), [0, Libc.EISDIR]),
+                    (io -> read(io, 4), [0, Libc.EISDIR]),
+                    (io -> read(io, 4, all=false), [0, 0, Libc.EISDIR]),
+                    (io -> read(io, Int32), [0, Libc.EISDIR]),
+                    (io -> read(io, UInt8), [0, 0, 0, 0, 0, Libc.EISDIR]),
+                    (io -> read(io), [Libc.EISDIR]))
+                mktemp() do path, io
+                    write(io, "ab\ncd")
+                    seekstart(io)
+                    peek(io) # read it into the buffer
+                    open(d -> Libc.dup(fd(d), fd(io)), dir)
+                    @test [errnum(f, io) for _ in errors] == errors
+                end
+            end
+        end
+    end
+    close(outio)
+end
+
 @testset "issue #36004" begin
     f = tempname()
     open(f, "w") do io

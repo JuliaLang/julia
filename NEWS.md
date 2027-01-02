@@ -135,6 +135,9 @@ New library features
 Standard library changes
 ------------------------
 
+* Reading from an `IOStream`, such as a file opened with `open`, now throws a `SystemError` when the
+  operating system reports an error, instead of treating the error as the end of the file. For
+  example, `read(path)` for a directory used to return an empty array on Unix ([#36605]).
 
 #### Dates
 
