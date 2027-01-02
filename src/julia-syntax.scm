@@ -1950,6 +1950,19 @@
                          (cons (wrap (make-assignment L temp)) after)
                          (cons temp elts)))))))))
 
+;; lhs = getfield(t, i), where t is an ssavalue
+(define (lower-getfield-assignment lhs t i (wrap (lambda (x i) x)))
+  (if (eventually-call? lhs)
+      ;; if this is a function assignment, avoid putting our ssavalue
+      ;; inside the function and instead create a capture-able variable.
+      ;; issue #22032
+      (let ((temp (gensy)))
+        `(block
+          (local-def ,temp)
+          (= ,temp (call (core getfield) ,t ,i))
+          ,(wrap `(= ,lhs ,temp) i)))
+      (wrap `(= ,lhs (call (core getfield) ,t ,i)) i)))
+
 ;; convert (lhss...) = x to tuple indexing
 (define (lower-tuple-assignment lhss x (wrap (lambda (x i) x)))
   (let ((t (make-ssavalue)))
@@ -1958,18 +1971,7 @@
       ,@(let loop ((lhs lhss)
                    (i   1))
           (if (null? lhs) '()
-              (cons (if (eventually-call? (car lhs))
-                        ;; if this is a function assignment, avoid putting our ssavalue
-                        ;; inside the function and instead create a capture-able variable.
-                        ;; issue #22032
-                        (let ((temp (gensy)))
-                          `(block
-                            (local-def ,temp)
-                            (= ,temp (call (core getfield) ,t ,i))
-                            ,(wrap `(= ,(car lhs) ,temp) i)))
-                        (wrap
-                          `(= ,(car lhs)
-                            (call (core getfield) ,t ,i)) i))
+              (cons (lower-getfield-assignment (car lhs) t i wrap)
                     (loop (cdr lhs)
                           (+ i 1)))))
       ,t)))
@@ -2118,6 +2120,7 @@
              body
              (let* ((coll  (make-ssavalue))
                     (next  (gensy))
+                    (nextval (make-ssavalue))
                     (state (make-ssavalue))
                     (outer (outer? (car lhss)))
                     (lhs   (if outer (cadar lhss) (car lhss)))
@@ -2126,7 +2129,11 @@
                        ,@(if (not outer)
                              (map (lambda (v) `(local ,v)) (lhs-vars lhs))
                              '())
-                       ,(lower-tuple-assignment (list lhs state) next)
+                       ;; assign the state first, because `continue` in `lhs`
+                       ;; jumps to the next call to `iterate`
+                       (= ,nextval ,next)
+                       (= ,state (call (core getfield) ,nextval 2))
+                       ,(lower-getfield-assignment lhs nextval 1)
                        ,(nest (cdr lhss) (cdr itrs))))
                     (body
                      (if (null? (cdr lhss))
@@ -3243,7 +3250,7 @@
 (define (lower-comprehension ty expr itrs)
   (check-no-return expr)
   (check-no-thisfunction expr)
-  (if (has-break-or-continue? expr)
+  (if (any has-break-or-continue? (cons expr (map cadr itrs)))
       (error "break or continue outside loop"))
   (let ((result    (make-ssavalue))
         (idx       (gensy))

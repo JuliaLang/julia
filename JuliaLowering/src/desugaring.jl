@@ -2162,10 +2162,13 @@ function expand_for(ctx, ex)
         state = ssavar(ctx, iterspec, "state")
         collection = ssavar(ctx, iter_ex, "collection")
 
-        # Assign iteration vars and next state
+        # Assign next state and iteration vars.  The state comes first, because
+        # `continue` in `lhs` jumps to the next call to `iterate`.
         body = @ast ctx iterspec [:block
             lhs_local_defs...
-            lower_tuple_assignment(ctx, iterspec, (lhs, state), next)
+            next_val := next
+            [:(=) state [:call "getfield"::core next_val 2::value]]
+            [:(=) lhs [:call "getfield"::core next_val 1::value]]
             loop
         ]
 

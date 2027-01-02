@@ -195,11 +195,15 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         vst1_jump_label(vcx, lab)
     ([:break lab x], when=vcx.in_loop||vcx.in_symblock) ->
         vst1_jump_label(vcx, lab) & vst1(vcx, x)
-    [:for [:block is...] body] ->
+    # The last iteration variable is assigned inside of the innermost loop
+    [:for [:block is... i] body] ->
         allv(vst1_iter, vcx, is) &
+        vst1_iter(vcx, i; lhs_vcx=with(vcx; in_loop=true)) &
+        vst1(with(vcx; in_loop=true, in_gscope=false), body)
+    [:for [:block] body] ->
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:for iter1 body] ->
-        vst1_iter(vcx, iter1) &
+        vst1_iter(vcx, iter1; lhs_vcx=with(vcx; in_loop=true)) &
         vst1(with(vcx; in_loop=true, in_gscope=false), body)
     [:while cond body] ->
         vst1(with(vcx; in_loop=true), cond) &
@@ -1145,14 +1149,14 @@ vst1_generator(vcx, st) = let
     end
 end
 
-vst1_iter(vcx, st) = @stm st begin
-    [:(=) [:outer i] v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+vst1_iter(vcx, st; lhs_vcx=vcx) = @stm st begin
+    [:(=) [:outer i] v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
     # rare, malformed, happens to work in desugaring
-    [:(=) i [:... v]] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
-    [:(=) i v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+    [:(=) i [:... v]] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
+    [:(=) i v] -> vst1_assign_lhs(lhs_vcx, i) & vst1(vcx, v)
     # The parser produces `=` for all three, but `i in v` quoted on its own is a call
     ([:call f i v], when=(est_syntax_name(f, "") in ("in", "∈") && isnothing(f.mod))) ->
-        vst1_iter(vcx, @ast _ st [:(=) i v])
+        vst1_iter(vcx, @ast _ st [:(=) i v]; lhs_vcx)
     _ -> @fail(st, "expected one of `=`, `in`, `∈`")
 end
 
