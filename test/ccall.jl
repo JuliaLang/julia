@@ -2201,6 +2201,60 @@ end
 ccall_with_undefined_lib() = ccall((:time, xx_nOt_DeFiNeD_xx), Cint, (Ptr{Cvoid},), C_NULL)
 @test_throws UndefVarError(:xx_nOt_DeFiNeD_xx, @__MODULE__) ccall_with_undefined_lib()
 
+# Module paths in ccall/cglobal names are looked up when the call executes
+module CCallModulePath
+module Inner
+const lib = "libccalltest"
+const fname = :test_echo_p
+end
+const notmod = 1
+struct Provider end
+Base.getproperty(::Provider, ::Symbol) = error("getproperty must not be called")
+const provider = Provider()
+echo(x) = ccall((:test_echo_p, Inner.lib), Ptr{Cvoid}, (Ptr{Cvoid},), x)
+echo_self(x) = ccall((:test_echo_p, CCallModulePath.Inner.lib), Ptr{Cvoid}, (Ptr{Cvoid},), x)
+echo_fname(x) = ccall((Inner.fname, Inner.lib), Ptr{Cvoid}, (Ptr{Cvoid},), x)
+echo_macro(x) = @ccall Inner.lib.test_echo_p(x::Ptr{Cvoid})::Ptr{Cvoid}
+echo_later(x) = ccall((:test_echo_p, Later.lib), Ptr{Cvoid}, (Ptr{Cvoid},), x)
+undef_root() = ccall((:foo, NotDefined.lib), Cvoid, ())
+undef_mid() = ccall((:foo, Inner.NotDefined.lib), Cvoid, ())
+undef_fname() = ccall((NotDefined.foo, "libfoo"), Cvoid, ())
+not_module() = ccall((:foo, notmod.lib), Cvoid, ())
+overloaded() = ccall((:foo, provider.lib), Cvoid, ())
+cg() = cglobal((:test_echo_p, Inner.lib))
+cg_undef() = cglobal((:foo, NotDefined.lib), Cint)
+end
+@testset "module paths in ccall/cglobal names" begin
+    M = CCallModulePath
+    p = Ptr{Cvoid}(UInt(0x1234))
+    @test M.echo(p) === p
+    @test M.echo_self(p) === p
+    @test M.echo_fname(p) === p
+    @test M.echo_macro(p) === p
+    @test M.cg() != C_NULL
+    @test_throws UndefVarError(:NotDefined, M) M.undef_root()
+    @test_throws UndefVarError(:NotDefined, M.Inner) M.undef_mid()
+    @test_throws UndefVarError(:NotDefined, M) M.undef_fname()
+    @test_throws UndefVarError(:NotDefined, M) M.cg_undef()
+    @test_throws TypeError M.not_module()
+    @test_throws TypeError M.overloaded()
+    # defining the missing module later makes the call work
+    @test_throws UndefVarError(:Later, M) M.echo_later(p)
+    Core.eval(M, :(module Later; const lib = "libccalltest"; end))
+    @test invokelatest(M.echo_later, p) === p
+    # interpreted cglobal at top level
+    @test Core.eval(M, :(cglobal((:test_echo_p, Inner.lib)))) == M.cg()
+    @test_throws UndefVarError(:NotDefined, M) Core.eval(M, :(cglobal((:foo, NotDefined.lib))))
+    # an interpolated module is accepted as the root of the path
+    @test Core.eval(M, :(echo_interp(x) = ccall((:test_echo_p, $(M.Inner).lib), Ptr{Cvoid}, (Ptr{Cvoid},), x))) isa Function
+    @test invokelatest(M.echo_interp, p) === p
+    # other expressions are rejected when the method is defined
+    @test_throws ErrorException("ccall function/library name: expected a module path such as `A.B.name`") Core.eval(M,
+        :(bad() = ccall((:foo, Inner.f().lib), Cvoid, ())))
+    @test_throws ErrorException("cglobal function/library name: expected a module path such as `A.B.name`") Core.eval(M,
+        :(bad() = cglobal((:foo, getfield(M, :Inner).lib))))
+end
+
 @testset "transcode for UInt8 and UInt16" begin
     a   = [UInt8(1), UInt8(2), UInt8(3)]
     a16 = transcode(UInt16, a)

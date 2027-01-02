@@ -1154,10 +1154,11 @@ The arguments to [`ccall`](@ref) are:
       unspecified number of times, caching the result. The result is not invalidated if the
       value of the binding changes or if it becomes undefined, as long as there exists any
       value for that binding in any past or future worlds, that value may be used.
-    - Dot expressions, such as `A.B().c`, will be executed at method definition
-      time up to the final `c`. The first part must resolve to a Module, and the
-      second part to a quoted symbol. The value of that global will be resolved at
-      runtime when the `ccall` is first executed.
+    - Dot expressions must be a path of names, such as `A.B.c`. Nothing in the path is
+      looked up when the method is defined. When the `ccall` is first executed, each name
+      is read as a global of the module before it (`getproperty` is not called), and each
+      value except the last must be a `Module`. An undefined name throws an
+      `UndefVarError` at that time. Other expressions, such as `A.B().c`, are an error.
 
 A table of translations between the macro and function interfaces is given below.
 

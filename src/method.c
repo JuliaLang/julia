@@ -72,9 +72,41 @@ JL_DLLEXPORT void jl_scan_method_source_now(jl_method_t *m, jl_value_t *src) JL_
     }
 }
 
+// Normalize a module path `A.B.c` in a ccall/cglobal name to a chain of
+// `Expr(:., parent, QuoteNode(sym))` whose root is a `GlobalRef` (or a literal
+// `Module`, which is folded into a `GlobalRef`). Nothing is looked up here: each
+// step is a binding read in the module produced by the previous step, done when
+// the call executes.
+static jl_value_t *normalize_foreignsymbol_path(jl_value_t *ex, jl_module_t *module, const char *kind) JL_CANSAFEPOINT
+{
+    if (jl_is_symbol(ex))
+        return jl_module_globalref(module, (jl_sym_t*)ex);
+    if (jl_is_globalref(ex) || jl_is_module(ex))
+        return ex;
+    if (jl_is_quotenode(ex) && jl_is_module(jl_quotenode_value(ex)))
+        return jl_quotenode_value(ex);
+    if (jl_is_expr(ex) && ((jl_expr_t*)ex)->head == jl_dot_sym) {
+        jl_expr_t *dot_expr = (jl_expr_t*)ex;
+        if (jl_expr_nargs(dot_expr) != 2)
+            jl_errorf("%s function name: invalid dot expression", kind);
+        jl_value_t *sym_expr = jl_exprarg(dot_expr, 1);
+        if (!(jl_is_quotenode(sym_expr) && jl_is_symbol(jl_quotenode_value(sym_expr))))
+            jl_type_error("ccall/cglobal name dot expression", (jl_value_t*)jl_symbol_type, sym_expr);
+        jl_value_t *parent = normalize_foreignsymbol_path(jl_exprarg(dot_expr, 0), module, kind);
+        jl_value_t *res = ex;
+        JL_GC_PUSH1(&parent);
+        if (jl_is_module(parent))
+            res = jl_module_globalref((jl_module_t*)parent, (jl_sym_t*)jl_quotenode_value(sym_expr));
+        else
+            jl_exprargset(dot_expr, 0, parent);
+        JL_GC_POP();
+        return res;
+    }
+    jl_errorf("%s function/library name: expected a module path such as `A.B.name`", kind);
+}
+
 static void normalize_foreignsymbol(jl_expr_t *e, jl_module_t *module, const char *kind) JL_CANSAFEPOINT
 {
-    jl_task_t *ct = jl_current_task;
     jl_value_t *fptr = jl_exprarg(e, 0);
     if (jl_is_quotenode(fptr)) {
         if (jl_is_string(jl_quotenode_value(fptr)) || jl_is_tuple(jl_quotenode_value(fptr)))
@@ -104,27 +136,7 @@ static void normalize_foreignsymbol(jl_expr_t *e, jl_module_t *module, const cha
         for (size_t i = 0; i < nargs_tuple; i++) {
             jl_value_t *arg = jl_exprarg(tuple_expr, i);
             if (jl_is_expr(arg) && ((jl_expr_t*)arg)->head == jl_dot_sym) {
-                jl_expr_t *dot_expr = (jl_expr_t*)arg;
-                if (jl_expr_nargs(dot_expr) != 2)
-                    jl_errorf("%s function name: invalid dot expression", kind);
-                jl_value_t *mod_expr = jl_exprarg(dot_expr, 0);
-                jl_value_t *sym_expr = jl_exprarg(dot_expr, 1);
-                if (!(jl_is_quotenode(sym_expr) && jl_is_symbol(jl_quotenode_value(sym_expr))))
-                    jl_type_error("ccall/cglobal name dot expression", (jl_value_t*)jl_symbol_type, sym_expr);
-                JL_TRY {
-                    jl_value_t *mod_val = jl_toplevel_eval(module, mod_expr);
-                    JL_TYPECHK(ccall/cglobal name dot expression, module, mod_val);
-                    JL_GC_PROMISE_ROOTED(mod_val);
-                    jl_sym_t *sym = (jl_sym_t*)jl_quotenode_value(sym_expr);
-                    jl_value_t *globalref = jl_module_globalref((jl_module_t*)mod_val, sym);
-                    jl_exprargset(tuple_expr, i, globalref);
-                }
-                JL_CATCH {
-                    if (jl_typetagis(jl_current_exception(ct), jl_errorexception_type))
-                        jl_errorf("could not evaluate %s function/library name (it might depend on a local variable)", kind);
-                    else
-                        jl_rethrow();
-                }
+                jl_exprargset(tuple_expr, i, normalize_foreignsymbol_path(arg, module, kind));
             }
             else if (jl_is_quotenode(arg)) {
                 if (i == 0) {
