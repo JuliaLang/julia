@@ -172,7 +172,8 @@ struct Broadcasted{Style<:Union{Nothing,BroadcastStyle}, Axes, F, Args<:Tuple} <
     args::Args
     axes::Axes          # the axes of the resulting object (may be bigger than implied by `args` if this is nested inside a larger `Broadcasted`)
 
-    Broadcasted(style::Union{Nothing,BroadcastStyle}, f::Tuple, args::Tuple) = error() # disambiguation: tuple is not callable
+    # disambiguation from `Broadcasted(f, args, axes)`; the `MethodError` for a tuple comes from calling it
+    Broadcasted(style::Union{Nothing,BroadcastStyle}, f::Tuple, args::Tuple) = Broadcasted(style, f, args, nothing)
     function Broadcasted(style::Union{Nothing,BroadcastStyle}, f::F, args::Tuple, axes=nothing) where {F}
         # using Core.Typeof rather than F preserves inferrability when f is a type
         return new{typeof(style), typeof(axes), Core.Typeof(f), typeof(args)}(style, f, args, axes)

@@ -709,6 +709,23 @@ end
     @test Set(exp.(Set([1,2,3]))) == Set(exp.([1,2,3]))
 end
 
+# A tuple is an object like any other here: it fails when it is called, and with the same error
+@testset "broadcasting a tuple as the function" begin
+    fs = (sin, cos)
+    x = [1.0, 2.0]
+    msg = "objects of type $(typeof(fs)) are not callable"
+    @test_throws MethodError msg fs.(1.0)
+    @test_throws MethodError msg fs.(x)
+    @test_throws MethodError msg fs.((1.0, 2.0))
+    @test_throws MethodError msg fs.()
+    @test_throws MethodError msg x .= fs.(x)
+    @test_throws MethodError msg broadcast(fs, x, 2)
+    @test_throws MethodError "objects of type Tuple{} are not callable" ().(x)
+    @test isempty(fs.(Float64[]))
+    style = Broadcast.DefaultArrayStyle{1}()
+    @test Broadcast.Broadcasted(style, fs, (x,)) === Broadcast.Broadcasted(style, fs, (x,), nothing)
+end
+
 # Test that broadcasting identity where the input and output Array shapes do not match
 # yields the correct result, not merely a partial copy. See pull request #19895 for discussion.
 let N = 5
