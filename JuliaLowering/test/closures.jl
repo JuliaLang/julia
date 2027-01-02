@@ -863,7 +863,7 @@ end
 
 # Inner method typevar `U` depending on a static parameter `T`: the hoisted
 # method def for `inner` captures `T` as a closure type parameter, making
-# `inner` parametric on `T`.  This doesn't work in flisp (UndefVarError).
+# `inner` parametric on `T`.
 @test JuliaLowering.include_string(test_mod, """
 begin
     function f_typevarcapt_sp(x::T) where T
@@ -874,6 +874,61 @@ begin
     f_typevarcapt_sp(1)(2)
 end
 """) == (1,2,Int,Int)
+
+@testset "bound of an inner method's sparam refers to one of the outer method" begin
+    for ev in (fl_eval, jl_eval)
+        # flisp used the global `T`
+        @test ev(Module(), """
+        const T = Any
+        function f(::Type{T}) where {T}
+            g(x::S) where {S<:T} = (S, T)
+            g(x) = :other
+            (g(1), g('a'))
+        end
+        f(Int)
+        """) === ((Int, Int), :other)
+        # Bounds that refer to several sparams, also through a type expression
+        @test ev(Module(), """
+        function f(::Type{T}, ::Type{U}) where {T,U}
+            g(::Type{S}, x::R) where {T<:S<:U, R<:(Vector{V} where V<:S)} = (R, T, U)
+            g(_, _) = :other
+            (g(Integer, [1]), g(Integer, ['a']), g(String, String[]))
+        end
+        f(Int, Real)
+        """) === ((Vector{Int}, Int, Real), :other, :other)
+        # Optional and keyword arguments, and an anonymous function
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g(x::S, y::T=x; k::S=x) where {S<:T} = (S, T, y, k)
+            h = function (x::S) where {S<:T}; (S, T); end
+            (g(1), g(1, 2; k=3), h(1))
+        end
+        f(Int)
+        """) === ((Int, Int, 1, 1), (Int, Int, 2, 3), (Int, Int))
+        # From a function further out, or hidden by one in between
+        @test ev(Module(), """
+        function f(::Type{T}, ::Type{U}) where {T,U}
+            function g(::Type{T}) where {T}
+                h(x::S, y::R) where {S<:T, R<:U} = (S, R, T, U)
+                h(_, _) = :other
+                (h(1, 'a'), h('a', 'a'))
+            end
+            g(Int)
+        end
+        f(Char, Char)
+        """) === ((Int, Char, Int, Char), :other)
+        # The bound refers to the outer `T`, everything after it to the inner one
+        @test ev(Module(), """
+        function f(::Type{T}) where {T}
+            g() = T
+            g(x::S, y::Type{T}, z::U) where {S<:T, T, U<:T} = (S, T, U)
+            g(_, _, _) = :other
+            (g(), g(1, Char, 'b'), g('a', Char, 'b'), g(1, Char, 2))
+        end
+        f(Int)
+        """) === (Int, (Int, Char, Char), :other, :other)
+    end
+end
 
 # https://github.com/JuliaLang/JuliaLowering.jl/issues/134#issuecomment-3739626003
 JuliaLowering.include_string(test_mod, """
