@@ -470,6 +470,30 @@ end |> !Compiler.is_consistent
     return nothing
 end |> Compiler.is_foldable
 
+# a `NamedTuple` of unknown type can hold a mutable object
+struct NamedTupleField
+    nt::NamedTuple
+end
+const global_namedtuple_field = NamedTupleField((a = Ref(1),))
+read_namedtuple_field(x) = (x.nt.a::Base.RefValue{Int})[]
+read_global_namedtuple_field() = read_namedtuple_field(global_namedtuple_field)
+@test !Compiler.is_consistent(Base.infer_effects(read_namedtuple_field, (NamedTupleField,)))
+@test read_global_namedtuple_field() == 1
+global_namedtuple_field.nt.a[] = 2
+@test read_global_namedtuple_field() == 2
+@noinline function write_namedtuple!(@nospecialize(nt::NamedTuple{(:a,)}))
+    a = nt.a
+    a isa Base.RefValue{Int} && (a[] = 3)
+    return nothing
+end
+call_write_namedtuple!(@nospecialize(x)) = (x isa NamedTuple{(:a,)} && write_namedtuple!(x); nothing)
+@test !Compiler.is_effect_free(Base.infer_effects(write_namedtuple!, (NamedTuple{(:a,)},)))
+call_write_namedtuple!(global_namedtuple_field.nt)
+@test global_namedtuple_field.nt.a[] == 3
+@noinline new_in_namedtuple(n::Int) = NamedTupleField((a = Ref(n),))
+@test !Compiler.is_consistent(Base.infer_effects(new_in_namedtuple, (Int,)))
+@test !(() -> new_in_namedtuple(1) === new_in_namedtuple(1))()
+
 # :the_exception expression should taint :consistent-cy
 global inconsistent_var::Int = 42
 function throw_inconsistent() # this is still :consistent

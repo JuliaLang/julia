@@ -1582,6 +1582,17 @@ end
 @test Base.ismutationfree(LazyFlags{<:Any,2}) && Base.isidentityfree(LazyFlags{<:Any,2})
 @test !Base.ismutationfree(LazyFlags{<:Any,10^4}) && !Base.isidentityfree(LazyFlags{<:Any,10^4})
 
+# the fields of a `NamedTuple` depend on the parameters
+struct NamedTupleField
+    nt::NamedTuple
+end
+for T in (NamedTuple, NamedTuple{(:a,)}, NamedTuple{(:a,),<:Tuple{Any}}, NamedTuple{(:a,),Tuple{Any}}, NamedTupleField)
+    @test !Base.ismutationfree(T)
+    @test !Base.isidentityfree(T)
+end
+@test Base.ismutationfree(@NamedTuple{a::Int})
+@test Base.isidentityfree(@NamedTuple{a::Int})
+
 module TestNames
 
 public publicized
