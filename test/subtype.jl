@@ -3370,6 +3370,47 @@ let e = only(intersection_env(Type{Union{}}, Type)[2])
     @test e === Union{}
 end
 
+# If the intersection is not a subtype of the signature, the variables that a single
+# argument determines are still known (#50965, #48325)
+let env(x, y) = intersection_env(x, y)[2],
+    ispinned(e, T) = e isa Core.SimpleVector && e[1] isa TypeVar && e[1].lb === e[1].ub === T && e[2],
+    isunknown(e) = e isa Core.SimpleVector && e[1] isa TypeVar && e[1].lb === Union{} && e[1].ub === Any
+    # `B` is the type of an argument that is not known, the others don't depend on it
+    let x = Tuple{Type{Pair{Float64,B}}, Any, Int, Vector{Int8}, Int, Int} where B,
+        y = Tuple{Type{Pair{T,B}}, B, S, AbstractArray{E,M}, Vararg{Int,N}} where {T,B,S,E,M,N}
+        @test !(typeintersect(x, y) <: y)
+        T, B, S, E, M, N = env(x, y)
+        @test ispinned(T, Float64)
+        @test isunknown(B)
+        @test S === Int
+        @test ispinned(E, Int8)
+        @test M === 1
+        @test N === 2
+    end
+    let x = Tuple{Any, Type{Pair{Float64,B}}} where B,
+        y = Tuple{B, Type{Pair{T,B}}} where {T,B}
+        T, B = env(x, y)
+        @test ispinned(T, Float64)
+        @test isunknown(B)
+    end
+    # but not if the value may depend on other arguments, or on which `Union` member matches
+    let x = Tuple{Type{Pair{Float64,B}}, Any, Ref{Vector{Int}}, Int, Any} where B,
+        y = Tuple{Type{Pair{T,B}}, B, Union{Ref{R},Ref{Vector{R}}}, S, Union{Nothing,Ref{S}}} where {T,B,R,S}
+        @test !(typeintersect(x, y) <: y)
+        T, B, R, S = env(x, y)
+        @test ispinned(T, Float64)
+        @test isunknown(R)
+        @test isunknown(S)
+    end
+    # `typeof` a type in `Type{Int}` need not be `DataType`
+    let x = Tuple{Type{Pair{Float64,B}}, Any, Type{Int}} where B,
+        y = Tuple{Type{Pair{T,B}}, B, S} where {T,B,S}
+        T, B, S = env(x, y)
+        @test ispinned(T, Float64)
+        @test isunknown(S)
+    end
+end
+
 # Env entries must not introduce a fresh `newvar<:vb.lb` wrapper when `vb.lb`
 # is already a TypeVar. The doubled `where T<:T_outer where T_outer` pattern
 # that wrapper would produce accumulates across nested intersections and
