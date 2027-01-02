@@ -82,6 +82,35 @@ static logdata_vec_t *logdata_get_or_create(logdata_t *ld, const char *filename)
 
 static uv_mutex_t coverage_lock;
 
+// A frame that holds coverage_lock must not be discarded, since nothing else can release the lock.
+// So while a thread takes or holds it, coverage_locked is set. If a fatal signal finds thread 0 in
+// that state, unlock_coverage runs the exit, which needs the lock to write the data (see
+// jl_exit_thread0). And jl_abandon_try_commit then refuses to abandon the task.
+static void lock_coverage(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER
+{
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL) {
+        jl_atomic_store_relaxed(&ct->ptls->coverage_locked, 1);
+        jl_signal_fence();
+    }
+    uv_mutex_lock(&coverage_lock);
+}
+
+static void unlock_coverage(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE
+{
+    uv_mutex_unlock(&coverage_lock);
+    jl_task_t *ct = jl_get_current_task();
+    if (ct != NULL) {
+        jl_signal_fence();
+        jl_atomic_store_relaxed(&ct->ptls->coverage_locked, 0);
+        jl_signal_fence();
+#ifndef _OS_WINDOWS_
+        if (ct->ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+            jl_exit_thread0_pending_cb();
+#endif
+    }
+}
+
 static logdata_counter_t *allocLine(logdata_vec_t *vec, int line) JL_NOTSAFEPOINT
 {
     unsigned block = line / logdata_blocksize;
@@ -213,25 +242,25 @@ JL_DLLEXPORT void jl_coverage_alloc_line(const char *filename, int line)
     assert(!codegen_imaging_mode());
     if (is_skip_filename(filename) || line < 0)
         return;
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     allocLine(logdata_get_or_create(&coverageData, filename), line);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 JL_DLLEXPORT logdata_counter_t *jl_coverage_data_pointer(const char *filename, int line)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     logdata_counter_t *ret = allocLine(logdata_get_or_create(&coverageData, filename), line);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
     return ret;
 }
 
 JL_DLLEXPORT void jl_coverage_register_counter(logdata_counter_t *slot, logdata_counter_t *counter)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     arraylist_push(&registered_counters, slot);
     arraylist_push(&registered_counters, counter);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 // Whether the code of an image with coverage table `cov` collects the
@@ -283,15 +312,15 @@ static int plain_image_accepted(uint64_t hi, uint64_t lo) JL_NOTSAFEPOINT
 
 JL_DLLEXPORT int jl_coverage_plain_image_accepted(uint64_t hi, uint64_t lo)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     int accepted = plain_image_accepted(hi, lo);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
     return accepted;
 }
 
 JL_DLLEXPORT void jl_coverage_accept_plain_image(uint64_t hi, uint64_t lo)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     if (!plain_image_accepted(hi, lo)) {
         if (nplain_images == plain_images_cap) {
             plain_images_cap = plain_images_cap ? 2 * plain_images_cap : 16;
@@ -299,7 +328,7 @@ JL_DLLEXPORT void jl_coverage_accept_plain_image(uint64_t hi, uint64_t lo)
         }
         plain_images[nplain_images++] = (jl_uuid_t){hi, lo};
     }
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 JL_DLLEXPORT void jl_coverage_visit_line(const char *filename, size_t len, int line) JL_CANSAFEPOINT
@@ -309,7 +338,7 @@ JL_DLLEXPORT void jl_coverage_visit_line(const char *filename, size_t len, int l
     assert(filename[len] == '\0');
     if (codegen_imaging_mode() || is_skip_filename(filename) || line < 0)
         return;
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     logdata_vec_t *vec = logdata_get_or_create(&coverageData, filename);
     logdata_counter_t *ptr = allocLine(vec, line);
     if (jl_options.code_coverage_mode == JL_COVERAGE_MODE_HIT) {
@@ -320,7 +349,7 @@ JL_DLLEXPORT void jl_coverage_visit_line(const char *filename, size_t len, int l
         uint64_t value = jl_atomic_load_relaxed(ptr);
         jl_atomic_store_relaxed(ptr, value + 1);
     }
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 // Memory allocation log (malloc_log)
@@ -329,9 +358,9 @@ static logdata_t mallocData;
 
 JL_DLLEXPORT logdata_counter_t *jl_malloc_data_pointer(const char *filename, int line) JL_NOTSAFEPOINT
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     logdata_counter_t *ret = allocLine(logdata_get_or_create(&mallocData, filename), line);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
     return ret;
 }
 
@@ -359,21 +388,21 @@ static void clear_log_data(logdata_t *logData) JL_NOTSAFEPOINT
 // Resets the malloc counts.
 JL_DLLEXPORT void jl_clear_malloc_data(void) JL_NOTSAFEPOINT
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     clear_log_data(&mallocData);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 // Resets the code coverage
 JL_DLLEXPORT void jl_clear_coverage_data(void) JL_NOTSAFEPOINT
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     for (size_t i = 0; i < registered_counters.len; i += 2) {
         logdata_counter_t *counter = (logdata_counter_t*)registered_counters.items[i + 1];
         jl_atomic_store_relaxed(counter, 0);
     }
     clear_log_data(&coverageData);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 // Julia filenames use UTF-8, whereas Windows fopen uses the active code page.
@@ -524,7 +553,7 @@ static void write_lcov_data(logdata_t *logData, const char *outfile) JL_NOTSAFEP
 
 JL_DLLEXPORT void jl_write_coverage_data(const char *output)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     fold_registered_counters();
     if (output) {
         size_t len = strlen(output);
@@ -539,16 +568,16 @@ JL_DLLEXPORT void jl_write_coverage_data(const char *output)
         snprintf(stm, sizeof(stm), ".%d.cov", uv_os_getpid());
         write_log_data(&coverageData, stm);
     }
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 void jl_write_malloc_log(void)
 {
-    uv_mutex_lock(&coverage_lock);
+    lock_coverage();
     char stm[32];
     snprintf(stm, sizeof(stm), ".%d.mem", uv_os_getpid());
     write_log_data(&mallocData, stm);
-    uv_mutex_unlock(&coverage_lock);
+    unlock_coverage();
 }
 
 void jl_init_coverage(void)

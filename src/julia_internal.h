@@ -977,7 +977,7 @@ extern _Atomic(int) jl_exit_thread0_pending;
 extern _Atomic(int) jl_exit_cleanup_done;
 void jl_exit_cleanup(int exitcode) JL_CANSAFEPOINT;
 #ifndef _OS_WINDOWS_
-void jl_exit_thread0_pending_cb(void) JL_CANSAFEPOINT;
+void jl_exit_thread0_pending_cb(void) JL_NOTSAFEPOINT; // does not return if it runs the exit
 #endif
 
 extern uv_loop_t *jl_io_loop;
