@@ -117,6 +117,31 @@ end
         Base.AnnotatedString("xé", [(2:3, :a, 1)])
 end
 
+@testset "Malformed and overlong characters" begin
+    for c in ('\xff', '\xe9', '\xf0\x9f\x9a', '\xc0', '\xc0\x80', '\xc0\xa0')
+        chr = Base.AnnotatedChar(c, [(:a, 1)])
+        @test Char(chr) === c
+        @test chr == c
+        for f in (isvalid, Base.ismalformed, Base.isoverlong, isascii, isspace, isdigit, isletter,
+                  isprint, hash, textwidth, repr, x -> repr("text/plain", x),
+                  ==('\0'), ==(' '), <('a'), <('\xff'))
+            @test f(chr) === f(c)
+        end
+
+        str = " true$c, b$c "
+        astr = Base.AnnotatedString(str)
+        for f in (strip, split, x -> split(x, ','), x -> filter(isascii, x), x -> map(identity, x))
+            @test f(astr) == f(str)
+        end
+        for f in (isascii, textwidth, x -> findfirst(c, x), x -> findlast(isspace, x),
+                  x -> occursin("b", x), x -> count(isspace, x))
+            @test f(astr) === f(str)
+        end
+        @test tryparse(Bool, astr) === nothing
+        @test_throws ArgumentError parse(Bool, astr)
+    end
+end
+
 @testset "Unstyled display fallback" begin
     # In a fresh process, so that StyledStrings' `ansi_write` methods can't mask the fallback
     script = """
