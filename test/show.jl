@@ -1947,6 +1947,20 @@ for op in (:(.=), :(.+=), :(.&=))
     @test repr(Meta.parse("x $op y")) == ":(x $op y)"
 end
 
+# the iterator of a generator or loop needs parentheses, unless it binds tighter than a comparison
+@testset "($itr) as an iterator" for itr in (
+        "a = b", "a => b", "a -> b", "a --> b", "a → b", "a || b", "a && b", "a .&& b",
+        "a < b", "a .== b", "a < b <= c", "a in b", "a isa T", "a <: b")
+    for s in ("(x for i in ($itr))", "[x for i in ($itr) if c]", "T[x for i in a, j in ($itr)]",
+              "(x for i in ($itr) for j in ($itr) if c)",
+              "for i in ($itr); x; end", "for i in ($itr), j in ($itr); x; end")
+        test_repr(s, true)
+    end
+end
+@test string(:(x for i in (a || b) if c || d)) == "(x for i = (a || b) if c || d)"
+@test string(:([x for i in a |> f, j in 1:n + 1, k in !b])) == "[x for i = a |> f, j = 1:n + 1, k = !b]"
+@test string(Expr(:let, :(i = (a || b)), Expr(:block))) == "let i = a || b\nend"
+
 # pretty-printing of compact broadcast expressions (#17289)
 @test repr(:(f.(X, Y))) == ":(f.(X, Y))"
 @test repr(:(f.(X))) == ":(f.(X))"
