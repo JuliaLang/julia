@@ -2412,6 +2412,41 @@ for s in ("WeirdNames().var\"oh ", "WeirdNames().var\"")
     @test c == Any["var\"oh no!\"", "var\"oh yes!\""]
 end
 
+# Inside var"", complete names, and not macro calls, string macros or keywords (#53023)
+@testset "names in var\"\"" begin
+    # The input after each completion at the `|`
+    function completed(s)
+        c, r, res = test_complete_context_pos(s, Main.CompletionFoo)
+        @test res
+        str = replace(s, '|' => "")
+        return [string(str[1:prevind(str, first(r))], x, str[nextind(str, last(r)):end]) for x in c]
+    end
+    for q in ("", "\"") # without and with a closing quote
+        @test completed("var\"@ignorem|$q") == ["var\"@ignoremacro\""]
+        @test completed("f(var\"@ignorem|$q") == ["f(var\"@ignoremacro\""]
+        @test completed("Base.var\"@inbo|$q") == ["Base.var\"@inbounds\""]
+        @test completed("using Base: var\"@inbo|$q") == ["using Base: var\"@inbounds\""]
+        @test completed("var\"@teststr|$q") == ["var\"@teststr_str\""]
+        @test completed("var\"complicated |$q") == ["var\"complicated symbol with spaces\""]
+        @test completed("WeirdNames().var\"oh n|$q") == ["WeirdNames().var\"oh no!\""]
+        @test isempty(completed("var\"teststr|$q")) # not teststr"
+        # not the keyword `function` and the value `true`
+        @test "function" ∉ test_complete_context_pos("var\"functio|$q")[1]
+        @test "true" ∉ test_complete_context_pos("var\"tru|$q")[1]
+    end
+    @test completed("var\"@ignorem\"|") == ["var\"@ignoremacro\""]
+    @test completed("(var\"@ignorem|\", 1)") == ["(var\"@ignoremacro\", 1)"]
+
+    # If there are several completions, only their common prefix is inserted. The closing quote
+    # is still needed if this is `var"@tim`, but not if it is `eval`.
+    c, r = test_complete_pos("Base.var\"@tim|\"")
+    @test "var\"@time\"" in c && "var\"@timed\"" in c
+    @test r == 6:13
+    c, r = test_complete_pos("Base.var\"eva|\"")
+    @test "eval" in c && "evalfile" in c
+    @test r == 6:13
+end
+
 # Test completion of non-Expr literals
 let s = "\"abc\"."
     c, r = test_complete(s)
