@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Distributed, Random, Logging, Libdl, Sockets
+using Test, Distributed, Random, Logging, Libdl, Sockets, Serialization
 using REPL # testing the doc lookup function should be outside of the scope of this file, but is currently tested here
 
 include("precompile_utils.jl")
@@ -2141,6 +2141,45 @@ precompile_test_harness("Module immediate serialization") do load_path
         @test m isa Module
         @test nameof(m) === :Anon
         @test ModuleImmediateInline.value === Val(m)
+    end
+end
+
+precompile_test_harness("Deserialized functions") do load_path
+    # functions from `Main` are written with their methods, so `deserialize` makes new ones
+    file = joinpath(load_path, "functions.jls")
+    @invokelatest serialize(file, Core.eval(Main, quote
+        (x -> x + 1, x -> (y -> x + y), let; kwf(x; a=2) = x * a; kwf; end)
+    end))
+    write(joinpath(load_path, "DeserializedFunctions.jl"),
+          """
+          module DeserializedFunctions
+          using Serialization
+          const f, g, kwf = deserialize($(repr(file)))
+          # `g` is not precompiled, so that it has to find the type of the inner function
+          callf(x) = f(x)
+          precompile(callf, (Int,))
+          end
+          """)
+    # another package image can refer to these functions
+    write(joinpath(load_path, "UsesDeserializedFunctions.jl"),
+          """
+          module UsesDeserializedFunctions
+          using DeserializedFunctions: f
+          callf2(x) = f(f(x))
+          precompile(callf2, (Int,))
+          end
+          """)
+    Base.compilecache(Base.PkgId("DeserializedFunctions"))
+    Base.compilecache(Base.PkgId("UsesDeserializedFunctions"))
+    @eval using DeserializedFunctions, UsesDeserializedFunctions
+    invokelatest() do
+        M = DeserializedFunctions
+        @test length(methods(M.f)) == 1
+        @test M.f(1) == M.callf(1) == 2
+        @test M.g(1)(2) == 3
+        @test M.kwf(3) == 6
+        @test M.kwf(3; a=3) == 9
+        @test UsesDeserializedFunctions.callf2(1) == 3
     end
 end
 

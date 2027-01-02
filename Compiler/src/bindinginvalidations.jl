@@ -350,8 +350,8 @@ function _scan_method_source!(method::Method, world::UInt, image_backedges_only:
         b = convert(Core.Binding, gr)
         if binding_changed_since_require_world(b, world)
             # TODO: We could turn this into an additional if condition. For now, use it as a reasonably cheap
-            # additional consistency check
-            @assert !image_backedges_only
+            # additional consistency check. A change in `Main` does not count as a replacement in an image.
+            @assert !image_backedges_only || gr.mod === Core.Main
             @atomic method.did_scan_source |= 0x4
         end
         maybe_add_binding_backedge!(b, method)

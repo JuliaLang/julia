@@ -1028,10 +1028,8 @@ static void jl_insert_into_serialization_queue(jl_serializer_state *s, jl_value_
         jl_typename_t *tn = (jl_typename_t*)v;
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->cache);
         defer_field_change((jl_value_t*)tn, (jl_value_t**)&tn->linearcache);
-        if (s->incremental) {
-            assert(!jl_object_in_image((jl_value_t*)tn->module));
-            assert(!jl_object_in_image((jl_value_t*)tn->wrapper));
-        }
+        // n.b. `tn->module` can be in another image (see is_method_of_new_function)
+        assert(!s->incremental || !jl_object_in_image((jl_value_t*)tn->wrapper));
     }
     if (jl_is_mtable(v)) {
         jl_methtable_t *mt = (jl_methtable_t*)v;
@@ -2200,6 +2198,12 @@ static void jl_write_values(jl_serializer_state *s) JL_CANSAFEPOINT JL_GC_DISABL
                 jl_method_t *m = (jl_method_t*)v;
                 jl_method_t *newm = (jl_method_t*)&f->buf[reloc_offset];
                 if (s->incremental) {
+                    if (jl_object_in_image((jl_value_t*)m->module)) {
+                        // The image does not contain the `scanned_methods` of this module (see
+                        // is_method_of_new_function), so add the method there again after loading
+                        uint8_t did_scan_source = jl_atomic_load_relaxed(&newm->did_scan_source);
+                        jl_atomic_store_relaxed(&newm->did_scan_source, did_scan_source & ~0x02);
+                    }
                     if (jl_atomic_load_relaxed(&newm->primary_world) > 1) {
                         jl_atomic_store_relaxed(&newm->primary_world, ~(size_t)0); // min-world
                         // Keep METHOD_SIG_NO_LOSERS across serialization, but re-derive other bits on activation
