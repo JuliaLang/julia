@@ -212,6 +212,54 @@ if !test_relocated_depot
         end
     end
 
+    @testset "#65332: depot selection with a copy of the package in an earlier depot" begin
+        # The cache of a package must resolve to the copy that the environment selects, also
+        # if an earlier depot has all of its files too, with the same or other contents.
+        for value_in_first in (1, 2)
+            test_harness() do
+                mkdepottempdir() do depot_first
+                    mkdepottempdir() do depot_located
+                        pkgname = "DepotShadow"
+                        for (depot, value) in (depot_first => value_in_first, depot_located => 1)
+                            srcdir = joinpath(depot, "dev", pkgname, "src")
+                            mkpath(srcdir)
+                            write(joinpath(srcdir, "$pkgname.jl"), """
+                                module $pkgname
+                                include_dependency("data.txt")
+                                include("extra.jl")
+                                end
+                                """)
+                            write(joinpath(srcdir, "extra.jl"), "f() = $value\n")
+                            write(joinpath(srcdir, "data.txt"), "$value\n")
+                            write(joinpath(depot, "dev", pkgname, "Project.toml"), """
+                                name = "$pkgname"
+                                uuid = "00000000-0000-0000-0000-000000000004"
+                                version = "1.0.0"
+                                """)
+                        end
+                        push!(LOAD_PATH, joinpath(depot_located, "dev"))
+                        append!(DEPOT_PATH, [depot_first, depot_located])
+                        pkg = Base.identify_package(pkgname)
+                        entry_path = Base.locate_package(pkg)
+                        @test startswith(entry_path, depot_located)
+                        cachefile, _ = Base.compilecache(pkg)
+                        @test Base.isprecompiled(pkg)
+                        _, (includes, _, _), _... = Base.parse_cache_header(cachefile; entry_path)
+                        @test length(includes) == 3
+                        @test all(inc -> startswith(inc.filename, depot_located), includes)
+                        # also when asking whether the build of a loaded package is still current
+                        @test !Base.loaded_build_sources_changed(cachefile, entry_path)
+
+                        # the other copy can use this cache if and only if it is the same
+                        LOAD_PATH[1] = joinpath(depot_first, "dev")
+                        @test startswith(Base.locate_package(pkg), depot_first)
+                        @test Base.isprecompiled(pkg) == (value_in_first == 1)
+                    end
+                end
+            end
+        end
+    end
+
     @testset "#52161" begin
         # Take the src files from two pkgs Example1 and Example2,
         # which are each located in depot1 and depot2, respectively, and
