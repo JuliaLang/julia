@@ -1113,11 +1113,22 @@ function _generate_unsafe_setindex!_body(N::Int)
         @nexprs $N d->(I_d = unalias(A, I[d]))
         setindex_shape_check(x′, @ncall $N index_sizes I)
         X = eachindex(x′)
-        Xy = _prechecked_iterate(X)
-        @inbounds @nloops $N i d->I_d begin
-            (idx, state) = Xy::NTuple{2,Any}
-            @ncall $N setindex! A x′[idx] i
-            Xy = _prechecked_iterate(X, state)
+        if X isa CartesianIndices && !(@nany $N d->I_d isa LogicalIndex) &&
+                axes(x′) == @ncall $N index_shape I
+            # Same shape: one Cartesian iteration keeps the inner loop contiguous.
+            # It needs indices with `getindex`: `ensure_indexable` collects those of packages
+            # that only iterate, while a `LogicalIndex` uses the loop below, without allocating.
+            J = ensure_indexable(@ntuple $N I)
+            @inbounds for K in X
+                A[reindex(J, K.I)...] = x′[K]
+            end
+        else
+            Xy = _prechecked_iterate(X)
+            @inbounds @nloops $N i d->I_d begin
+                (idx, state) = Xy::NTuple{2,Any}
+                @ncall $N setindex! A x′[idx] i
+                Xy = _prechecked_iterate(X, state)
+            end
         end
         A
     end

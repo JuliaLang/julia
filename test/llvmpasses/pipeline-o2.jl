@@ -313,6 +313,11 @@ function reversed_range_copy(a, b)
     end
 end
 
+# COM: Indexed assignment `A[I, J] = V` from a view that is not contiguous
+
+# ALL-LABEL: @"julia__unsafe_setindex!
+# ALL: vector.body
+
 emit(iterate_read, Vector{Int64})
 emit(iterate_write, Vector{Int64}, Vector{Int64})
 emit(iterate_write!, Vector{Int64})
@@ -347,3 +352,5 @@ emit(fill_fresh_similar, Array{Float32, 3})
 emit(sum_if_egal, Vector{Int64}, Any, Any)
 emit(small_column_copy, Matrix{Float64}, Matrix{Float64})
 emit(reversed_range_copy, DimsArray{Float64,1}, DimsArray{Float64,1})
+emit(Base._unsafe_setindex!, IndexLinear, Matrix{Float64},
+     SubArray{Float64, 2, Matrix{Float64}, NTuple{2, UnitRange{Int}}, false}, UnitRange{Int}, UnitRange{Int})
