@@ -854,11 +854,9 @@ function levsort(search::String, candidates::Vector{AccessibleBinding})
         (Float64(levenshtein(search, cand.name)), -fuzzyscore(search, cand))
     end
     candidates = candidates[sortperm(scores)]
-    i = 0
-    for outer i = 1:length(candidates)
-        levenshtein(search, candidates[i].name) > 3 && break
-    end
-    return candidates[1:i]
+    # Names that need more than 3 edits are not similar enough to be suggested
+    n = count(score -> first(score) <= 3, scores)
+    return candidates[1:n]
 end
 
 # Result printing
@@ -918,6 +916,7 @@ print_joined_cols(args...; cols::Int = _displaysize(stdout)[2]) = print_joined_c
 
 function print_correction(io::IO, word::String, mod::Module)
     cors = map(quote_spaces, levsort(word, accessible(mod)))
+    isempty(cors) && return
     pre = "Perhaps you meant "
     print(io, pre)
     print_joined_cols(io, cors, ", ", " or "; cols = _displaysize(io)[2] - length(pre))
