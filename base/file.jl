@@ -375,6 +375,11 @@ function checkfor_mv_cp_cptree(src::AbstractString, dst::AbstractString, txt::Ab
                                force::Bool=false, follow_symlinks::Bool=false)
     src_path = _resolved_path(src, !follow_symlinks)
     dst_path = _resolved_path(dst, true)
+    src_stat = follow_symlinks ? stat(src) : lstat(src)
+    if src_stat.ioerrno != 0 && ispath(dst)
+        # Without a source, `dst` must not be removed, nor `force=true` be recommended.
+        uv_error("stat($(repr(src)))", src_stat.ioerrno)
+    end
     if isdir(src) && (follow_symlinks || !islink(src)) && dst_path != src_path && _is_within(dst_path, src_path)
         throw(ArgumentError("'$dst' is inside '$src'; a directory cannot be moved or copied into itself."))
     end
