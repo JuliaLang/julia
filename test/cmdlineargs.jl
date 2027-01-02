@@ -1901,6 +1901,18 @@ let exename = `$(Base.julia_cmd().exec[1]) -t 1`
     end
 end
 
+# The loader reads the `libstdc++` that it finds in `LD_LIBRARY_PATH`, and must not crash if that file is incomplete
+@testset "truncated system libstdc++: $nbytes bytes" for nbytes in (0, 64, 4096)
+    for lib in filter(contains("libstdc++.so"), Libdl.dllist())
+        mktempdir() do dir
+            write(joinpath(dir, "libstdc++.so.6"), open(io -> read(io, nbytes), lib))
+            cmd = addenv(`$(Base.julia_cmd()) --version`, "LD_LIBRARY_PATH" => dir)
+            p = run(pipeline(ignorestatus(cmd); stdout=devnull, stderr=devnull))
+            @test p.termsignal == 0
+        end
+    end
+end
+
 let exename = Base.julia_cmd()
     # --startup-file
     let JL_OPTIONS_STARTUPFILE_ON = 1,
