@@ -1930,6 +1930,21 @@ end
             @test e.error isa ArgumentError
         end
     end
+    # without an expression to annotate (issue #64893)
+    for (ex, setting) in (:(Base.@assume_effects :unknown) => ":unknown",
+                          :(Base.@assume_effects !:unknown) => "!:unknown",
+                          :(Base.@assume_effects :nothrow :unknown) => ":unknown")
+        @test_throws "`@assume_effects $setting` not supported" macroexpand(@__MODULE__, ex)
+    end
+end
+
+@testset "`@assume_effects` has a setting for each effect (issue #64893)" begin
+    for effect in fieldnames(Base.EffectsOverride)
+        effect === :consistent_overlay && continue # only for `@consistent_overlay`
+        override = Base.EffectsOverride(; effect => true)
+        ex = :(Base.@assume_effects $(QuoteNode(effect)))
+        @test macroexpand(@__MODULE__, ex) == Expr(:meta, Base.form_purity_expr(override))
+    end
 end
 
 # Interrupt (SIGINT/Ctrl-C) delivery: an interrupt must reach user code, not be

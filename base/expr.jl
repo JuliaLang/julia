@@ -891,6 +891,9 @@ macro assume_effects(args...)
     if override′ !== nothing
         # anonymous function case
         return Expr(:meta, form_purity_expr(override′))
+    elseif is_quoted_setting(lastex)
+        # an unknown setting, not a call site to annotate
+        throw(ArgumentError("`@assume_effects $lastex` not supported"))
     else
         # call site annotation case
         return Expr(:block,
@@ -909,6 +912,14 @@ function compute_assumed_settings(settings)
             throw(ArgumentError("`@assume_effects $setting` not supported"))
     end
     return override
+end
+
+# whether `ex` is `:name` or `!:name`, for any name
+function is_quoted_setting(@nospecialize(ex))
+    while isexpr(ex, :call, 2) && ex.args[1] === :(!)
+        ex = ex.args[2]
+    end
+    return isa(ex, QuoteNode) && isa(ex.value, Symbol)
 end
 
 struct EffectsOverride
@@ -979,6 +990,8 @@ function compute_assumed_setting(override::EffectsOverride, @nospecialize(settin
         return EffectsOverride(override; noub = val)
     elseif setting === :noub_if_noinbounds
         return EffectsOverride(override; noub_if_noinbounds = val)
+    elseif setting === :nortcall
+        return EffectsOverride(override; nortcall = val)
     elseif setting === :foldable
         consistent = effect_free = terminates_globally = noub = nortcall = val
         return EffectsOverride(override; consistent, effect_free, terminates_globally, noub, nortcall)
