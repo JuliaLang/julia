@@ -165,6 +165,12 @@ end
 @testset "Trace" begin
     code = "import LibGit2; LibGit2.trace_set(LibGit2.Consts.TRACE_DEBUG); exit(LibGit2.trace_set(0))"
     run(`$(Base.julia_cmd()) --startup-file=no -e $code`)
+    # An error must not crash either if this is the first call into libgit2
+    code = """
+        using Test; import LibGit2
+        @test_throws LibGit2.GitError LibGit2.trace_set(LibGit2.Consts.TRACE_DEBUG, C_NULL)
+        """
+    run(`$(Base.julia_cmd()) --startup-file=no -e $code`)
 end
 
 # See #21872 and #21636
