@@ -624,6 +624,35 @@ end
         @test intersect(1:typemax(Int), [1, 3]) == [1, 3]
         @test intersect([1, 3], 1:typemax(Int)) == [1, 3]
 
+        @testset "Endpoint differences that overflow (#64123, #64131)" begin
+            @test intersect(Int8(-100):Int8(100), Int8(-120):Int8(7):Int8(125)) === Int8(-99):Int8(7):Int8(97)
+            @test intersect(UInt8(0):UInt8(255), Int8(-100):Int8(7):Int8(117)) === StepRange(0x05, Int8(7), 0x75)
+            @test intersect(UInt(5):UInt(15), UInt(2):UInt(3):UInt(14)) === UInt(5):UInt(3):UInt(14)
+            for r in (typemin(Int):3:typemax(Int), typemin(Int):1:typemax(Int))
+                @test intersect(typemin(Int):typemax(Int), r) === r
+            end
+            # Steps that are not of the same type as the elements
+            @test isempty(intersect(Int8(-95):Int8(-93), StepRange(Int8(-100), 0x0a, Int8(20))))
+            @test intersect(Int8(-100):Int8(99), StepRange(Int8(-100), 200, Int8(100))) == [-100]
+            @test intersect(2:7, StepRange(1, 2//1, 9)) == 3:2:7
+            # A step of `typemin` cannot be negated, but is not needed for less than two elements
+            step128(start, stop) = StepRange(Int8(start), typemin(Int8), Int8(stop))
+            @test isempty(intersect(Int8(1):Int8(5), step128(100, -28)))
+            @test_throws OverflowError intersect(Int8(-50):Int8(100), step128(100, -28))
+            @test intersect(Int8(1):Int8(5), step128(3, 3)) == [3]
+            @test isempty(intersect(Int8(1):Int8(5), step128(3, 5)))
+            # Elements that both ranges have, for endpoints all over the range of the types
+            for R in (Int8, UInt8), S in (Int8, UInt8)
+                rs = (a:b for a in typemin(R):R(51):typemax(R), b in typemin(R):R(51):typemax(R))
+                ss = (StepRange(a, step, b) for a in typemin(S):S(51):typemax(S), b in typemin(S):S(51):typemax(S),
+                      step in Int8.((1, 7, 100, -9)))
+                @test all(Iterators.product(rs, ss)) do (r, s)
+                    common = filter(in(r), collect(s))
+                    intersect(s, r) == common && intersect(r, s) == sort!(common)
+                end
+            end
+        end
+
         @testset "Support StepRange with a non-numeric step" begin
             start = Date(1914, 7, 28)
             stop = Date(1918, 11, 11)
