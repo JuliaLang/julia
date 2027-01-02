@@ -1963,7 +1963,54 @@ module DocReturnValue
         h()
     end
     @test result11 isa Base.Docs.Binding
+    # Test that assignment to several names returns the RHS
+    result12 = begin
+        "docstring for m1 and m2"
+        const m1, m2 = 6, 7
+    end
+    @test result12 === (m1, m2) === (6, 7)
 end
+
+# A docstring on an assignment to several names documents all of them
+module MultipleAssignmentDocs
+macro consts(a, b)
+    :(const $(esc(a)), $(esc(b)) = 1, 2)
+end
+
+"const, $(c1 + c2)"
+const c1, c2 = 1, 2
+"plain"
+p1, p2 = 1, 2
+@doc "global" global g1, g2 = 1, 2
+"properties"
+const (; q1, q2::Int) = (q1 = 1, q2 = 2)
+"nested"
+n1, (n2::Int, _), n3... = 1, (2, 0), 3
+"single"
+s1, _ = 1, 0
+"macro"
+@consts m1 m2
+"declaration"
+global d1, d2
+end
+
+let docs = meta(MultipleAssignmentDocs)
+    documented = Dict(b.var => join(md.docs[Union{}].text) for (b, md) in docs)
+    @test documented == Dict(
+        :c1 => "const, 3", :c2 => "const, 3",
+        :p1 => "plain", :p2 => "plain",
+        :g1 => "global", :g2 => "global",
+        :q1 => "properties", :q2 => "properties",
+        :n1 => "nested", :n2 => "nested", :n3 => "nested",
+        :s1 => "single",
+        :m1 => "macro", :m2 => "macro",
+        :d1 => "declaration", :d2 => "declaration")
+    @test all(b -> b.mod === MultipleAssignmentDocs, keys(docs))
+end
+@test MultipleAssignmentDocs.c2 === MultipleAssignmentDocs.n2 === 2
+@test MultipleAssignmentDocs.n3 === (3,)
+@test_throws "Could not find something to document in `(_, _)`" @macroexpand @doc "..." _, _ = 1, 2
+@test_throws "Could not find something to document in `v[1]`" @macroexpand @doc "..." a, v[1] = 1, 2
 
 # https://github.com/JuliaLang/julia/issues/59949
 struct Foo59949{T} end

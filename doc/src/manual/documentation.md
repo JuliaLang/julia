@@ -648,6 +648,17 @@ b
 Any number of expressions may be documented together in this way. This syntax can be useful when
 two functions are related, such as non-mutating and mutating versions `f` and `f!`.
 
+```julia
+"..."
+const a, b = 1, 2
+```
+
+Adds docstring `"..."` to all names on the left-hand side of the assignment, here `a` and `b`.
+
+!!! compat "Julia 1.15"
+    Before Julia 1.15, a docstring on an assignment to several names documented only the first
+    one (up to Julia 1.12) or was an error.
+
 ### Macro-generated code
 
 ```julia

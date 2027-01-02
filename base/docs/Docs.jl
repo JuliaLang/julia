@@ -66,7 +66,7 @@ function.
 include("bindings.jl")
 
 import .Base.Meta: quot, isexpr, unblock, unescape
-using .Base: RefValue, mapany
+using .Base: RefValue, _is_all_underscore, mapany
 import ..CoreDocs: lazy_iterpolate
 
 export doc, hasdoc, undocumented_names
@@ -494,8 +494,13 @@ function objectdoc(__source__, __module__, str, def, expr, sig = :(Union{}))
         binding = :($definedbinding($binding, val))
     end
     docstr  = esc(docexpr(__source__, __module__, lazy_iterpolate(str), metadata(__source__, __module__, expr, false)))
-    # Store the result of the definition and return it after documenting
     docex = :($(doc!)($__module__, $binding, $docstr, $(esc(sig))))
+    return define_and_document(def, docex)
+end
+
+# Store the result of the definition `def`, if any, and return it after documenting with `docex`.
+function define_and_document(def, docex::Expr)
+    @nospecialize def
     if def === nothing
         return Expr(:block, docex)
     else
@@ -568,6 +573,37 @@ function multidoc(__source__, __module__, meta, ex::Expr, define::Bool)
         push!(out.args, docm(__source__, __module__, docstr, arg, define))
     end
     return out
+end
+
+# Documents the names that the assignment or declaration `ex` defines. If there are several,
+# as in `const a, b = rhs` or `global a, b`, they share the docstring.
+function bindingdoc(__source__, __module__, meta, def, ex::Expr)
+    @nospecialize meta def
+    names = definednames!(Expr(:tuple), ex)
+    if length(names.args) > 1
+        # throw before `def` is evaluated if one of them is not a name, as in `a, v[1] = rhs`
+        foreach(bindingexpr, names.args)
+        # `def` is evaluated as a whole, so only document the names here
+        return define_and_document(def, multidoc(__source__, __module__, meta, names, false))
+    end
+    # an assignment that defines no name, such as `_, _ = rhs`, is an error in `objectdoc`
+    return objectdoc(__source__, __module__, meta, def, isempty(names.args) ? ex : names.args[1])
+end
+
+# Appends to `names.args` what the assignment or declaration `ex` defines: `a`, `b`, `c` and `d`
+# for `const a, (b, c::Int), d... = rhs`. Leaves out `_`, which only discards a value.
+function definednames!(names::Expr, @nospecialize ex)
+    ex = unescape(ex)
+    if isexpr(ex, (:const, :(=), :...))
+        definednames!(names, ex.args[1])
+    elseif isexpr(ex, (:global, :tuple, :parameters))
+        for arg in ex.args
+            definednames!(names, arg)
+        end
+    elseif !(isa(ex, Symbol) && _is_all_underscore(ex))
+        push!(names.args, namify(ex))
+    end
+    return names
 end
 
 """
@@ -855,8 +891,9 @@ function _docm(source::LineNumberNode, mod::Module, meta, x, define::Bool = true
     #   const T = S
     #   T = S
     #   global T = S
+    #   const T, U = S, V
     #
-    isexpr(x, BINDING_HEADS) && !isexpr((x::Expr).args[1], :call) ? objectdoc(source, mod, meta, def, x::Expr) :
+    isexpr(x, BINDING_HEADS) && !isexpr((x::Expr).args[1], :call) ? bindingdoc(source, mod, meta, def, x::Expr) :
 
     # Quoted macrocall syntax. `:@time` / `:(Base.@time)`.
     isquotedmacrocall(x) ? objectdoc(source, mod, meta, nothing, x) :
