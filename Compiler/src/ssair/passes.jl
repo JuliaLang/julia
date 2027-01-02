@@ -5,6 +5,15 @@ function is_known_call(@nospecialize(x), @nospecialize(func), ir::Union{IRCode,I
     return _global_call_singleton(x.args[1], ir) === func
 end
 
+function is_known_call(@nospecialize(x), @nospecialize(func), compact::IncrementalCompact, @nospecialize(ssa))
+    isexpr(x, :call) || return false
+    callee = x.args[1]
+    if is_old(compact, ssa) && isa(callee, SSAValue)
+        callee = OldSSAValue(callee.id)
+    end
+    return _global_call_singleton(callee, compact) === func
+end
+
 function is_known_invoke_or_call(@nospecialize(x), @nospecialize(func), ir::Union{IRCode,IncrementalCompact})
     isinvoke = isexpr(x, :invoke)
     (isinvoke || isexpr(x, :call)) || return false
@@ -384,14 +393,23 @@ function is_pending(compact::IncrementalCompact, old::OldSSAValue)
     return old.id > length(compact.ir.stmts) + length(compact.ir.new_nodes)
 end
 
-function is_getfield_captures(@nospecialize(def), compact::IncrementalCompact, 𝕃ₒ::AbstractLattice)
+function is_getfield_captures(@nospecialize(def), @nospecialize(leaf), compact::IncrementalCompact, 𝕃ₒ::AbstractLattice)
     isa(def, Expr) || return false
     length(def.args) >= 3 || return false
-    is_known_call(def, getfield, compact) || return false
-    which = argextype(def.args[3], compact)
+    is_known_call(def, getfield, compact, leaf) || return false
+    old = is_old(compact, leaf)
+    whicharg = def.args[3]
+    if old && isa(whicharg, SSAValue)
+        whicharg = OldSSAValue(whicharg.id)
+    end
+    which = argextype(whicharg, compact)
     isa(which, Const) || return false
     which.val === :captures || return false
-    oc = argextype(def.args[2], compact)
+    ocarg = def.args[2]
+    if old && isa(ocarg, SSAValue)
+        ocarg = OldSSAValue(ocarg.id)
+    end
+    oc = argextype(ocarg, compact)
     return ⊑(𝕃ₒ, oc, Core.OpaqueClosure)
 end
 
@@ -414,7 +432,7 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
         cache_key = leaf
         if isa(leaf, AnySSAValue)
             (def, leaf) = walk_to_def(compact, leaf)
-            if is_known_call(def, tuple, compact) && 1 ≤ field < length(def.args)
+            if is_known_call(def, tuple, compact, leaf) && 1 ≤ field < length(def.args)
                 lift_arg!(compact, leaf, cache_key, def, 1+field, lifted_leaves)
                 continue
             elseif isexpr(def, :new)
@@ -449,15 +467,18 @@ function lift_leaves(compact::IncrementalCompact, field::Int,
             #         continue
             #     end
             #     return nothing
-            elseif is_getfield_captures(def, compact, 𝕃ₒ)
+            elseif is_getfield_captures(def, leaf, compact, 𝕃ₒ)
                 # Walk to new_opaque_closure
                 ocleaf = def.args[2]
+                if is_old(compact, leaf) && isa(ocleaf, SSAValue)
+                    ocleaf = OldSSAValue(ocleaf.id)
+                end
                 if isa(ocleaf, AnySSAValue)
                     ocleaf = simple_walk(compact, ocleaf)
                 end
-                ocdef, _ = walk_to_def(compact, ocleaf)
+                ocdef, ocleaf = walk_to_def(compact, ocleaf)
                 if isexpr(ocdef, :new_opaque_closure) && isa(field, Int) && 1 ≤ field ≤ length(ocdef.args)-5
-                    lift_arg!(compact, leaf, cache_key, ocdef, 5+field, lifted_leaves)
+                    lift_arg!(compact, ocleaf, cache_key, ocdef, 5+field, lifted_leaves)
                     continue
                 end
                 return nothing

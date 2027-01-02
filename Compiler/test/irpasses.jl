@@ -2744,3 +2744,55 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+# Lifting `OpaqueClosure.captures` across a loop backedge must keep old and new SSA namespaces separate
+@inline make_oc_sroa(v::Int) = Base.Experimental.@opaque (x::Int) -> x + v
+function oc_captures_backedge_crash(n::Int)
+    oc1 = make_oc_sroa(100); c1 = oc1.captures; c1 isa Tuple{Int} || return -1
+    caps::Tuple{Int} = c1; s = 0
+    for i in 1:n
+        s += getfield(caps, 1)
+        oc2 = make_oc_sroa(i); c2 = oc2.captures
+        if c2 isa Tuple{Int}; caps = c2; end
+    end
+    return s
+end
+function oc_captures_backedge_miscompile(n::Int, a::Int, @nospecialize(x))
+    _ = x::Int # canonicalize_typeassert! shifts compacted SSA ids
+    oc_decoy = make_oc_sroa(9999)
+    oc_real = make_oc_sroa(a)
+    oc1 = make_oc_sroa(100); c1 = oc1.captures; c1 isa Tuple{Int} || return -1
+    caps::Tuple{Int} = c1; s = 0
+    for i in 1:n
+        s += getfield(caps, 1)
+        c2 = oc_real.captures
+        if c2 isa Tuple{Int}; caps = c2; end
+    end
+    return s + oc_decoy(0)
+end
+function oc_captures_backedge_ssa_capture(n::Int, a::Int, @nospecialize(x))
+    _ = x::Int
+    v = a + 1
+    oc_real = make_oc_sroa(v)
+    oc1 = make_oc_sroa(100); c1 = oc1.captures; c1 isa Tuple{Int} || return -1
+    caps::Tuple{Int} = c1; s = 0
+    for i in 1:n
+        s += getfield(caps, 1)
+        c2 = oc_real.captures
+        if c2 isa Tuple{Int}; caps = c2; end
+    end
+    return s
+end
+@test code_typed1(oc_captures_backedge_crash, (Int,)) isa Core.CodeInfo
+let src = code_typed1(oc_captures_backedge_miscompile, (Int, Int, Any))
+    @test !any(src.code) do @nospecialize stmt
+        isa(stmt, PhiNode) && any(i -> isassigned(stmt.values, i) && stmt.values[i] === 9999, 1:length(stmt.values))
+    end
+end
+let src = code_typed1(oc_captures_backedge_ssa_capture, (Int, Int, Any))
+    # The lifted capture must reference the `add_int(a, 1)` SSA value, not an off-by-one renamed SSA value
+    add_ssa = findfirst(s -> iscall((src, Base.add_int))(s) && s.args[3] === 1, src.code)
+    @test add_ssa !== nothing && any(src.code) do @nospecialize stmt
+        isa(stmt, PhiNode) && any(i -> isassigned(stmt.values, i) && stmt.values[i] == SSAValue(add_ssa), 1:length(stmt.values))
+    end
+end
