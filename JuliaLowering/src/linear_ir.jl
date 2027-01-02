@@ -842,6 +842,17 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     elseif k == :break
         emit_break(ctx, ex)
         nothing
+    elseif k == :lifted
+        # Statements that closure conversion moved out of a loop or function body
+        # (see `map_cl_convert`).  They run before it, so they can't `break` out
+        # of the blocks around their new position.
+        break_targets = copy(ctx.break_targets)
+        empty!(ctx.break_targets)
+        for e in children(ex)
+            compile(ctx, e, false, false)
+        end
+        merge!(ctx.break_targets, break_targets)
+        nothing
     elseif k == :symboliclabel
         label = emit_label(ctx, ex)
         nk = NameKey(ex)

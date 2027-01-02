@@ -1627,6 +1627,44 @@ end
         (cltypes[1] === cltypes[2], out)
     end""")
 
+    # Code that is lifted out of a loop or function can't `break` out of the
+    # blocks around it
+    @testset "break in lifted code: $code" for code in (
+            "for i in 1:2; f(x::Vector{(true ? break : Int)}) = 1; end",
+            "for i in 1:2; f(x::T) where {T<:(true ? break : Int)} = 1; end",
+            "for i in 1:2; (x::(true ? break : Int)) -> 1; end",
+            "for i in 1:2; for j in 1:2; f(x::(true ? break : Int)) = 1; end; end",
+            "for i in 1:2; global g() = (f(x::(true ? break : Int)) = 1); end",
+            "for i in 1:2; global x::(true ? break : Int); end",
+            "@label b for i in 1:2; f(x::(true ? break b : Int)) = 1; end",
+            "@label b begin; global g() = (f(x::(true ? break b : Int)) = 1); end",
+        )
+        mod = Module()
+        Base.set_syntax_version(mod, JL_NEW_EDITION)
+        @test_throws LoweringError JuliaLowering.include_string(mod, code)
+    end
+    # ... but out of its own blocks
+    @test JuliaLowering.include_string(@newmod(), """
+    let out = []
+        for i in 1:2
+            f(x::(for j in 1:3; j == 2 && break; push!(out, -j); end; Int)) = i
+            push!(out, f(1))
+            i == 2 && break
+        end
+        out
+    end
+    """) == [-1, 1, 2]
+    # Signatures of global methods are evaluated in the loop
+    @test JuliaLowering.include_string(@newmod(), """
+    let out = []
+        for i in 1:3
+            push!(out, i)
+            global f(x::(i == 2 ? break : Int)) = 1
+        end
+        out
+    end
+    """) == [1, 2]
+
     @test JuliaLowering.include_string(@newmod(), """
     if false
         global function f(); 1; end
