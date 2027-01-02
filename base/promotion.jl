@@ -60,10 +60,19 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         return b
     elseif b <: a
         return a
-    elseif isa(a, UnionAll)
-        return UnionAll(a.var, typejoin(a.body, b))
-    elseif isa(b, UnionAll)
-        return UnionAll(b.var, typejoin(a, b.body))
+    elseif isa(a, UnionAll) || isa(b, UnionAll)
+        # Inference doesn't know that `b` is a `UnionAll` in the second case. Without the assertions,
+        # `b.var` could call any method, also one of an overlay method table. Then interpreters
+        # that have such a table, as GPUCompiler's does, could not evaluate `typejoin` any more.
+        c = isa(a, UnionAll) ? UnionAll(a.var, typejoin(a.body, b)) :
+                               UnionAll((b::UnionAll).var, typejoin(a, (b::UnionAll).body))
+        # The recursive call sees the variable as a free TypeVar, and cannot know whether it
+        # is diagonal, i.e. stands for concrete types only. So a variable of `c` may have
+        # become diagonal although it has to cover the values of one that is not. Only the
+        # outermost call, where nothing is free, can find out.
+        (has_free_typevars(a) || has_free_typevars(b)) && return c
+        w = widen_covariant_typevars(c)
+        return w === c || (a <: c && b <: c) ? c : w
     elseif isa(a, Union)
         return typejoin(typejoin(a.a, a.b), b)
     elseif isa(b, Union)
@@ -172,6 +181,34 @@ function typejoin(@nospecialize(a), @nospecialize(b))
         b = supertype(b)::DataType
     end
     return Any
+end
+
+# Replace the covariant uses of all TypeVars in `t` by their upper bounds. This gives a
+# supertype of `t` that has no diagonal variables.
+function widen_covariant_typevars(@nospecialize(t))
+    @_foldable_meta
+    @_nospecializeinfer_meta
+    if isa(t, TypeVar)
+        ub = widen_covariant_typevars(t.ub)
+        # Keep a variable that can only be `Union{}`: that cannot be the type of a tuple field.
+        return ub === Bottom ? t : ub
+    elseif isa(t, UnionAll)
+        var, body = t.var, t.body
+        ub = widen_covariant_typevars(var.ub)
+        if ub !== var.ub
+            var = TypeVar(var.name, var.lb, ub)
+            body = t{var}
+        end
+        return UnionAll(var, widen_covariant_typevars(body))
+    elseif isa(t, Union)
+        return Union{widen_covariant_typevars(t.a), widen_covariant_typevars(t.b)}
+    elseif isvarargtype(t)
+        T = widen_covariant_typevars(unwrapva(t))
+        return isdefined(t, :N) ? Vararg{T, t.N} : Vararg{T}
+    elseif isa(t, DataType) && t.name === Tuple.name
+        return Tuple{Any[widen_covariant_typevars(p) for p in t.parameters]...}
+    end
+    return t
 end
 
 # return an upper-bound on type `a` with type `b` removed
