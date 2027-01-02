@@ -334,6 +334,35 @@ function is_self_captured(ctx, x)
     end
 end
 
+# The operands of `static_eval` and `foreignsymbol` are evaluated outside of the
+# method that contains them, without its local variables.  Return a binding in
+# `ex` that has no value there, or `nothing`.
+function static_eval_disallowed_binding(ctx, ex)
+    if head(ex) === :bindingid
+        b = get_binding(ctx, ex)
+        allowed = if b.kind === :global
+            true
+        elseif ctx.lifted
+            # Not in a method body.  A static parameter is a typevar here.
+            false
+        elseif is_self_captured(ctx, ex)
+            # `replace_captured_locals` puts the value of a capture into a global
+            # method, which is of no use if it is a box.  In a closure, the
+            # capture is a field.
+            !(ctx.capture_rewriting isa ClosureInfo) && !is_boxed(b)
+        else
+            b.kind === :static_parameter
+        end
+        return allowed ? nothing : ex
+    elseif !is_leaf(ex) && !is_quoted(ex)
+        for e in children(ex)
+            r = static_eval_disallowed_binding(ctx, e)
+            isnothing(r) || return r
+        end
+    end
+    return nothing
+end
+
 # Should comply with whatever `jl_demangle_typename` expects
 function closure_type_name(ctx, ck)
     stack = ctx.closure_bindings[ck].name_stack
@@ -483,6 +512,15 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         ex
     elseif k == :(=)
         convert_assignment(ctx, ex)
+    elseif k == :static_eval || k == :foreignsymbol
+        badvar = static_eval_disallowed_binding(ctx, ex[1])
+        if !isnothing(badvar)
+            default = k == :foreignsymbol ?
+                "function name and library expression" : "syntax"
+            name_hint = getmeta(ex, :name_hint, default)::String
+            throw(LoweringError(badvar, "$(name_hint) cannot reference local variable"))
+        end
+        map_cl_convert(ctx, ex)
     elseif k == :isdefined
         if head(ex[1]) === :static_parameter
             ex

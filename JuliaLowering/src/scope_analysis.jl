@@ -863,31 +863,6 @@ function init_closure_bindings!(ctx, fname)
     end
 end
 
-# sparams, globals, and top-level locals interpolated into global methods are OK
-# (the last may or may not work intentionally)
-function static_eval_disallowed_binding(ctx, ex)
-    k = head(ex)
-    if k == :bindingid
-        b = get_binding(ctx, syntax_id(ex))
-        if b.kind != :global && b.kind != :static_parameter
-            lam = ctx.scopes[ctx.lambda_bindings.scope_id]
-            if is_top_scope(lam) ||
-                !(b.lambda_id == top_scope(ctx).id &&
-                enclosing_lambda(ctx, parent(ctx, lam)).id == top_scope(ctx).id)
-                return ex
-            end
-        end
-    elseif !is_leaf(ex) && !is_quoted(ex)
-        for e in children(ex)
-            r = static_eval_disallowed_binding(ctx, e)
-            if !isnothing(r)
-                return r
-            end
-        end
-    end
-    return nothing
-end
-
 function add_assign!(b::BindingInfo)
     b.is_assigned_once = !b.is_assigned
     b.is_assigned = true
@@ -961,16 +936,6 @@ function analyze_variables!(ctx, ex)
     elseif k == :identifier
         @jl_assert false ex
     elseif !needs_resolution(ex)
-        return
-    elseif k == :static_eval || k == :foreignsymbol
-        badvar = static_eval_disallowed_binding(ctx, ex[1])
-        if !isnothing(badvar)
-            default = k == :foreignsymbol ?
-                "function name and library expression" : "syntax"
-            name_hint = getmeta(ex, :name_hint, default)::String
-            throw(LoweringError(badvar, "$(name_hint) cannot reference local variable"))
-        end
-        analyze_variables!(ctx, ex[1])
         return
     elseif k == :local || k == :global
         # Presence of BindingId within local/global is ignored.
