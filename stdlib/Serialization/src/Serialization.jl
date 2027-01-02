@@ -903,6 +903,19 @@ function serialize(s::AbstractSerializer, u::UnionAll)
         n += 1
     end
     if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
+        w = t.name.wrapper
+        while isa(w, UnionAll) && w !== u
+            w = w.body
+        end
+        if w !== u
+            # `u` binds variables of the wrapper, but not as the wrapper does, for example in
+            # another order. Rename them, so that `t` is written with its parameters. The body
+            # of a wrapper is written without, and is read back with the wrapper's variables.
+            u = Base.rename_unionall(u)::UnionAll
+            t = unwrap_unionall(u)
+        end
+    end
+    if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
         write(s.io, UInt8(1))
         write(s.io, Int16(n))
         serialize(s, t)
