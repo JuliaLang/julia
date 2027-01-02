@@ -1064,6 +1064,7 @@ typedef struct {
                         // `INT_MAX` if none was: nothing can depend on one
     int complete;       // the members of the typegroup have their supertypes and field types
 } jl_deferred_typecache_t;
+void jl_typecache_lock(void) JL_CANSAFEPOINT;
 void jl_typecache_region_begin(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typecache_region_fieldtypes(jl_deferred_typecache_t *region) JL_CANSAFEPOINT;
 void jl_typegroup_region_member(jl_deferred_typecache_t *region, jl_datatype_t *dt) JL_NOTSAFEPOINT;
