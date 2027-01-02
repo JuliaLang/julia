@@ -4573,9 +4573,13 @@ let A = Tuple{Vector{<:Vector{Union{S,R}}},Vector{Union{Missing,S}}} where {S<:R
         typeintersect(A, Tuple{Vector{Vector{Union{Missing,T}}},Vector{Union{Missing,T}}} where T)
 end
 # also if this variable was renamed since: `T` has the bound `Union{Nothing,S}`, with the `S` of an earlier round
-@test typeintersect(Tuple{Pair{NTuple{N,T},T},Pair{A,Union{A,Int}}} where {T,N,A<:Ref{T}},
-                    Tuple{Pair{NTuple{N,Union{Nothing,S}}},Pair{Ref{Union{Nothing,S}},Union{Ref{Union{Nothing,S}},Int}}} where {N,S}) ==
-    (Tuple{Pair{NTuple{N,T},T},Pair{Ref{T},Union{Ref{T},Int}}} where {N,T>:Nothing})
+let X = Tuple{Pair{NTuple{N,T},T},Pair{A,Union{A,Int}}} where {T,N,A<:Ref{T}},
+    Y = Tuple{Pair{NTuple{N,Union{Nothing,S}}},Pair{Ref{Union{Nothing,S}},Union{Ref{Union{Nothing,S}},Int}}} where {N,S},
+    I = Tuple{Pair{NTuple{N,T},T},Pair{Ref{T},Union{Ref{T},Int}}} where {N,T>:Nothing}
+    @test typeintersect(Y, X) == I
+    # the other way, the result for an empty `NTuple` comes on top, without the connection of the two arguments
+    @test I <: typeintersect(X, Y)
+end
 # a variable of an inner `where` stands for all its values, so `X` doesn't get a bound
 let P = Vector{Union{Missing,X}} where X<:Int
     @test Tuple{Vector{Vector{P}},Vector{Int}} <: typeintersect(Tuple{Vector{Vector{S}},Vector{Int}} where S<:P,
@@ -4788,3 +4792,25 @@ end
 @test ((Ref(1),),) isa Tuple{Tuple{Ref{>:T}} where T<:Real}
 # as a lower bound, `V` allows `L` to be abstract, but `Int` doesn't
 @test ((1, 'a', 1),) isa Tuple{Tuple{L,L,V} where {V<:Int,L>:V}}
+
+# A `Vararg` can be empty, and then its elements don't restrict `T`. `W` is a subtype of `A` and `B`
+let V = Vector
+    for (W, A, B) in Any[
+            (Tuple{V{Char}}, Tuple{V{T},Vararg{Ref{T}}} where T, Tuple{V,Vararg{Ref{Int}}}),
+            # `T` is not the length `N`
+            (Tuple{V{Char}}, Tuple{V{T},Vararg{Ref{T},N}} where {T,N}, Tuple{V,Vararg{Ref{Int}}}),
+            (Tuple{Ref{Tuple{}},V{Char}}, Tuple{Ref{NTuple{N,T}},V{T}} where {N,T}, Tuple{Ref{NTuple{N,Int}},V} where N),
+            # only one of the tuples is empty, also if both have the same `Vararg`
+            (Tuple{Tuple{Tuple{V{Char}},Tuple{V{Int},Int}}}, Tuple{Tuple{Tuple{V{S},Vararg{S}},Tuple{V{T},Vararg{T}}}} where {S,T},
+             Tuple{Tuple{Tuple{V,Vararg{Int}},Tuple{V,Vararg{Int}}}}),
+            (Tuple{Tuple{},Tuple{Char}}, Tuple{Tuple{Vararg{T}},Tuple{Vararg{T}}} where T, Tuple{Tuple{Vararg{Int}},Tuple{Vararg{Char}}}),
+            # the result with elements lacks `W`, too, and the one for `Int` in the `Union` never has any
+            (Tuple{V{Union{Int,Missing}},V{Int}}, Tuple{V{Union{Missing,T}},V,Vararg{Union{Int,Ref{T}}}} where T<:Signed,
+             Tuple{V{Union{Missing,T}},V{T},Vararg{Ref{T}}} where T),
+            # a member of the parameter of `Ref` has to stay equal
+            (Tuple{Ref{Union{Missing,Tuple{Int,Vararg{Int}}}},V{Int}}, Tuple{Ref{Union{Missing,Tuple{S,Vararg{S}} where S<:T}},V{T}} where T,
+             Tuple{Ref{Union{Missing,Tuple{T,Vararg{Union{T,U}}}}},V{T}} where {T,U<:V})]
+        @test W <: typeintersect(A, B)
+        @test W <: typeintersect(B, A)
+    end
+end

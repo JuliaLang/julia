@@ -1861,4 +1861,11 @@ let result = @test_throws MethodError ambig_kwcall(1, 2; a=1)
     @test endswith(str, "kwcall(::NamedTuple{(:a,)}, ::typeof(ambig_kwcall), ::$Int, ::$Int)\n")
 end
 
+# The first method also covers all calls with an empty `Vararg` here, so the second one is no match
+module VarargCover
+f(x::T, ys::T...) where {T<:Real} = 1
+f(x::T, ys::T...) where {T} = 2
+end
+@test length(Base.methods(VarargCover.f, Tuple{Real,Vararg{Int}})) == 1
+
 nothing

@@ -274,6 +274,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int8_t nonempty_varargs;
     // Take them as empty if `<:` doesn't find that their elements can be equal
     int8_t empty_varargs;
+    int8_t in_param_union;    // is this within a member of a union that is a parameter, and not in the bound of a variable?
+    int8_t disjoint_varargs;  // did the elements of two trailing `Vararg`s have nothing in common?
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -4372,6 +4374,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t *x, jl_value_t *y, jl_value_t *
     e->cchecks = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
+    e->in_param_union = 0;
+    e->disjoint_varargs = 0;
     e->optional_element = 0;
     e->nchoices = 0;
     e->nonempty_varargs = e->empty_varargs = 0;
@@ -5185,11 +5189,14 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
     }
     jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
     int savedepth = e->invdepth, save_in_bound = e->in_bound, save_optional = e->optional;
+    int8_t in_param_union = e->in_param_union;
     e->invdepth = depth;
     e->in_bound = 1;
     e->optional = 1;
+    e->in_param_union = 0;
     jl_value_t *res = intersect_all(x, y, e, 0);
     e->optional = save_optional;
+    e->in_param_union = in_param_union;
     e->invdepth = savedepth;
     e->in_bound = save_in_bound;
     pop_unionstate(&e->Runions, &oldRunions);
@@ -5215,9 +5222,12 @@ static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t 
         jl_saved_unionstate_t oldRunions; push_unionstate(&oldRunions, &e->Runions);
         int save_optional = e->optional;
         e->optional = 1;
+        int8_t in_param_union = e->in_param_union;
+        e->in_param_union |= param == PARAM_INVARIANT;
         a = R ? intersect_all(x, u->a, e, 0) : intersect_all(u->a, x, e, 0);
         b = R ? intersect_all(x, u->b, e, 0) : intersect_all(u->b, x, e, 0);
         e->optional = save_optional;
+        e->in_param_union = in_param_union;
         pop_unionstate(&e->Runions, &oldRunions);
         if (vars) e->vars = vars;
         jl_value_t *i = simple_join(a,b);
@@ -6406,6 +6416,7 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
     if (may_capture_free_var(t, u->var, e))
         u = jl_rename_unionall(u);
     vb->var = u->var;
+    vb->ua = u;
     e->vars = vb;
     jl_value_t *res;
     if (R) {
@@ -6868,6 +6879,39 @@ static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t
 }
 
 
+typedef struct {
+    jl_tvar_t *var;
+    jl_value_t *x, *y; // two `Vararg`s
+    int seen;          // how many of them were found
+} var_beyond_varargs_t;
+
+static int var_occurs_beyond_varargs_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx) JL_NOTSAFEPOINT
+{
+    var_beyond_varargs_t *c = (var_beyond_varargs_t*)ctx;
+    if (t == (jl_value_t*)c->var)
+        return 1;
+    if (t == c->x || t == c->y)
+        return c->seen++ ? 0 : -1; // the same object can also be in another tuple
+    return jl_is_known_closed(t) ? -1 : 0;
+}
+
+JL_TYPE_WALKER(var_occurs_beyond_varargs, var_occurs_beyond_varargs_visit)
+
+// Did the elements of the `Vararg`s `x` and `y` change a bound of a variable that also occurs in another place? `se` is
+// the environment from before. Lengths don't count, since they also have to match if there are no elements.
+static int elements_restrict_var(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
+{
+    int nroots = 0;
+    jl_value_t **roots = saved_env_roots(se, &nroots);
+    for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, roots += 3) { // lb, ub, innervars
+        var_beyond_varargs_t c = { v->var, x, y, 0 };
+        if (!v->intvalued && !(obviously_egal(v->lb, roots[0]) && obviously_egal(v->ub, roots[1])) &&
+            var_occurs_beyond_varargs(v->ua->body, 0, NULL, &c))
+            return 1;
+    }
+    return 0;
+}
+
 static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     size_t lx = jl_nparams(xd), ly = jl_nparams(yd);
@@ -6968,6 +7012,18 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
             e->vararg_elements--;
             e->optional = save_optional;
             e->optional_element = optional;
+            // There can also be no elements, and then they don't restrict any variable. That's another choice, like the member of
+            // a union. As a parameter, both tuple types have to be equal, so this is only possible if both have a length. Within a
+            // union that is a parameter, both results would end up in the same type.
+            if (ii == jl_bottom_type) {
+                e->disjoint_varargs |= param == PARAM_NONE;
+            }
+            else if (!e->in_param_union && (param != PARAM_INVARIANT || (vvx == JL_VARARG_BOUND && vvy == JL_VARARG_BOUND)) &&
+                     elements_restrict_var(xi, yi, e, &se)) {
+                e->nchoices++; // see `intersect_varargs`
+                if (pick_union_decision(e, 1))
+                    ii = jl_bottom_type;
+            }
             if (ii == jl_bottom_type) {
                 // Drop the bounds, but not the choices of union members: the next parameter would
                 // use the same ones again, and some combinations would never be tried.
@@ -7968,18 +8024,28 @@ jl_svec_t *jl_outer_unionall_vars(jl_value_t *u)
     return vec;
 }
 
+static int var_is_length_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *var) JL_NOTSAFEPOINT
+{
+    return jl_is_vararg(t) && ((jl_vararg_t*)t)->N == (jl_value_t*)var;
+}
+
+JL_TYPE_WALKER(var_is_length, var_is_length_visit)
+
 // For (possibly unions or unionalls of) tuples `a` and `b`, return the tuple of
 // pointwise unions. Note that this may in general be wider than `Union{a,b}`.
 // If one of them is known to have no instances (`has_concrete_subtype` is not set),
-// return the other one. Otherwise, if `a` and `b` are not (non va-)tuples of equal
-// length (or unions or unionalls of such), return NULL.
+// return the other one. One of them can also have a trailing `Vararg`. Otherwise, if
+// `a` and `b` are not tuples with the same number of other elements (or unions or
+// unionalls of such), return NULL.
 static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
 {
     if (jl_is_unionall(a)) {
         jl_unionall_t *ua = (jl_unionall_t*)a;
         if (jl_is_unionall(b)) {
             jl_unionall_t *ub = (jl_unionall_t*)b;
-            if (ub->var->lb == ua->var->lb && ub->var->ub == ua->var->ub) {
+            // A length can't be the same variable as a type
+            if (ub->var->lb == ua->var->lb && ub->var->ub == ua->var->ub &&
+                var_is_length(ub->body, 0, NULL, ub->var) == var_is_length(ua->body, 0, NULL, ua->var)) {
                 jl_value_t *ub2 = jl_instantiate_unionall(ub, (jl_value_t*)ua->var);
                 jl_value_t *ans = NULL;
                 JL_GC_PUSH2(&ub2, &ans);
@@ -8033,13 +8099,15 @@ static jl_value_t *switch_union_tuple(jl_value_t *a, jl_value_t *b) JL_CANSAFEPO
     if (!jl_is_tuple_type(a) || !jl_is_tuple_type(b)) {
         return NULL;
     }
-    if (jl_nparams(a) != jl_nparams(b) || jl_is_va_tuple((jl_datatype_t*)a) ||
-            jl_is_va_tuple((jl_datatype_t*)b)) {
+    int va = jl_is_va_tuple((jl_datatype_t*)a), vb = jl_is_va_tuple((jl_datatype_t*)b);
+    int n = jl_nparams(a) - va;
+    if (n != jl_nparams(b) - vb || (va && vb))
         return NULL;
-    }
-    jl_svec_t *vec = jl_alloc_svec(jl_nparams(a));
+    jl_svec_t *vec = jl_alloc_svec(n + (va || vb));
     JL_GC_PUSH1(&vec);
-    for (int i = 0; i < jl_nparams(a); i++) {
+    if (va || vb)
+        jl_svecset(vec, n, jl_tparam(va ? a : b, n));
+    for (int i = 0; i < n; i++) {
         jl_value_t *ts[2];
         ts[0] = jl_tparam(a, i);
         ts[1] = jl_tparam(b, i);
@@ -8265,7 +8333,9 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
             JL_GC_PUSH1(&ans_unwrapped);
             if (jl_is_uniontype(ans_unwrapped)) {
                 ans_unwrapped = switch_union_tuple(((jl_uniontype_t*)ans_unwrapped)->a, ((jl_uniontype_t*)ans_unwrapped)->b);
-                if (ans_unwrapped != NULL) {
+                // If the elements had nothing in common for one member of a union, the results for the other members can be too
+                // small. So don't join results of different lengths then, but take `b`, which has all types.
+                if (ans_unwrapped != NULL && !(e.disjoint_varargs && jl_is_va_tuple((jl_datatype_t*)jl_unwrap_unionall(ans_unwrapped)))) {
                     *ans = jl_rewrap_unionall_(ans_unwrapped, *ans);
                 }
             }

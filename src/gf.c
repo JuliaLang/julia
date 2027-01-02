@@ -3580,6 +3580,18 @@ static int check_interferences_covers(jl_method_t *m, jl_value_t *ti, jl_array_t
         *has_ambiguity = 1;
         return !include_ambiguous;
     }
+    jl_value_t *tuple = jl_unwrap_unionall(ti);
+    if (status == COVER_NONE && jl_is_tuple_type(tuple) && jl_is_va_tuple((jl_datatype_t*)tuple) &&
+        !jl_subtype(ti, (jl_value_t*)m->sig)) {
+        // `ti` can be a single tuple type for several ones of different lengths. Then it has
+        // types that `m` doesn't apply to, and that no cover contains. So check the single ones.
+        jl_value_t *u = jl_intersect_types(ti, (jl_value_t*)m->sig);
+        JL_GC_PUSH1(&u);
+        int covered = jl_is_uniontype(jl_unwrap_unionall(u)) && jl_subtype(u, (jl_value_t*)m->sig) &&
+            check_interferences_covers(m, u, t, visited, minmaxm, include_ambiguous, has_ambiguity);
+        JL_GC_POP();
+        return covered;
+    }
     return status == COVER_CERTIFIED;
 }
 
