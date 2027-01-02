@@ -9682,4 +9682,17 @@ Base.iterate(::OneConstIter, ::Nothing) = nothing
 f_va_const(xs::OneConstIter...) = +((xs...)...)
 @test only(code_typed(f_va_const, (Vararg{OneConstIter},)))[2] === Int
 
+# `tuplemerge` with `Union{}`-bounded `TypeVar` elements
+let U1 = Tuple{T} where T<:Union{},
+    U2 = Tuple{T, T} where T<:Union{},
+    U3 = Tuple{T, T, T} where T<:Union{}
+    function f_tm(k::Int, a::U1, b::U2, c::U3)
+        k == 1 && return a
+        k == 2 && return b
+        k == 3 && return c
+        return ()
+    end
+    @test only(code_typed(f_tm, (Int, U1, U2, U3)))[2] === Tuple
+end
+
 end # module inference
