@@ -2041,6 +2041,20 @@ end
         @test first(range(a, step=st, length=5)) === a
     end
 end
+@testset "issue #62384: length of float ranges whose rationals have large products" begin
+    # These products do not fit in an Int64
+    @test [0x1p-24:0x1p16:0xff_ffffp-24;] == [0x1p-24]
+    @test isempty(3e-7:1e5:1e-7)
+    @test isempty(1e-7:-1e5:3e-7)
+    # These do not fit in an Int32
+    @test [0x1p-16:1.0:0x10001p-16;] == [0x1p-16, 0x10001p-16]
+    @test [1025f0/2048:1024f0/1023:1025f0/2048;] == [1025f0/2048]
+    @test isempty(0.003:3000.0:0.001)
+    @test isempty(1e7:1e-6:0.0)
+    r = 0.001:0.001:10000.001
+    @test length(r) == 10^7 + 1
+    @test all(i -> r[i] == i/1000, 1:997:length(r))
+end
 
 # issue #20382
 let r = @inferred((:)(big(1.0),big(2.0),big(5.0)))
