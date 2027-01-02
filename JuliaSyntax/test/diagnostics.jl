@@ -93,6 +93,13 @@ end
     @test diagnostic("f(x, y #=hi=#\ng(z)") == Diagnostic(7, 6, :error, "Expected `)` or `,`")
     @test diagnostic("(x, y \nz") == Diagnostic(6, 5, :error, "Expected `)` or `,`")
     @test diagnostic("function f(x, y \nz end") == Diagnostic(16, 15, :error, "Expected `)` or `,`")
+    # No `,` is suggested if the unexpected token is one (JuliaLang/julia#62479)
+    @test diagnostic("f(,)") == Diagnostic(3, 2, :error, "Expected `)`")
+    @test diagnostic("(,)") == Diagnostic(2, 1, :error, "Expected `)`")
+    @test diagnostic("f(;,)") == Diagnostic(4, 3, :error, "Expected `)`")
+    @test diagnostic("f(x,\n, y)") == Diagnostic(5, 4, :error, "Expected `)`")
+    @test diagnostic("[x,,y]") == Diagnostic(4, 3, :error, "Expected `]`")
+    @test diagnostic("T{,}") == Diagnostic(3, 2, :error, "Expected `}`")
 
     @test diagnostic("sin. (1)") ==
         Diagnostic(5, 5, :error, "whitespace is not allowed here")
