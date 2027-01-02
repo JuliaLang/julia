@@ -552,6 +552,22 @@ let d = Dates.Day(1)
     @test (Dates.Date(2000):d:Dates.Date(2001)) - d == (Dates.Date(2000) - d:d:Dates.Date(2001) - d)
 end
 
+@testset "Time range plus or minus a period" begin
+    r = Time(20):Hour(1):Time(23)
+    @test r + Hour(2) == [Time(22), Time(23), Time(0), Time(1)]
+    @test r - Hour(21) == [Time(23), Time(0), Time(1), Time(2)]
+    # an empty range stays empty, also if only one of its ends passes midnight
+    @test isempty((Time(5):Hour(1):Time(3)) - Hour(4))
+
+    for r in (r, Time(3):Minute(-45):Time(0), Time(0):Minute(1):Time(23, 59), Time(5):Hour(1):Time(3),
+              range(Time(22), step=Hour(1), length=4)),
+        p in (Minute(30), Hour(2), Hour(23), Hour(-4), Hour(24))
+        v = collect(r)
+        @test @inferred(r + p) == @inferred(p + r) == r .+ p == v + p
+        @test @inferred(r - p) == r .- p == v - p
+    end
+end
+
 # Time ranges
 dr  = Dates.Time(23, 1, 1):Dates.Second(1):Dates.Time(23, 2, 1)
 dr1 = Dates.Time(23, 1, 1):Dates.Second(1):Dates.Time(23, 1, 1)

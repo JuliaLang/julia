@@ -73,6 +73,9 @@ Base.iterate(r::StepRange{<:TimeType}, (l, i)) = l <= i ? nothing : (r.start + r
 +(x::Period, r::AbstractRange{<:TimeType}) = (x + first(r)):step(r):(x + last(r))
 +(r::AbstractRange{<:TimeType}, x::Period) = x + r
 -(r::AbstractRange{<:TimeType}, x::Period) = (first(r)-x):step(r):(last(r)-x)
+# A `Time` wraps around at midnight, which a range can't represent, so return a `Vector`
++(x::Period, r::AbstractRange{Time}) = x .+ r
+-(r::AbstractRange{Time}, x::Period) = r .- x
 *(x::Period, r::AbstractRange{<:Real}) = (x * first(r)):(x * step(r)):(x * last(r))
 *(r::AbstractRange{<:Real}, x::Period) = x * r
 /(r::AbstractRange{<:P}, x::P) where {P<:Period} = (first(r)/x):(step(r)/x):(last(r)/x)
