@@ -144,9 +144,10 @@ function lcm(a::T, b::T) where T<:Integer
 end
 
 function _promote_mixed_signs(a::Signed, b::Unsigned)
-    # handle the case a == typemin(typeof(a)) if R != typeof(a)
+    # handle the case a == typemin(typeof(a)): with an unsigned `R`, `abs` may return a negative
+    # number, which has the bits of the right one
     R = promote_typeof(a, b)
-    promote(abs(a % signed(R)), b)
+    promote(abs(a % signed(R)) % R, b)
 end
 
 gcd(a::Integer) = checked_abs(a)
@@ -154,7 +155,7 @@ gcd(a::Rational) = checked_abs(a.num) // a.den
 lcm(a::Union{Integer,Rational}) = gcd(a)
 gcd(a::Unsigned, b::Signed) = gcd(b, a)
 gcd(a::Signed, b::Unsigned) = gcd(_promote_mixed_signs(a, b)...)
-lcm(a::Unsigned, b::Signed) = lcm(promote(a, abs(b))...)
+lcm(a::Unsigned, b::Signed) = lcm(b, a)
 lcm(a::Signed, b::Unsigned) = lcm(_promote_mixed_signs(a, b)...)
 gcd(a::Real, b::Real) = gcd(promote(a,b)...)
 lcm(a::Real, b::Real) = lcm(promote(a,b)...)
@@ -276,7 +277,7 @@ end
 
 function gcdx(a::Signed, b::Unsigned)
     R = promote_typeof(a, b)
-    d, u, v = gcdx(promote(abs(a % signed(R)), b)...)
+    d, u, v = gcdx(_promote_mixed_signs(a, b)...)
     flip_typemin = isnegative(a) & (R <: Signed)
     d, flipsign(u, a -% oftype(a, flip_typemin)), v
 end
