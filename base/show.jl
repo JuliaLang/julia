@@ -830,6 +830,30 @@ function show_can_elide(p::TypeVar, wheres::Vector, elide::Int, env::SimpleVecto
     return true
 end
 
+# Show the type or value `p` as a type parameter. `show` prints `Int32(7)` like the `Int` 7, but
+# `Val{Int32(7)}` and `Val{7}` are different types, so the type of the integer is needed here.
+function show_typeparam(io::IO, @nospecialize(p))
+    if p isa BitSigned && !(p isa Int)
+        show(io, typeof(p))
+        print(io, "(", p, ")")
+    elseif (p isa Tuple || p isa NamedTuple) && nfields(p) > 0
+        n = nfields(p)
+        print(io, "(")
+        for i = 1:n
+            i > 1 && print(io, ", ")
+            if p isa NamedTuple
+                show_sym(io, fieldname(typeof(p), i))
+                print(io, " = ")
+            end
+            show_typeparam(io, getfield(p, i))
+        end
+        print(io, n == 1 ? ",)" : ")")
+    else
+        show(io, p)
+    end
+    nothing
+end
+
 function show_typeparams(io::IO, env::SimpleVector, orig::SimpleVector, wheres::Vector)
     n = length(env)
     elide = length(wheres)
@@ -866,7 +890,7 @@ function show_typeparams(io::IO, env::SimpleVector, orig::SimpleVector, wheres::
                     show(io, p)
                 end
             else
-                show(io, p)
+                show_typeparam(io, p)
             end
             i < n && print(io, ", ")
         end
@@ -1137,7 +1161,7 @@ end
 # concrete `Type{T}` renders as `Type{T} (alias for TypeEq{T})`.
 function show_typeeq(io::IO, @nospecialize(x::TypeEq))
     print(io, get(io, :compact, true)::Bool ? "Type{" : "TypeEq{")
-    show(io, type_parameter(x))
+    show_typeparam(io, type_parameter(x))
     print(io, "}")
 end
 function _show_type(io::IO, @nospecialize(x::Type))
@@ -1363,7 +1387,7 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
                 if vakind === :unbound && i == n && pn === Any
                     print(io, "Vararg") # `Tuple{..., Vararg}` is stored as `Vararg{Any}`
                 else
-                    show(io, vakind === :fixed && i >= n ? pn : parameters[i])
+                    show_typeparam(io, vakind === :fixed && i >= n ? pn : parameters[i])
                 end
             end
             if headlen < fulln
@@ -1411,7 +1435,7 @@ function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
         typ = types.parameters[i]
         if typ !== Any
             print(io, "::")
-            show(io, typ)
+            show_typeparam(io, typ)
         end
         first = false
     end
@@ -3068,7 +3092,7 @@ function show(io::IO, vm::Core.TypeofVararg)
     print(io, "Vararg")
     if isdefined(vm, :T)
         print(io, "{")
-        show(io, vm.T)
+        show_typeparam(io, vm.T)
         if isdefined(vm, :N)
             print(io, ", ")
             show(io, vm.N)

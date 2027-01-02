@@ -2017,6 +2017,19 @@ let e = @test_throws MethodError convert(TypeCompareError{Float64,1}, TypeCompar
     @test !occursin("TypeCompareError{Float64{},2}", str) # No {...} for types without params
 end
 
+# Types that differ only in the type of an integer parameter must not look the same (#57189)
+f57189(::Array{Int8,Int16(2)}, ::Val{(Int16(7),)}) = 1
+let e = @test_throws MethodError f57189(zeros(Int8, 1, 1), Val((7,)))
+    str = sprint(Base.showerror, e.value)
+    @test occursin("no method matching f57189(::Matrix{Int8}, ::Val{(7,)})", str)
+    @test occursin("f57189(!Matched::Array{Int8, Int16(2)}, ::Val{!Matched{(Int16(7),)}})", str)
+end
+let e = @test_throws MethodError convert(TypeCompareError{:a,Int16(1)}, TypeCompareError{:a,1}())
+    str = sprint(Base.showerror, e.value)
+    @test occursin("TypeCompareError{:a,1}", str)
+    @test occursin("TypeCompareError{:a,Int16(1)}", str)
+end
+
 @testset "InexactError for Inf16 should print '16' (#51087)" begin
     @test sprint(showerror, InexactError(:UInt128, UInt128, Inf16)) == "InexactError: UInt128(Inf16)"
 

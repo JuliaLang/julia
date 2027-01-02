@@ -227,7 +227,7 @@ function print_with_compare(io::IO, @nospecialize(a::DataType), @nospecialize(b:
         print(io, '{')
         for i = 1:n
             if i > length(b.parameters)
-                printstyled(io, a.parameters[i], color=color)
+                with_output_color(show_typeparam, color, io, a.parameters[i])
             else
                 print_with_compare(io::IO, a.parameters[i], b.parameters[i], color)
             end
@@ -241,9 +241,9 @@ end
 
 function print_with_compare(io::IO, @nospecialize(a), @nospecialize(b), color::Symbol)
     if a === b
-        print(io, a)
+        show_typeparam(io, a)
     else
-        printstyled(io, a; color=color)
+        with_output_color(show_typeparam, color, io, a)
     end
 end
 
@@ -597,10 +597,10 @@ end
 function show_type_match(io::IO, @nospecialize(ty), use_color::Bool)
     if use_color
         print(io, text_colors[:light_black])
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, text_colors[:default])
     else
-        show(io, ty)
+        show_typeparam(io, ty)
     end
 end
 
@@ -671,14 +671,14 @@ function show_type_mismatch(io::IO, @nospecialize(ty), use_color::Bool, top_leve
     if use_color
         print(io, text_colors[error_color()])
         top_level && print(io, "::")
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, text_colors[:default])
     elseif top_level
         print(io, "!Matched::")
-        show(io, ty)
+        show_typeparam(io, ty)
     else
         print(io, "!Matched{")
-        show(io, ty)
+        show_typeparam(io, ty)
         print(io, "}")
     end
 end
