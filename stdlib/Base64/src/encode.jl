@@ -198,11 +198,14 @@ write `args...` to a base64-encoded string, and returns the string.
 converts its arguments into bytes using the standard [`write`](@ref) functions
 and returns the base64-encoded string.
 
-The optional keyword argument `context` can be set to `:key=>value` pair
-or an `IO` or [`IOContext`](@ref) object whose attributes are used for the I/O
-stream passed to `writefunc` or `write`.
+The optional keyword argument `context` can be set to a `:key=>value` pair, a
+tuple of `:key=>value` pairs, or an `IO` or [`IOContext`](@ref) object whose
+attributes are used for the I/O stream passed to `writefunc` or `write`.
 
 See also [`base64decode`](@ref).
+
+!!! compat "Julia 1.15"
+    Passing a tuple to keyword `context` requires Julia 1.15 or later.
 """
 function base64encode(f::Function, args...; context=nothing)
     s = IOBuffer()
