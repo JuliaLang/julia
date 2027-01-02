@@ -2633,6 +2633,24 @@ let
     end
 end
 
+# `bracket_insert_keymap` if the option `auto_insert_closing_bracket` is set, else `default_keymap`.
+# Decided at each key press because the option can change after the keymaps are built, e.g. in an
+# `atreplinit` hook that runs after another one has set up the interface. Brackets and quotes go
+# through "*" so that they aren't taken away from other keymaps with a "*" while the option is off.
+const optional_bracket_insert_keymap = AnyDict(
+    '\b' => (s::MIState, o...) -> begin
+        bindings = options(s).auto_insert_closing_bracket ? bracket_insert_keymap : default_keymap
+        return bindings['\b'](s, o...)
+    end,
+    "*" => (s::MIState, data, c::StringLike) -> begin
+        action = default_keymap["*"]
+        if options(s).auto_insert_closing_bracket && length(c) == 1
+            action = get(bracket_insert_keymap, only(c), action)
+        end
+        return action(s, data, c)
+    end,
+)
+
 # a meta-prompt that presents itself as parent_prompt, but which has an independent keymap
 # for prefix searching
 mutable struct PrefixHistoryPrompt <: TextInterface

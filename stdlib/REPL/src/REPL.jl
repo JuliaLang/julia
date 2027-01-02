@@ -1790,28 +1790,16 @@ function setup_interface(
 
     prefix_prompt, prefix_keymap = LineEdit.setup_prefix_keymap(hp, julia_prompt)
 
-    # Build keymap list - add bracket insertion if enabled
-    base_keymaps = Dict{Any,Any}[repl_keymap, prefix_keymap, LineEdit.history_keymap]
-    if repl.options.auto_insert_closing_bracket
-        push!(base_keymaps, LineEdit.bracket_insert_keymap)
-    end
-    push!(base_keymaps, LineEdit.default_keymap, LineEdit.escape_defaults)
-
-    a = base_keymaps
+    a = Dict{Any,Any}[repl_keymap, prefix_keymap, LineEdit.history_keymap, LineEdit.optional_bracket_insert_keymap,
+                      LineEdit.default_keymap, LineEdit.escape_defaults]
     prepend!(a, extra_repl_keymap)
 
     julia_prompt.keymap_dict = LineEdit.keymap(a)
 
     mk = mode_keymap(julia_prompt)
 
-    # Build keymap list for other modes
-    mode_base_keymaps = Dict{Any,Any}[mk, prefix_keymap, LineEdit.history_keymap]
-    if repl.options.auto_insert_closing_bracket
-        push!(mode_base_keymaps, LineEdit.bracket_insert_keymap)
-    end
-    push!(mode_base_keymaps, LineEdit.default_keymap, LineEdit.escape_defaults)
-
-    b = mode_base_keymaps
+    b = Dict{Any,Any}[mk, prefix_keymap, LineEdit.history_keymap, LineEdit.optional_bracket_insert_keymap,
+                      LineEdit.default_keymap, LineEdit.escape_defaults]
     prepend!(b, extra_repl_keymap)
 
     shell_mode.keymap_dict = help_mode.keymap_dict = dummy_pkg_mode.keymap_dict = LineEdit.keymap(b)

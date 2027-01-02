@@ -380,7 +380,7 @@ Users should refer to `LineEdit.jl` to discover the available actions on key inp
 ### Automatic bracket insertion
 
 The Julia REPL supports automatically inserting closing brackets, parentheses, braces, and quotes
-when you type the opening character.
+when you type the opening character. This is disabled by default.
 
 When enabled, typing an opening bracket `(`, `{`, or `[` will automatically insert the matching
 closing bracket `)`, `}`, or `]` and position the cursor between them. The same behavior applies
@@ -388,16 +388,19 @@ to quotes (`"`, `'`, and `` ` ``). If you then type the closing character, the R
 the auto-inserted character instead of inserting a duplicate. Additionally, pressing backspace
 immediately after auto-insertion will remove both the opening and closing characters.
 
-To disable this feature, add the following to your `~/.julia/config/startup.jl` file:
+To enable this feature, add the following to your `~/.julia/config/startup.jl` file:
 
 ```julia
 atreplinit() do repl
     # Robust against older julia versions
     if hasfield(typeof(repl.options), :auto_insert_closing_bracket)
-        repl.options.auto_insert_closing_bracket = false
+        repl.options.auto_insert_closing_bracket = true
     end
 end
 ```
+
+To switch it on or off in a running session, set `Base.active_repl.options.auto_insert_closing_bracket`.
+The Pkg mode keeps the value that the option had when Pkg was loaded.
 
 ## Tab completion
 
