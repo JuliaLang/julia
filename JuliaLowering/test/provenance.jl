@@ -194,3 +194,47 @@ end
     # TODO: line field may disappear
     @test frames[myframe_i].line == 200
 end
+
+@testset "Code interpolated into code from another source" begin
+    # (func, file, line) of the frames between `error` and the evaluated thunk
+    function thrown_frames(st)
+        frames = try
+            JuliaLowering.eval(test_mod, st)
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        i = findfirst(x->x.func===Symbol("top-level scope"), frames)
+        return [(f.func, f.file, f.line) for f in frames[2:i]]
+    end
+    parse_at(str, filename, first_line) =
+        JuliaSyntax.parsestmt(SyntaxTree, str; filename, first_line)
+
+    # `Expr` into `Syntax`: a macrocall has the location of its LineNumberNode,
+    # and its arguments have that of the interpolation.
+    JuliaLowering.eval(test_mod, :(interp_x = 1))
+    interp_expr(ex) = JuliaLowering.expr_to_est(ex, parse_at("ex", "caller.jl", 100))
+    let ex = Expr(:macrocall, GlobalRef(GC, Symbol("@preserve")),
+                  LineNumberNode(200, Symbol("callee.jl")), :interp_x, :(error("foo")))
+        @test thrown_frames(interp_expr(ex)) == [
+            (Symbol("macro expansion"), Symbol("caller.jl"), 100)
+            (Symbol("top-level scope"), Symbol("callee.jl"), 200)
+        ]
+    end
+    let ex = Expr(:macrocall, GlobalRef(Base, Symbol("@generated")),
+                  LineNumberNode(200, Symbol("callee.jl")), :(f_interp_gen(x) = :(x)))
+        f = JuliaLowering.eval(test_mod, interp_expr(ex))
+        @test Base.invokelatest(f, 3) === 3
+        m = only(methods(f))
+        @test (m.file, m.line) == (Symbol("callee.jl"), 200)
+    end
+
+    # `Syntax` into `Syntax`
+    let st = parse_at("begin\n    interp_x\nend", "caller.jl", 100),
+        callee = parse_at("error(\"foo\")", "callee.jl", 200)
+        @test thrown_frames(@ast _ st [:block st[1] callee]) == [
+            (Symbol("macro expansion"), Symbol("callee.jl"), 200)
+            (Symbol("top-level scope"), Symbol("caller.jl"), 101)
+        ]
+    end
+end
