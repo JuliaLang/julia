@@ -2201,6 +2201,24 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     @test startswith(txt, r"ERROR: (syntax: incomplete|ParseError:)")
 end
 
+# syntax errors in `-e` and `-E` point at the source, also those found in lowering (issue #33735)
+let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    lowering_error = "print(\"ran\"); 2x = 22"
+    parse_error = "print(\"ran\")\nf(x,,y)"
+    for flag in ("-e", "-E")
+        (success, out, err) = readchomperrors(`$exename $flag $lowering_error`)
+        @test !success
+        @test out == "ran"
+        @test endswith(err, "\nprint(\"ran\"); 2x = 22\n#             ⊔")
+
+        # a parse error keeps the whole argument from being run
+        (success, out, err) = readchomperrors(`$exename $flag $parse_error`)
+        @test !success
+        @test out == ""
+        @test endswith(err, "top-level scope\n   @ none:2:5")
+    end
+end
+
 # uncaught errors in `-e` and script files must not leak driver frames
 # (exec_options, _start, eval/include machinery) into the printed backtrace
 let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
