@@ -2291,3 +2291,42 @@ end
 
 # disarm the watchdog, so that it does not kill whatever this process runs next (keep this last)
 close(threads_watchdog_timer)
+
+# Allocations on one thread must not be missing from the total while another one enables and
+# disables the GC (#64042)
+@noinline alloc100() = Memory{UInt8}(undef, 100)
+function gc_count_misses(seconds)
+    stop = Atomic{Bool}(false)
+    started = Atomic{Bool}(false)
+    toggler = @spawn begin
+        total = Ref{Int64}(0)
+        started[] = true
+        while !stop[]
+            GC.enable(false)
+            Base.gc_bytes(total) # shares the counters' cache lines, which makes a race likelier
+            GC.enable(true)
+        end
+    end
+    while !started[]
+        yield()
+    end
+    misses = 0
+    before, after = Ref{Int64}(0), Ref{Int64}(0)
+    deadline = time_ns() + seconds * 1e9
+    while time_ns() < deadline
+        for _ in 1:1000
+            Base.gc_bytes(before)
+            Base.donotdelete(alloc100())
+            # only defers the count while the GC is disabled
+            iszero(@ccall jl_gc_is_globally_enabled()::Cint) && GC.gc(false)
+            Base.gc_bytes(after)
+            misses += after[] - before[] < 100
+        end
+    end
+    stop[] = true
+    wait(toggler)
+    return misses
+end
+if threadpoolsize(:default) > 1
+    @test gc_count_misses(1) == 0
+end
