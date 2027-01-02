@@ -1621,6 +1621,50 @@ let fieldtype_tfunc(@nospecialize args...) =
     # `Const` even when the argument type is only `==`-certain (#61323)
     @test fieldtype_tfunc(Type{Tuple{1:2, 3:4}}, Const(1)) == Const(1:2)
     @test fieldtype_tfunc(Type{Tuple{1:2, 3:4}}, Int) == UnitRange{Int}
+    # `fieldtype` throws if it would have to make a `Union` with a value
+    @test !fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{5,Int}}), Const(1))
+    @test !fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{}}), Const(1))
+    @test fieldtype_nothrow(Const(Union{Tuple{5}, Tuple{5,Int}}), Const(2))
+    @test !fieldtype_nothrow(Const(Union{T, Tuple{Int}} where T), Const(1))
+end
+
+# `fieldtype` of a `Union` is not the `Union` of the results for its members
+struct FieldtypeDiagonal{T}
+    x::T
+    y::Tuple{T,T}
+end
+const FieldtypeUnionDiagonal = Union{FieldtypeDiagonal{T}, FieldtypeDiagonal{Set{T}}} where T
+const FieldtypeUnionValue = Union{Tuple{5}, Tuple{5,Int}}
+const FieldtypeUnionSimplified = Union{Tuple{}, Tuple{Float64, Union{Nothing,Q}} where Q<:Real}
+let fieldtype_tfunc(@nospecialize(s0), @nospecialize(name)) =
+        Compiler.widenconst(Compiler.fieldtype_tfunc(Compiler.fallback_lattice, s0, name))
+    # `T` is diagonal in the type of field 2 of the first member, but not in that of the `Union`
+    U = FieldtypeUnionDiagonal
+    @test (1, 2.0) isa fieldtype(U, 2)
+    @test U isa Type{FieldtypeDiagonal}
+    for name in Any[Const(2), Const(:y), Int, Symbol]
+        for s0 in Any[Const(U), Core.TypeEgal{U}, Type{U}, Type{<:U}, Type{FieldtypeDiagonal}]
+            @test fieldtype(U, 2) isa fieldtype_tfunc(s0, name)
+        end
+        @test fieldtype(FieldtypeDiagonal{Any}, 2) isa fieldtype_tfunc(Type{<:FieldtypeDiagonal}, name)
+    end
+    @test fieldtype_tfunc(Const(FieldtypeDiagonal), Const(2)) == Core.TypeEgal{Tuple{T,T} where T}
+    @test fieldtype_tfunc(Type{FieldtypeDiagonal{Int}}, Const(2)) == Type{Tuple{Int,Int}}
+    # the runtime simplifies the `Union` of the field types
+    U = FieldtypeUnionSimplified
+    @test fieldtype(U, 2) === Union{Nothing,Real}
+    for name in Any[Const(2), Int]
+        @test fieldtype(U, 2) isa fieldtype_tfunc(Const(U), name)
+    end
+end
+let f(b, v) = v isa fieldtype(b ? FieldtypeUnionDiagonal : Tuple{Int}, 2)
+    @test f(true, (1, 2.0))
+end
+let f(b) = (fieldtype(b ? FieldtypeUnionValue : Tuple{Int}, 1); nothing)
+    @test_throws TypeError f(true)
+end
+let f(b) = fieldtype(b ? FieldtypeUnionSimplified : Tuple{Int}, 2) isa Union
+    @test f(true)
 end
 
 # #62001: const-propagating a value-parameter tuple type through `fieldtypes`
@@ -6321,7 +6365,7 @@ end
             end
         end
     end
-    @test fieldtype_tfunc(Const(Union{Tuple{Int,Int}, Tuple{Int}, Nothing}), Int) == Core.TypeEgal{Int}
+    @test fieldtype_tfunc(Const(Union{Tuple{Int,Int}, Tuple{Int}, Nothing}), Int) == Type{Int}
     f_unknown_field(x, i) = x isa fieldtype(Union{Tuple{Int,Int}, Tuple{Float64}}, i)
     @test [f_unknown_field(2.0, i) for i in 1:2] == [true, false]
     g_unknown_field(i) = fieldtype(Union{Tuple{Int,Float64}, Tuple{Float64,Int}}, i) === Union{Int,Float64}

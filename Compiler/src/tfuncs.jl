@@ -1686,6 +1686,16 @@ function fieldtype_egal_lattice(@nospecialize(s0))
     return isa(s, Core.TypeEgal)
 end
 
+# The result for an argument that is known up to `===`, or `Bottom` if `fieldtype` throws
+function fieldtype_const(@nospecialize(s), name::Const)
+    try
+        return Const(fieldtype(s, name.val))
+    catch ex
+        ex isa InterruptException && rethrow()
+        return Bottom
+    end
+end
+
 @nospecs function fieldtype_nothrow(𝕃::AbstractLattice, s0, name)
     s0 === Bottom && return true # unreachable
     ⊑ = partialorder(𝕃)
@@ -1709,41 +1719,7 @@ end
     s, exact = instanceof_tfunc(s0, false)
     s === Bottom && return false # always
     egal = isa(s0, Const) || fieldtype_egal_lattice(s0)
-    return _fieldtype_nothrow(s, exact, egal, name)
-end
-
-function _fieldtype_nothrow(@nospecialize(s), exact::Bool, egal::Bool, name::Const)
-    u = unwrap_unionall(s)
-    if isa(u, Union)
-        a = _fieldtype_nothrow(u.a, exact, egal, name)
-        b = _fieldtype_nothrow(u.b, exact, egal, name)
-        return exact ? (a || b) : (a && b)
-    end
-    egal || return false
-    u isa DataType || return false
-    isabstracttype(u) && return false
-    if u.name === _NAMEDTUPLE_NAME && !isconcretetype(u)
-        # TODO: better approximate inference
-        return false
-    end
-    fld = name.val
-    if isa(fld, Symbol)
-        fld = fieldindex(u, fld, false)
-    end
-    isa(fld, Int) || return false
-    ftypes = datatype_fieldtypes(u)
-    nf = length(ftypes)
-    fld >= 1 || return false
-    if u.name === Tuple.name && nf > 0 && isvarargtype(ftypes[nf])
-        if !exact && fld >= nf
-            # If we don't know the exact type, the length of the tuple will be determined
-            # at runtime and we can't say anything.
-            return false
-        end
-    elseif fld > nf
-        return false
-    end
-    return true
+    return exact && egal && fieldtype_const(s, name) !== Bottom
 end
 
 @nospecs function fieldtype_tfunc(𝕃::AbstractLattice, s0, name, boundscheck)
@@ -1779,7 +1755,15 @@ end
     # of `X`, whose `fieldtype` results are only `==`-equal to the stored type;
     # the `Const` folds below additionally require a constant argument value (#61323)
     egal = isa(s0, Const) || isconstType(widenconst(s0))
+    exact && egal && isa(name, Const) && return fieldtype_const(s, name)
     return _fieldtype_tfunc(𝕃, s, name, exact, egal)
+end
+
+# A variable of `s` can be diagonal in the type `ft` of a field, e.g. `Tuple{T,T}`, although it is
+# not in `s`. Other types that are `==` to `s` or a subtype of it can then have a field type that
+# is not a subtype of the rewrapped `ft`, e.g. `Tuple{Any,Any}`.
+function widen_diagonal_fieldtype(@nospecialize(ft), @nospecialize(s))
+    return isa(s, UnionAll) && has_free_typevars(ft) ? widen_diagonal(ft, s) : ft
 end
 
 # `egal` must be true only if `s` is the type of a runtime value (a canonical
@@ -1791,11 +1775,10 @@ end
     exact = exact && !has_free_typevars(s)
     u = unwrap_unionall(s)
     if isa(u, Union)
-        # For a `UnionAll`, `fieldtype` rewraps the `Union` of the members' field types, not
-        # each of them as done here, so the result is only `==`.
-        egal = egal && !isa(s, UnionAll)
-        ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, egal)
-        tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, egal)
+        # `fieldtype` simplifies and rewraps the `Union` of the members' field types, not each of
+        # them as done here, so the results are only `==`.
+        ta0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.a, s), name, exact, false)
+        tb0 = _fieldtype_tfunc(𝕃, rewrap_unionall(u.b, s), name, exact, false)
         ta0 === Bottom && return tb0
         tb0 === Bottom && return ta0
         ta, exacta, _, istypea = instanceof_tfunc(ta0, false)
@@ -1808,7 +1791,7 @@ end
             tb0 ⊑ ta0 && return ta0
         end
         if samefield && exact && exacta && exactb
-            return egal ? Const(Union{ta, tb}) : Type{Union{ta, tb}}
+            return Type{Union{ta, tb}}
         end
         if istypea && istypeb
             return Type{<:Union{ta, tb}}
@@ -1862,6 +1845,11 @@ end
                 continue
             end
             exactft1 = exact || (!has_free_typevars(ft1) && u.name !== Tuple.name)
+            if !egal
+                wft1 = widen_diagonal_fieldtype(ft1, s)
+                exactft1 &= wft1 === ft1
+                ft1 = wft1
+            end
             ft1 = rewrap_unionall(ft1, s)
             if exactft1
                 # `fieldtype` returns exactly (`===`) the stored type, but only
@@ -1909,6 +1897,11 @@ end
     end
 
     exactft = exact || (!has_free_typevars(ft) && u.name !== Tuple.name)
+    if !egal
+        wft = widen_diagonal_fieldtype(ft, s)
+        exactft &= wft === ft
+        ft = wft
+    end
     ft = rewrap_unionall(ft, s)
     if exactft
         # only a constant argument pins the stored rep (see above)
