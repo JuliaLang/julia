@@ -44,6 +44,32 @@ end
     Base.eval_user_input(errio, nested_error_expr, true)
     err_str = String(take!(errio))
     @test occursin(nested_error_pattern, err_str)
+
+    # a trailing `;` hides the value of a statement (#26320)
+    input = """
+        1
+        2;
+        3 # ;
+        4; # comment
+        5; 6
+        7; 8 ;; #= ; =#
+        string("9;")
+        begin
+            10;
+        end
+        begin
+            11
+        end;
+        ans
+        """
+    output = "1\n3\n6\n\"9;\"\n10\n11\n"
+    cmd = `$(Base.julia_cmd()) --startup-file=no --color=no`
+    @test read(pipeline(IOBuffer(input), cmd), String) == output
+    mktemp() do path, io
+        write(io, input)
+        close(io)
+        @test read(pipeline(path, cmd), String) == output
+    end
 end
 
 @testset "display_error(io, er, bt) works" begin
