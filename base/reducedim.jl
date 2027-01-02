@@ -279,15 +279,54 @@ _firstslice(i::OneTo) = OneTo(1)
 _firstslice(i::Slice) = Slice(_firstslice(i.indices))
 _firstslice(i) = i[firstindex(i):firstindex(i)]
 
+# Reducing a slice of `A` on its own, before the initial value in `R` takes part, can overflow or
+# round where a reduction that starts with the initial value does not, for example if `A` has
+# `Int8`s and `R` has `Int`s. Return whether both are known to accumulate in the same type.
+function _same_accumulator_type(f::F, op::OP, R, A) where {F,OP}
+    # the type does not matter for these, because they only select values
+    op isa Union{typeof(min),typeof(max),typeof(_extrema_rf)} && return true
+    T = promote_op(f, A isa AbstractArray ? eltype(A) : promote_op(first, typeof(A)))
+    S = promote_op(op, T, T)
+    return S === promote_op(op, eltype(R), T) && isconcretetype(nonmissingtype(S))
+end
+
+# Continue a reduction with the elements of `A` after `ifirst`, up to `ilast`. The accumulator `r`
+# includes `A[ifirst]` already. This is pairwise like `mapreduce_impl`, but reduces the second half
+# on its own only if its first value has the type of the accumulator at that point. So values are
+# never accumulated in a narrower type than in a reduction from left to right.
+@noinline function _mapreduce_from(f::F, op::OP, r, A, ifirst::Integer, ilast::Integer) where {F,OP}
+    if ilast - ifirst < pairwise_blocksize(f, op)
+        @simd for i in ifirst+1:ilast
+            r = op(r, f(@inbounds(A[i])))
+        end
+        return r
+    end
+    imid = ifirst + (ilast - ifirst) >> 1
+    r = _mapreduce_from(f, op, r, A, ifirst, imid)
+    v = f(@inbounds(A[imid+1]))
+    if typeof(v) === typeof(r)
+        return op(r, _mapreduce_from(f, op, v, A, imid+1, ilast))
+    else
+        return _mapreduce_from(f, op, op(r, v), A, imid+1, ilast)
+    end
+end
+
 function _mapreducedim!(f, op, R::AbstractArray, A::AbstractArrayOrBroadcasted)
     lsiz = check_reducedims(R,A)
     isempty(A) && return R
 
     if has_fast_linear_indexing(A) && lsiz > 16
-        # use mapreduce_impl, which is probably better tuned to achieve higher performance
         ibase = first(LinearIndices(A))-1
+        same_acc = _same_accumulator_type(f, op, R, A)
         for i in eachindex(R)
-            r = op(@inbounds(R[i]), mapreduce_impl(f, op, A, ibase+1, ibase+lsiz))
+            r = @inbounds R[i]
+            if same_acc
+                # use mapreduce_impl, which is probably better tuned to achieve higher performance
+                r = op(r, mapreduce_impl(f, op, A, ibase+1, ibase+lsiz))
+            else
+                r = op(r, f(@inbounds(A[ibase+1])))
+                r = _mapreduce_from(f, op, r, A, ibase+1, ibase+lsiz)
+            end
             @inbounds R[i] = r
             ibase += lsiz
         end
