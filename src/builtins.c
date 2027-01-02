@@ -584,6 +584,15 @@ static uintptr_t NOINLINE jl_object_id__cold(uintptr_t tv, jl_value_t *v) JL_NOT
         uintptr_t bits = jl_astaggedvalue(v)->header;
         if (bits & GC_PERM)
             return ((uintptr_t*)v)[-2];
+        if (dt == jl_binding_type) {
+            // A package image doesn't contain the bindings of modules from other images. If the
+            // image of the module doesn't have the binding either, each session makes its own
+            // when it needs it, so the id must depend only on what the loader looks it up by:
+            // the module and the name.
+            jl_globalref_t *gr = ((jl_binding_t*)v)->globalref;
+            if (gr != NULL && jl_object_in_image((jl_value_t*)gr->mod))
+                return bitmix(jl_object_id((jl_value_t*)gr->mod), gr->name->hash);
+        }
         return inthash((uintptr_t)v);
     }
     return immut_id_(dt, v, dt->hash);
