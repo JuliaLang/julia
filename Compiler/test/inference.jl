@@ -940,6 +940,28 @@ tuplemerge_test(Tuple{Int, 1}, Tuple{Int}, Tuple)
 @test Compiler.tmerge(Union{AbstractVector, Integer}, AbstractMatrix) == Union{Integer, AbstractArray}
 @test Compiler.tmerge(Union{AbstractVector, Nothing, Int}, AbstractMatrix) == Union{Nothing, Int, AbstractArray}
 
+# issue #44425: more types than fit in a `Union` are merged to their kinds, not to `Any`
+let tmerges(ts...) = foldl(Compiler.tmerge, ts),
+    Const = Compiler.Const
+    @test tmerges(Const(Int), Const(Signed), Const(Integer), Const(Real)) == DataType
+    @test tmerges(Const(Int), Const(Signed), Const(Integer), Nothing) == Union{Nothing, DataType}
+    @test tmerges(Const(Int), Const(Vector), Const(Matrix), Const(Array)) == Union{DataType, UnionAll}
+    @test tmerges(Const(Int), Const(Vector), Const(Type{Int}), Nothing) == Union{Nothing, DataType, UnionAll, TypeEq}
+    @test tmerges(Type{Int}, Type{Signed}, Type{Integer}, Type{Real}) == Type
+    @test tmerges(Type{<:Integer}, Type{<:AbstractString}, Const(Vector), Const(Matrix)) == Type
+    # a single type is kept if other elements can be merged
+    @test tmerges(Const(Int), Vector{Int}, Vector{Float64}, Vector{String}) == Union{Core.TypeEgal{Int}, Vector}
+end
+function nonnumber_supertype_name44425()
+    x = Int
+    while x <: Number
+        x = supertype(x)::DataType
+    end
+    return x.name
+end
+@test Base.infer_return_type(nonnumber_supertype_name44425, ()) == Core.TypeName
+@test nonnumber_supertype_name44425() === Any.name
+
 # test that recursively more complicated types don't widen all the way to Any when there is a useful valid type upper bound
 # Specifically test with base types of a trivial type, a simple union, a complicated union, and a tuple.
 for T in (Nothing, Base.BitInteger, Union{Int, Int32, Int16, Int8}, Tuple{Int, Int})

@@ -862,7 +862,7 @@ end
     _uniontypes(typea, types)
     _uniontypes(typeb, types)
     typenames = Vector{Core.TypeName}(undef, length(types))
-    all_datatypes = true
+    ntypekinds = 0
     for i in 1:length(types)
         # check that we will be able to analyze (and simplify) everything
         # bail if everything isn't a well-formed nominal kind
@@ -872,8 +872,8 @@ end
             ti <: uw.name.wrapper || return Any
             typenames[i] = uw.name
         elseif isType(uw)
-            typenames[i] = TypeEq.name
-            all_datatypes = false
+            typenames[i] = Any.name # has no name of its own, so it is skipped below
+            ntypekinds += 1
         else
             return Any
         end
@@ -882,7 +882,21 @@ end
     if issimpleenoughtype(u)
         return u
     end
-    all_datatypes || return Any
+    if ntypekinds > 1
+        # merge the elements `TypeEgal{T}` and `Type{T}` by forgetting `T`:
+        # the only instance of `TypeEgal{T}` is `T` itself, so its kind is known
+        for i in 1:length(types)
+            ti = types[i]
+            isType(unwrap_unionall(ti)) || continue
+            if isegalType(ti)
+                kind = typeof(type_parameter(ti))
+                types[i] = kind
+                typenames[i] = kind.name
+            else
+                types[i] = Type
+            end
+        end
+    end
     # see if any of the union elements have the same TypeName
     # in which case, simplify this tmerge by replacing it with
     # the widest possible version of itself (the wrapper)
