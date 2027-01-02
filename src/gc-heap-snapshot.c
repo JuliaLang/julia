@@ -522,10 +522,9 @@ static size_t record_pointer_to_gc_snapshot(void *a, size_t bytes, const char *n
     return idx;
 }
 
-static void _fieldpath_for_slot(void *obj, void *slot, ios_t *result) JL_NOTSAFEPOINT
+// Append the path of the field that contains `slot`, for data of type `objtype` at `obj`
+static void _fieldpath_for_slot(void *obj, jl_datatype_t *objtype, void *slot, ios_t *result) JL_NOTSAFEPOINT
 {
-    jl_datatype_t *objtype = (jl_datatype_t*)jl_typeof(obj);
-
     while (1) {
         int i = gc_slot_to_fieldidx(obj, slot, objtype);
 
@@ -630,15 +629,59 @@ void _gc_heap_snapshot_record_array_edge(jl_value_t *from, jl_value_t *to, size_
     _record_gc_edge("element", from, to, index);
 }
 
+// Record an edge with the name in `path`, and close `path`
+static void _record_property_edge(jl_value_t *from, jl_value_t *to, ios_t *path) JL_NOTSAFEPOINT
+{
+    ios_putc('\0', path); // NUL-terminate for st_find_or_serialize
+    size_t name_idx = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, (const char *)path->buf);
+    ios_close(path);
+    _record_gc_edge("property", from, to, name_idx);
+}
+
 void _gc_heap_snapshot_record_object_edge(jl_value_t *from, jl_value_t *to, void *slot) JL_NOTSAFEPOINT
 {
     ios_t path;
     ios_mem(&path, 128);
-    _fieldpath_for_slot(from, slot, &path);
-    ios_putc('\0', &path); // NUL-terminate for st_find_or_serialize
-    size_t name_idx = st_find_or_serialize(&g_snapshot->names, g_snapshot->strings, (const char *)path.buf);
-    ios_close(&path);
-    _record_gc_edge("property", from, to, name_idx);
+    _fieldpath_for_slot(from, (jl_datatype_t*)jl_typeof(from), slot, &path);
+    _record_property_edge(from, to, &path);
+}
+
+// Record an edge for a slot that the GC marks as part of an array
+void _gc_heap_snapshot_record_array_slot_edge(jl_value_t *from, jl_value_t *to, void *slot) JL_NOTSAFEPOINT
+{
+    ssize_t index = gc_slot_to_arrayidx(from, slot);
+    if (index < 0) {
+        if (jl_is_cancel_source(from) || jl_is_wait_entry(from)) {
+            // one of the fixed fields in front of the array
+            _gc_heap_snapshot_record_object_edge(from, to, slot);
+        }
+        else {
+            // from a foreign mark function, by `jl_gc_mark_queue_objarray`
+            _gc_heap_snapshot_record_internal_array_edge(from, to);
+        }
+        return;
+    }
+    // An inline element can hold several references, so the index alone doesn't identify the slot
+    ios_t path;
+    const jl_datatype_layout_t *layout = ((jl_datatype_t*)jl_typeof(from))->layout;
+    if (jl_is_genericmemory(from) && !layout->flags.arrayelem_isboxed) {
+        char *elem = (char*)((jl_genericmemory_t*)from)->ptr + index * layout->size;
+        if (layout->flags.arrayelem_islocked)
+            elem += LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT);
+        ios_mem(&path, 128);
+        ios_printf(&path, "[%zd].", index);
+        _fieldpath_for_slot(elem, (jl_datatype_t*)jl_tparam1(jl_typeof(from)), slot, &path);
+        _record_property_edge(from, to, &path);
+    }
+    else if (jl_is_wait_entry(from)) {
+        jl_wait_slot_t *wait_slot = &jl_wait_entry_slots((jl_wait_entry_t*)from)[index];
+        ios_mem(&path, 128);
+        ios_printf(&path, "[%zd].%s", index, slot == (void*)&wait_slot->owner ? "owner" : "next");
+        _record_property_edge(from, to, &path);
+    }
+    else {
+        _gc_heap_snapshot_record_array_edge(from, to, index);
+    }
 }
 
 void _gc_heap_snapshot_record_module_to_binding(jl_module_t *module, jl_value_t *bindings, jl_value_t *bindingkeyset) JL_NOTSAFEPOINT
