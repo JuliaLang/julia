@@ -1549,6 +1549,39 @@ func_in_own_sp(func_in_own_sp)
     @test test_mod.LoopSp{Int}(1.0).x === 1
 end
 
+# The method goes to the local function, not to `TypeVar`
+@testset "local function with the name of its static parameter" begin
+    @test JuliaLowering.include_string(test_mod, """
+    function f_named_as_sp()
+        T(x::T) where T = (x, T)
+        T(1)
+    end
+    f_named_as_sp()
+    """) == (1, Int)
+    @test !hasmethod(TypeVar(:T), Tuple{Int})
+
+    @test JuliaLowering.include_string(test_mod, """
+    let
+        function T(::Type{T}) where {T<:Integer}
+            T
+        end
+        T(::Vector{S}) where S = S
+        (T(Int), T([1.0]))
+    end
+    """) == (Int, Float64)
+
+    # with captures, optional arguments and keywords
+    @test JuliaLowering.include_string(test_mod, """
+    function f_named_as_sp_capt(a::S) where S
+        T(x::T, y=x; k=y) where T = (a, x, y, k, () -> (S, T))
+        T
+    end
+    let T = f_named_as_sp_capt(0x1)
+        (T(2)[1:4], T(2, 3)[1:4], T(2; k=4)[1:4], T(2)[5]())
+    end
+    """) == ((0x1, 2, 2, 2), (0x1, 2, 3, 3), (0x1, 2, 2, 4), (UInt8, Int))
+end
+
 # questionable test: g_shadowed_by_sparam is not an sparam of the single-arg
 # version of `f`, so capture into the single-arg method's body resolves to the
 # outer typevar instead of an sparam, which scope resolution re-resolves in

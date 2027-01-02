@@ -309,6 +309,35 @@ end
 26  (return %₂₅)
 
 ########################################
+# Local function with the name of its static parameter
+let
+    T(x::T) where T = x
+end
+#---------------------
+1   (call core.svec)
+2   (call core.svec)
+3   (call core.svec)
+4   (call core.eval_closure_type TestMod :#T#T##0 %₁ %₂ %₃)
+5   latestworld
+6   TestMod.#T#T##0
+7   (new %₆)
+8   (call core.TypeVar :T)
+9   TestMod.#T#T##0
+10  (call core.svec %₉ %₈)
+11  (call core.svec %₈)
+12  SourceLocation:2
+13  (call core.svec %₁₀ %₁₁ %₁₂)
+14  (call core.define_method TestMod core.nothing %₁₃
+    --- code_info
+    slots: [slot₁/#self#(!read) slot₂/x]
+    1   slot₂/x
+    2   (return %₁)
+15  latestworld
+16  (= slot₁/T %₇)
+17  slot₁/T
+18  (return %₁₇)
+
+########################################
 # Closure captures with `isdefined`
 function f(x)
     function g()
