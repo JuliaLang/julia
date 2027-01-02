@@ -1316,3 +1316,11 @@ end
 Base.@constprop :none lost_phi_edges2(x, reset, other, r) = lost_phi_edges(x, reset, other, r)
 call_lost_phi_edges(x, other, r) = lost_phi_edges2(x, true, other, r)
 @test call_lost_phi_edges(5, false, Ref{Union{Int,String}}("a")) == 5
+
+@testset "EnterNode" begin
+    # find_ssavalue_uses must visit EnterNode.scope so scope-producing calls are not marked unused
+    let sv = Base.ScopedValues.ScopedValue(1)
+        f = () -> Base.ScopedValues.@with sv => 2 Core.current_scope()
+        @test only(Base.return_types(f, ())) === Base.Scope
+    end
+end

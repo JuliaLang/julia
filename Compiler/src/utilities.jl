@@ -357,6 +357,9 @@ function foreach_ssavalue_use(@specialize(f), body::Vector{Any})
             e = e.val
         elseif isa(e, GotoIfNot)
             e = e.cond
+        elseif isa(e, EnterNode)
+            isdefined(e, :scope) || continue
+            e = e.scope
         end
         if isa(e, SSAValue)
             f(e.id, line)
