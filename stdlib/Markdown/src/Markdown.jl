@@ -58,8 +58,6 @@ const MARKDOWN_FACES = [
 
 __init__() = foreach(addface!, MARKDOWN_FACES)
 
-parse(markdown::String; flavor = julia) = parse(IOBuffer(markdown), flavor = flavor)
-
 """
     Markdown.parse(markdown::AbstractString)::MD
 

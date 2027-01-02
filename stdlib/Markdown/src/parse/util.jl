@@ -235,11 +235,10 @@ Return true if `c` is neither a Unicode whitespace character nor a Unicode
 punctuation character, as those terms are defined by CommonMark.
 """
 function isword(c::Char)
-    # the spec replaces NUL with U+FFFD (So), so it counts as punctuation
-    (c == '\0' || ismarkdownspace(c)) && return false
+    ismarkdownspace(c) && return false
     cat = Base.Unicode.category_code(c)
     # PC..SO are the P and S categories; above CO are malformed or out-of-range characters,
-    # treated like NUL
+    # treated like U+FFFD (So)
     return !(Base.Unicode.UTF8PROC_CATEGORY_PC <= cat <= Base.Unicode.UTF8PROC_CATEGORY_SO ||
              cat > Base.Unicode.UTF8PROC_CATEGORY_CO)
 end

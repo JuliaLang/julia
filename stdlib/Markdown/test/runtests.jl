@@ -2033,6 +2033,25 @@ end
     @test typeof.(md) == [Markdown.Header{1}, Markdown.Paragraph, Markdown.List, Markdown.HorizontalRule, Markdown.Paragraph, Markdown.HorizontalRule]
 end
 
+@testset "issue #50992: NUL is replaced with U+FFFD" begin
+    text = "a\0b `\0`\n\n    \0\n\n> - \0"
+    for flavor in (:common, :github, :julia), input in (text, IOBuffer(text), SubString(text))
+        @test Markdown.html(Markdown.parse(input; flavor)) == """
+            <p>a\ufffdb <code>\ufffd</code></p>
+            <pre><code>\ufffd\n</code></pre>
+            <blockquote>
+            <ul>
+            <li>\ufffd</li>
+            </ul>
+            </blockquote>
+            """
+    end
+    # like U+FFFD, it counts as punctuation next to a delimiter
+    @test Markdown.parse("\0_a_\0") == Markdown.parse("\ufffd_a_\ufffd") == MD(Paragraph(["\ufffd", Italic("a"), "\ufffd"]))
+    # other characters stay as they are, also if they are invalid
+    @test Markdown.parse("\b\xff\0")[1].content == ["\b\xff\ufffd"]
+end
+
 @testset "issue #46991: Preserve non-breaking space" begin
     # reference: normal spaces
     input = "abc\\\n    | def"
