@@ -255,14 +255,14 @@ function range_error(start, step, stop, length)
     hasstart  = start !== nothing
     hasstep   = step  !== nothing
     hasstop   = stop  !== nothing
-    haslength = start !== nothing
+    haslength = length !== nothing
 
     hint = if hasstart && hasstep && hasstop && haslength
         "Try specifying only three arguments"
     elseif !hasstop && !haslength
         "At least one of `length` or `stop` must be specified."
-    elseif !hasstep && !haslength
-        "At least one of `length` or `step` must be specified."
+    elseif !hasstart && !haslength
+        "At least one of `start` or `length` must be specified."
     elseif !hasstart && !hasstop
         "At least one of `start` or `stop` must be specified."
     else

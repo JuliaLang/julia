@@ -2188,6 +2188,14 @@ end
     @test_throws ArgumentError range(; stop=nothing)
     @test_throws ArgumentError range(; length=nothing)
     @test_throws TypeError range(; length=5.5)
+
+    # issue #50492: the hint names arguments that are missing
+    @test_throws "At least one of `length` or `stop` must be specified." range(1)
+    @test_throws "At least one of `length` or `stop` must be specified." range(; step=2)
+    @test_throws "At least one of `length` or `stop` must be specified." range(1, step=4)
+    @test_throws "At least one of `start` or `stop` must be specified." range(; step=2.0, length=3)
+    @test_throws "At least one of `start` or `length` must be specified." range(; step=2, stop=7.5)
+    @test_throws "Try specifying only three arguments" range(1.0, step=0.25, stop=2.0, length=5)
 end
 
 @testset "issue #46245: error for floating-point step with unsuitable endpoints" begin
