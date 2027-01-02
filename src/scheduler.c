@@ -700,8 +700,10 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 jl_gc_safe_leave(ptls, gc_state); // contains jl_gc_safepoint
 #ifndef _OS_WINDOWS_
                 // a fatal signal found this thread parked (see jl_exit_thread0_wake)
-                if (ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending))
+                if (ptls->tid == 0 && jl_atomic_load_relaxed(&jl_exit_thread0_pending)) {
+                    ct->eh = NULL; // as in `usr2_handler`
                     jl_exit_thread0_pending_cb();
+                }
 #endif
                 if (task) {
                     assert(task == wait_empty);
