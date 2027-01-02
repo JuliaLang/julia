@@ -235,7 +235,8 @@ end
 """
     dlpath(libname::Union{AbstractString, Symbol})
 
-Get the full path of the library `libname`.
+Get the full path of the library `libname`. If the library is not loaded yet, it is loaded
+with [`dlopen`](@ref) and stays loaded.
 
 # Examples
 ```julia-repl
@@ -243,9 +244,15 @@ julia> dlpath("libjulia")
 ```
 """
 function dlpath(libname::Union{AbstractString, Symbol})
-    handle = dlopen(libname)
+    handle = dlopen(libname, default_rtld_flags | RTLD_NOLOAD; throw_error=false)
+    if handle === nothing
+        # Leave a library open that we had to load. It may have started threads (OpenBLAS
+        # does), which crash if their code is unmapped.
+        return dlpath(dlopen(libname))
+    end
     path = dlpath(handle)
-    dlclose(handle)
+    # On Windows, `RTLD_NOLOAD` does not take a reference that we would have to drop
+    Sys.iswindows() || dlclose(handle)
     return path
 end
 
