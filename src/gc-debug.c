@@ -564,7 +564,7 @@ static void gc_scrub_task(jl_task_t *ta)
     int16_t tid = jl_atomic_load_relaxed(&ta->tid);
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_ptls_t ptls2 = NULL;
-    if (tid != -1)
+    if (tid >= 0)
         ptls2 = gc_all_tls_states[tid];
 
     char *low;

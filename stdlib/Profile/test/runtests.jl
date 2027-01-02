@@ -151,6 +151,18 @@ end
     @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "done"
 end
 
+@testset "task profiling while tasks are being scheduled, -t$n" for n in (1, 4)
+    script = """
+        using Profile
+        Profile.init(delay=0.001)
+        @profile_walltime @sync for _ in 1:200
+            Threads.@spawn for _ in 1:2000; yield(); end
+        end
+        print("done")
+        """
+    @test read(`$(Base.julia_cmd()) --startup-file=no -t$n -e $script`, String) == "done"
+end
+
 Profile.clear()
 
 @profile busywait(1, 20)

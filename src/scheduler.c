@@ -64,12 +64,14 @@ uint64_t io_wakeup_leave;
 JL_DLLEXPORT int jl_set_task_tid(jl_task_t *task, int16_t tid) JL_NOTSAFEPOINT
 {
     // Try to acquire the lock on this task.
-    int16_t was = jl_atomic_load_relaxed(&task->tid);
-    if (was == tid)
-        return 1;
-    if (was == -1)
-        return jl_atomic_cmpswap(&task->tid, &was, tid) || was == tid;
-    return 0;
+    while (1) {
+        int16_t was = -1;
+        if (jl_atomic_cmpswap(&task->tid, &was, tid) || was == tid)
+            return 1;
+        if (was != JL_TASK_TID_SAMPLING)
+            return 0;
+        jl_cpu_pause(); // only held while unwinding the stack
+    }
 }
 
 JL_DLLEXPORT int jl_set_task_threadpoolid(jl_task_t *task, int8_t tpid) JL_NOTSAFEPOINT

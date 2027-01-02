@@ -251,6 +251,7 @@ JL_DLLEXPORT int jl_lock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_ENTER_
 JL_DLLEXPORT void jl_unlock_profile_wr(void) JL_NOTSAFEPOINT JL_NOTSAFEPOINT_LEAVE;
 
 arraylist_t *jl_get_all_tasks_arraylist(void) JL_NOTSAFEPOINT;
+#define JL_TASK_TID_SAMPLING ((int16_t)-2) // tid of an unassigned task while its backtrace is recorded
 typedef struct {
     size_t bt_size;
     int tid;
