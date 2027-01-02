@@ -1151,9 +1151,10 @@ for (typ, owntyp, sup, cname) in Tuple{Symbol,Any,Symbol,Symbol}[
         end
     end
     @eval Base.unsafe_convert(::Type{Ptr{Cvoid}}, obj::$typ) = obj.ptr
+    # This is also the finalizer, so it must not call `ensure_initialized`, which can wait
+    # for a lock. libgit2 is initialized here, because `REFCOUNT` still counts `obj`.
     @eval function Base.close(obj::$typ)
         if obj.ptr != C_NULL
-            ensure_initialized()
             ccall(($(string(cname, :_free)), libgit2), Cvoid, (Ptr{Cvoid},), obj)
             obj.ptr = C_NULL
             if Threads.atomic_sub!(REFCOUNT, 1) == 1
@@ -1181,15 +1182,19 @@ mutable struct GitSignature <: AbstractGitObject
     function GitSignature(ptr::Ptr{SignatureStruct})
         @assert ptr != C_NULL
         obj = new(ptr)
+        Threads.atomic_add!(REFCOUNT, 1)
         finalizer(Base.close, obj)
         return obj
     end
 end
+# As for the types above, this must not call `ensure_initialized`
 function Base.close(obj::GitSignature)
     if obj.ptr != C_NULL
-        ensure_initialized()
         ccall((:git_signature_free, libgit2), Cvoid, (Ptr{SignatureStruct},), obj)
         obj.ptr = C_NULL
+        if Threads.atomic_sub!(REFCOUNT, 1) == 1
+            ccall((:git_libgit2_shutdown, libgit2), Cint, ())
+        end
     end
 end
 Base.unsafe_convert(::Type{Ptr{SignatureStruct}}, obj::GitSignature) = obj.ptr
