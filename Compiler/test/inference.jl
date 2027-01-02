@@ -7328,6 +7328,31 @@ let inferred = Core.MethodInstance[]
     @test allunique(inferred)
 end
 
+# issue #48376: inference shouldn't hang on a loop where results with different causes of
+# their limited accuracy meet. The calls of `a`, `c` and `d` in the last part of `f` are
+# limited by different frames.
+module LimitedMerge48376
+    struct T{N} end
+    bool() = Base.inferencebarrier(true)::Bool
+    int() = Base.inferencebarrier(1)::Integer
+    @noinline g(x, y) = int()
+    function f(x)
+        bool() && return int()
+        x isa T{0} && return a(x)
+        x isa T{1} && return c(x)
+        x isa T{2} && return d(x)
+        y = Some(Some(Some(x)))
+        z = c(y)
+        @label loop
+        z = g(a(y), d(y))
+        @goto loop
+    end
+    a(x) = x isa T{0} ? f(T{1}()) : int()
+    c(x) = x isa T{1} ? f(T{2}()) : int()
+    d(x) = x isa T{2} ? f(T{3}()) : int()
+end
+@test Base.infer_return_type(LimitedMerge48376.f, (LimitedMerge48376.T{0},)) == Integer
+
 # Test that inference doesn't give up if it can potentially refine effects,
 # even if the return type is Any.
 f_no_bail_effects_any(x::Any) = x

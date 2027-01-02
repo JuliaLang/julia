@@ -488,16 +488,9 @@ function union_causes(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceSt
 end
 
 function merge_causes(causesa::IdSet{InferenceState}, causesb::IdSet{InferenceState})
-    # TODO: When lattice elements are equal, we're allowed to discard one or the
-    # other set, but we'll need to come up with a consistent rule. For now, we
-    # just check the length, but other heuristics may be applicable.
-    if length(causesa) < length(causesb)
-        return causesa
-    elseif length(causesb) < length(causesa)
-        return causesb
-    else
-        return union!(copy(causesa), causesb)
-    end
+    # When lattice elements are equal, we're allowed to discard one or the other set.
+    # Keep the wider one, so that the result is an upper bound of both elements.
+    return issubcauses(causesa, causesb) ? causesb : causesa
 end
 
 @nospecializeinfer @noinline function tmerge_limited(lattice::InferenceLattice, @nospecialize(typea), @nospecialize(typeb))

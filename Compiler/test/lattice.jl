@@ -91,6 +91,25 @@ conditional_elements(::Type{InterConditional}) = Any[
     InterConditional(3, Int, String),
 ]
 
+# issue #48376: all sets of causes for equal types, including sets where neither is a subset
+function limited_elements(interp)
+    𝕃 = Compiler.typeinf_lattice(interp)
+    mi = Base.method_instance(identity, (Int,))
+    frames = map(1:3) do _
+        Compiler.InferenceState(Compiler.InferenceResult(mi, 𝕃), Compiler.CACHE_MODE_LOCAL, interp)
+    end
+    foreach(Compiler.assign_parentchild!, frames[2:end], frames[1:end-1])
+    elements = Any[]
+    for typ in Any[Int, Union{Int,String}], mask in 1:2^length(frames)-1
+        causes = Compiler.IdSet{Compiler.InferenceState}()
+        for i in 1:length(frames)
+            isodd(mask >> (i - 1)) && push!(causes, frames[i])
+        end
+        push!(elements, Compiler.LimitedAccuracy(typ, causes))
+    end
+    return elements
+end
+
 function check_lattice_properties(𝕃, elements)
     ⊑(@nospecialize(a), @nospecialize(b)) = Compiler.:⊑(𝕃, a, b)
     tmerge(@nospecialize(a), @nospecialize(b)) = Compiler.tmerge(𝕃, a, b)
@@ -123,15 +142,17 @@ function check_lattice_properties(𝕃, elements)
 end
 
 @testset "intra-procedural inference lattice" begin
-    𝕃 = Compiler.typeinf_lattice(Compiler.NativeInterpreter())
-    elements = Any[plain_elements(); opaque_elements(); conditional_elements(Conditional)]
+    interp = Compiler.NativeInterpreter()
+    𝕃 = Compiler.typeinf_lattice(interp)
+    elements = Any[plain_elements(); opaque_elements(); conditional_elements(Conditional); limited_elements(interp)]
     Compiler.has_mustalias(𝕃) && append!(elements, alias_elements(MustAlias))
     check_lattice_properties(𝕃, elements)
 end
 
 @testset "inter-procedural result lattice" begin
-    𝕃 = Compiler.ipo_lattice(Compiler.NativeInterpreter())
-    elements = Any[plain_elements(); opaque_elements(); conditional_elements(InterConditional)]
+    interp = Compiler.NativeInterpreter()
+    𝕃 = Compiler.ipo_lattice(interp)
+    elements = Any[plain_elements(); opaque_elements(); conditional_elements(InterConditional); limited_elements(interp)]
     Compiler.has_mustalias(Compiler.typeinf_lattice(Compiler.NativeInterpreter())) &&
         append!(elements, alias_elements(InterMustAlias))
     check_lattice_properties(𝕃, elements)
