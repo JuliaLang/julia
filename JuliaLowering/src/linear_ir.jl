@@ -1125,7 +1125,7 @@ function _remove_vars_with_isdefined_check!(vars, ex)
 end
 
 # Find newvar nodes that are unnecessary because
-# 1. The variable is not captured and
+# 1. The variable is not captured, and `@goto` can't enter its scope and
 # 2. The variable is assigned before any branches.
 #
 # This is used to remove newvar nodes that are not needed for re-initializing
@@ -1134,6 +1134,10 @@ end
 # *always* used undefined, and therefore don't need to be reinitialized. The
 # one exception to that is `@isdefined`, which can observe an undefined
 # variable without throwing an error.
+#
+# If `@goto` enters the scope from outside, it can skip such a use or the
+# assignment, and a use in a later iteration of a loop would then see the old
+# value.
 function unnecessary_newvar_ids(ctx, stmts)
     vars = Set{IdTag}()
     ids_assigned_before_branch = Set{IdTag}()
@@ -1142,7 +1146,8 @@ function unnecessary_newvar_ids(ctx, stmts)
         k = head(ex)
         if k == :newvar
             id = syntax_id(ex[1])
-            if !get_binding(ctx, id).is_captured
+            b = get_binding(ctx, id)
+            if !b.is_captured && !b.is_decl_skippable
                 push!(vars, id)
             end
         elseif k == :goto || k == :gotoifnot || (k == :(=) && head(ex[2]) == :enter)
