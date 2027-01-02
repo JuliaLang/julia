@@ -2963,3 +2963,167 @@ end
     @test loop_barrier_parent(3, 3) == 3 && loop_barrier_obj.x == "3"
     @test loop_barrier_slot(4, 3) == 4 && loop_barrier_mem[4] == "4"
 end
+
+# A loop around a `try` computes its values again in each round. If LLVM rotated the loop, that
+# would be between a second `setjmp` and the call that throws, so the handler could find the new
+# value. Here they are used directly behind the handler, because the `try` was inlined.
+@noinline handler_throw(b::Bool) = b ? error() : nothing
+@noinline handler_maythrow(x, b::Bool) = b ? error() : x
+@inline function handler_try(f::F, i::Int, b::Bool) where {F}
+    try
+        handler_maythrow(f(i), b)
+    catch
+        nothing
+    end
+end
+function handler_rounds(f::F, x::T, n::Int) where {F, T}
+    q = r = x
+    for i in 1:n
+        s = handler_try(f, i, i == n)
+        s === nothing && return (q, r)
+        q = r
+        r = s
+    end
+end
+# the values are made in the body, so that LLVM can take them apart
+@inline function handler_try_inline(f::F, i::Int, b::Bool) where {F}
+    try
+        r = f(handler_maythrow(i, false))
+        handler_throw(b)
+        r
+    catch
+        nothing
+    end
+end
+function handler_rounds_inline(f::F, x::T, n::Int) where {F, T}
+    p = q = r = x
+    for i in 1:n
+        s = handler_try_inline(f, i, i == n)
+        s === nothing && return (p, q, r)
+        p = q
+        q = r
+        r = s
+    end
+end
+# the `try` is written out, and its handler uses the value
+function handler_rounds_written(x::T, n::Int) where {T}
+    q = r = x
+    for i in 1:n
+        s = try
+            handler_maythrow(x + 10i, i == n)
+        catch
+            return q
+        end
+        q = r
+        r = s
+    end
+end
+# `c` is the same in each round, but LLVM may use `q` for it, which is not
+@inline handler_assume(b::Bool) = Base.llvmcall(("""
+    declare void @llvm.assume(i1)
+    define void @entry(i8 %0) alwaysinline {
+        %2 = trunc i8 %0 to i1
+        call void @llvm.assume(i1 %2)
+        ret void
+    }""", "entry"), Cvoid, Tuple{Bool}, b)
+@noinline handler_effect(r::Ref{Int}, i::Int) = (r[] += i; nothing)
+function handler_rounds_assume(q::Int, r::Int, a::Int, b::Int, n::Int, effect::Ref{Int})
+    i = 0
+    while true
+        i += 1
+        handler_effect(effect, i)
+        c = Core.Intrinsics.udiv_int(a, b)
+        handler_assume(q === c)
+        s = handler_try(identity, i, i == n)
+        s === nothing && return c
+        q = r
+        r = s
+    end
+end
+# an object that only `GC.@preserve` keeps alive for the handler; no path ends the preserved region
+mutable struct HandlerObject
+    t::NTuple{9,Int}
+end
+handler_ptr(m::HandlerObject) = Ptr{Int}(pointer_from_objref(m))
+@noinline handler_object(i::Int) = HandlerObject(ntuple(j -> 100i + j, 9))
+@noinline handler_ptr_noinline(r::HandlerObject) = handler_ptr(r)
+@noinline handler_note(refs::Vector{WeakRef}, r::HandlerObject) = (push!(refs, WeakRef(r)); nothing)
+@noinline handler_last_alive(refs::Vector{WeakRef}) = (GC.gc(); refs[end].value !== nothing)
+function handler_rounds_preserved(n::Int, refs::Vector{WeakRef})
+    r = handler_object(0)
+    handler_note(refs, r)
+    i = 0
+    while true
+        i += 1
+        GC.@preserve r begin
+            p = handler_ptr_noinline(r)
+            s = try
+                x = handler_object(i)
+                handler_throw(i == n)
+                handler_note(refs, x)
+                x
+            catch
+                return handler_last_alive(refs) && unsafe_load(p, 3)
+            end
+            r = s
+            continue
+        end
+    end
+end
+# an inner `try` that throws again, in a loop that goes on
+function handler_rounds_nested(n::Int)
+    log = Tuple{Float64,Float64}[]
+    q = r = 0.5
+    for i in 1:n
+        s = try
+            try
+                handler_maythrow(i + 0.5, i % 2 == 0)
+            catch
+                push!(log, (q, r))
+                handler_maythrow(-r, i % 4 == 0)
+            end
+        catch
+            push!(log, (q, r))
+            2r
+        end
+        q = r
+        r = s
+    end
+    return log
+end
+struct HandlerPair{T}
+    a::Float64
+    b::T
+end
+@testset "values of a loop in a `try`" begin
+    @testset "$(typeof(f(1))), $(typeof(f(2)))" for f in Any[
+            i -> i,
+            i -> i + 0.5,
+            i -> Int128(i) << 70,
+            i -> ntuple(j -> VecElement(i + 10.0j), 4),
+            i -> string(i),
+            i -> (i + 0.5, i + 1.5),
+            i -> ntuple(j -> i + 10j, 9),
+            i -> HandlerPair{Any}(i, Ref(i)),
+            i -> i % 2 == 0 ? i : i + 0.5,
+            i -> i % 2 == 0 ? i : [i],
+            i -> i % 2 == 0 ? i : HandlerPair(1.0i, string(i))]
+        for n in 1:8
+            v(k) = f(max(n - k, 0)) # what was assigned `k` rounds ago
+            @test string(Base.invokelatest(handler_rounds, f, f(0), n)) == string((v(2), v(1)))
+            @test string(Base.invokelatest(handler_rounds_inline, f, f(0), n)) == string((v(3), v(2), v(1)))
+        end
+    end
+    @test [Base.invokelatest(handler_rounds_preserved, n, WeakRef[]) for n in 1:5] == [3, 103, 203, 303, 403]
+    @test Base.invokelatest(handler_rounds_nested, 8) ==
+        [(0.5, 1.5), (-1.5, 3.5), (-1.5, 3.5), (7.0, 5.5), (-5.5, 7.5), (-5.5, 7.5)]
+    @test [Base.invokelatest(handler_rounds_written, 1, n) for n in 1:5] == [1, 1, 11, 21, 31]
+    @test [Base.invokelatest(handler_rounds_written, 1.5, n) for n in 1:5] == [1.5, 1.5, 11.5, 21.5, 31.5]
+    @test [Base.invokelatest(handler_rounds_assume, 9, 9, 18, 2, n, Ref(0)) for n in 1:2] == [9, 9]
+    # LLVM must not duplicate the `setjmp`
+    for (f, t) in Any[(handler_rounds, (typeof(identity), Int, Int)),
+                      (handler_rounds_written, (Float64, Int)),
+                      (handler_rounds_assume, (Int, Int, Int, Int, Int, typeof(Ref(0))))]
+        @test count(r"call i32 @\w*setjmp", get_llvm(f, t)) == 1
+    end
+end

@@ -1440,8 +1440,14 @@ static const auto setjmp_func = new JuliaFunction<TypeFnContextAndTriple>{
         return FunctionType::get(getInt32Ty(C),
             {getPointerTy(C), getInt32Ty(C)}, false);
     },
+    // A handler can use any value that dominates the `try` directly. LLVM may keep such a value in
+    // a stack slot, which the second return of `setjmp` does not restore, so nothing may compute it
+    // again while the body of the `try` runs. That holds in the code we emit, because every way
+    // back to the definition leaves the `try`, and LLVM can only break it by duplicating the
+    // `setjmp`: when it rotates a loop, a second one is at the end of the loop, from where the body
+    // begins with the phis for the next round.
     [](LLVMContext &C) { return AttributeList::get(C,
-            Attributes(C, {Attribute::ReturnsTwice}),
+            Attributes(C, {Attribute::ReturnsTwice, Attribute::NoDuplicate}),
             AttributeSet(),
             {}); },
 };
@@ -11552,6 +11558,7 @@ static jl_llvm_functions_t
                     sj = ctx.builder.CreateCall(prepare_call(setjmp_func), {ehbuff, ConstantInt::get(Type::getInt32Ty(ctx.builder.getContext()), 0)});
                 // We need to mark this on the call site as well. See issue #6757
                 sj->setCanReturnTwice();
+                sj->setCannotDuplicate();
                 Value *isz = ctx.builder.CreateICmpEQ(sj, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), 0));
                 BasicBlock *tryblk = BasicBlock::Create(ctx.builder.getContext(), "try", f);
                 BasicBlock *catchpop = BasicBlock::Create(ctx.builder.getContext(), "catch_enter", f);
