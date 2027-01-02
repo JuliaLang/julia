@@ -1796,15 +1796,16 @@ end |> Compiler.is_nothrow
 end == Compiler.EFFECTS_UNKNOWN
 
 # fpext
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float16])
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float64}, Float16])
-@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float64}, Float32])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float16}, Float16])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float16}, Float32])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float32])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float64])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Int32}, Float16])
-@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Int16])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float32}, Float16])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float64}, Float16])
+@test Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float64}, Float32])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Type{Float32}, Float16])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float16}, Float16])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float16}, Float32])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float32}, Float32])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float32}, Float64])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Int32}, Float16])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.fpext, Any[Core.TypeEgal{Float32}, Int16])
 
 # Float intrinsics require float arguments
 @test Base.infer_effects((Int16,)) do x
@@ -2218,4 +2219,12 @@ end
     @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(GenericMemory{:invalid, Int, Core.CPU}, 1), ()))
     @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(Memory{Union{Int, Float64}}, div(typemax(Int), 8)), ()))
     @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(Memory{UInt8}, typemax(Int) - 1), ()))
+end
+
+@testset "intrinsic_exct UnionAll and DataType checks" begin
+    @test !Compiler.is_nothrow(Base.infer_effects((a::Ptr, b::Ptr) -> Core.Intrinsics.add_int(a, b), (Ptr, Ptr)))
+    @test !Compiler.is_nothrow(Base.infer_effects((T::Type{Ptr{Int}},) -> Core.Intrinsics.bitcast(T, 0), (Type{Ptr{Int}},)))
+    @test !Compiler.is_nothrow(Base.infer_effects((T::Type{Ptr{Int}},) -> Core.Intrinsics.have_fma(T), (Type{Ptr{Int}},)))
+    @test !Compiler.is_nothrow(Base.infer_effects((T::Type{Ptr{Int}},) -> Core.Intrinsics.sext_int(T, Int32(0)), (Type{Ptr{Int}},)))
+    @test Compiler.intrinsic_exct(Compiler.SimpleInferenceLattice.instance, Core.Intrinsics.checked_sdiv_int, Any[Ptr, Ptr]) !== DivideError
 end

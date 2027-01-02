@@ -3627,7 +3627,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         arg2 = argtypes[2]
         warg1 = widenconst(arg1)
         warg2 = widenconst(arg2)
-        if !(warg1 === warg2 && isprimitivetype(warg1))
+        if !(isconcretetype(warg1) && warg1 === warg2 && isprimitivetype(warg1))
             return Union{TypeError, DivideError}
         end
         if !div_nothrow(f, arg1, arg2)
@@ -3663,7 +3663,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
     if f === Intrinsics.bitcast
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
         xty = widenconst(argtypes[2])
-        if !isconcrete
+        if !isconcrete || !(argtypes[1] ⊑ DataType)
             return Union{ErrorException, TypeError}
         end
         if !(isprimitivetype(ty) && isprimitivetype(xty))
@@ -3683,7 +3683,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         # If !isconcrete, `ty` may be Union{} at runtime even if we have
         # isprimitivetype(ty).
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !isconcrete
+        if !isconcrete || !(argtypes[1] ⊑ DataType)
             return Union{ErrorException, TypeError}
         end
         xty = widenconst(argtypes[2])
@@ -3719,7 +3719,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
 
     if f === Intrinsics.have_fma
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !(isconcrete && isprimitivetype(ty))
+        if !(isconcrete && argtypes[1] ⊑ DataType && isprimitivetype(ty))
             return TypeError
         end
         return Union{}
@@ -3761,7 +3761,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
 
     for i = 2:length(argtypes)
         argtype = widenconst(argtypes[i])
-        if isshift ? !isprimitivetype(argtype) : argtype !== argtype1
+        if isshift ? !isprimitivetype(argtype) : !(isconcretetype(argtype1) && argtype === argtype1)
             return ErrorException
         end
     end
