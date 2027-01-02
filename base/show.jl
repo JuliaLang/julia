@@ -2222,11 +2222,17 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         if head == :-> && is_expr(args[1], :...)
             args = Any[Expr(:tuple, args[1]), args[2]]
         end
-        if func_prec <= prec
-            show_enclosed_list(io, '(', args, head_, ')', indent, func_prec, quote_level, true)
+        parens = func_prec <= prec
+        parens && print(io, '(')
+        if head === :->
+            # `->` binds tightly on the left and loosely on the right
+            show_list(io, args[1:1], "", indent, prec_decl - 1, quote_level, true)
+            print(io, head_)
+            show_list(io, args[2:2], "", indent, func_prec, quote_level, true)
         else
             show_list(io, args, head_, indent, func_prec, quote_level, true)
         end
+        parens && print(io, ')')
 
     elseif head === :tuple
         print(io, "(")
@@ -2493,8 +2499,12 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
 
     # type annotation (i.e. "::Int")
     elseif head in uni_syms && nargs == 1
+        # `::T where S` is `::(T where S)`, and `<:T->x` is `<:(T->x)`
+        parens = (head === :(::) ? prec_decl : prec_power) <= prec
+        parens && print(io, '(')
         print(io, head)
         show_list(io, args, "", indent, prec_decl, quote_level)
+        parens && print(io, ')')
 
     # var-arg declaration or expansion
     # (i.e. "function f(L...) end" or "f(B...)")
@@ -2703,7 +2713,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_unquoted(io, args[1], indent, operator_precedence(:(::)), quote_level)
         print(io, " where ")
         if nargs == 2
-            show_unquoted(io, args[2], indent, 1, quote_level)
+            # without braces, this is parsed as a comparison
+            show_unquoted(io, args[2], indent, prec_control_flow, quote_level)
         else
             print(io, "{")
             show_list(io, args[2:end], ", ", indent, 0, quote_level)

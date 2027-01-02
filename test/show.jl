@@ -743,6 +743,22 @@ end
 @test_repr "Array{<:Real}"
 @test_repr "Array{>:Real}"
 
+# issues #41954 and #49494: parentheses around the operands of `->` and `where`
+for s in ("(b + c) -> q", "(-b) -> q", "(b^c) -> q", "(b && c) -> q", "(a -> b) -> c",
+          "((x, y) where T) -> x", "((x::T) where {T<:Integer}) -> x",
+          "((x, ::Type{T}) where {T}) -> T", "((::Type{T}) where {T}) -> T",
+          "(::T) where T", "(<:T) where S", "(<:T) -> x",
+          "a where (b && c)", "a where (b || c)", "a where (b --> c)", "a where (b => c)",
+          "a where (b where c)")
+    test_repr(s, true)
+end
+@test string(Expr(:->, :(b + c), :q)) == "(b + c)->q"
+@test string(Expr(:->, :((x::T) where T), :x)) == "((x::T) where T)->x"
+@test string(Expr(:->, :(x::T), :(x + 1))) == "x::T->x + 1"
+@test string(Expr(:->, Expr(:(::), :T), :x)) == "::T->x"
+@test string(:(a where (b && c))) == "a where (b && c)"
+@test string(:(a where b <: c <: d)) == "a where b <: c <: d"
+
 @test repr(Base.typename(Array)) == "typename(Array)"
 
 let oldout = stdout, olderr = stderr
