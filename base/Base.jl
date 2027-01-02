@@ -439,12 +439,12 @@ end
 # interactive foreground evaluation. A fresh source is installed per
 # evaluation (severities are monotonic, so a cancelled source is never
 # reused); this Ref roots it while the C side mirrors a raw pointer for the
-# signal thread's lock-free reads.
+# signal thread.
 # The current ^C episode: the governing source (rooted here; `nothing`
 # between episodes) paired with the C-side episode generation the mirror
 # swap returned - the dispatch pass consumes a pending press only when it
 # targeted this very generation, so a press for a previous episode can
-# never cancel a newly installed one.
+# never cancel a newly installed one. Set by `_sigint_set_episode!`.
 const _sigint_episode = Ref{Tuple{Union{Nothing, CancellationTokenSource}, UInt64}}((nothing, 0))
 # The task driving the current foreground evaluation (the caller of
 # sigint_new_episode!). Nothing in Base reads it yet: the ^C escalation
@@ -455,6 +455,22 @@ const _sigint_foreground_task = Ref{Union{Nothing, Task}}(nothing)
 # The token a `disable_sigint` region shields, for `reenable_sigint` to
 # restore; unset outside any region.
 const _sigint_shielded_token = ScopedValues.ScopedValue{Union{Nothing, CancellationToken}}()
+
+# Replace the ^C episode source, here and in the C-side mirror.
+function _sigint_set_episode!(src::Union{Nothing, CancellationTokenSource})
+    old, _ = _sigint_episode[]
+    pressed = Ref{Cint}(0)
+    # The episode Ref roots the new source; the signal thread's use of the
+    # mirror is GC-excluded rather than rooted, so nothing needs to keep the
+    # outgoing source alive (see jl_sigint_request_cancellation).
+    gen = ccall(:jl_set_sigint_source, UInt64, (Any, Ptr{Cint}), src, pressed)
+    _sigint_episode[] = (src, gen)
+    # The signal thread has marked the outgoing source for a press, but no
+    # dispatch pass has run since, and later ones only look at the new episode.
+    # So wake the tasks that are parked under the outgoing source here.
+    pressed[] != 0 && old !== nothing && redeliver!(old)
+    nothing
+end
 
 @doc """
     Base.sigint_new_episode!([src::CancellationTokenSource]) -> CancellationToken
@@ -477,12 +493,7 @@ and a session sweep must never cancel that.
 """
 function sigint_new_episode!(src::CancellationTokenSource=CancellationTokenSource())
     _sigint_foreground_task[] = current_task()
-    # Publish the C-side mirror. The episode Ref roots the new source; the
-    # signal thread's use of the mirror is GC-excluded rather than rooted,
-    # so nothing needs to keep the outgoing source alive (see
-    # jl_sigint_request_cancellation).
-    gen = ccall(:jl_set_sigint_source, UInt64, (Any,), src)
-    _sigint_episode[] = (src, gen)
+    _sigint_set_episode!(src)
     return CancellationToken(src)
 end
 
@@ -490,8 +501,7 @@ end
 # item completes; the session installs a fresh source before its next
 # evaluation).
 function sigint_close_episode!()
-    gen = ccall(:jl_set_sigint_source, UInt64, (Any,), nothing)
-    _sigint_episode[] = (nothing, gen)
+    _sigint_set_episode!(nothing)
     _sigint_foreground_task[] = nothing
     nothing
 end
@@ -513,8 +523,8 @@ const sigint_pass_lock = ReentrantLock()
 function _sigint_dispatch_pass()
     src, gen = _sigint_episode[]
     # A press is consumed only if it targeted this episode's generation; a
-    # press for a previous episode self-invalidates (its source was already
-    # marked by the C fast path), so a late pass can never cancel a newly
+    # press for a previous episode was delivered when that episode ended (see
+    # `_sigint_set_episode!`), so a late pass can never cancel a newly
     # installed episode (issues #58689, #42072).
     pending = ccall(:jl_consume_sigint_pending, Cint, (UInt64,), gen) != 0
     if src === nothing

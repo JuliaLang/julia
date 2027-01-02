@@ -568,49 +568,45 @@ static void deliver_sigint_notification(void) JL_NOTSAFEPOINT
 // evaluation (the "^C episode source"). The REPL backend / script driver
 // installs a fresh source per episode via jl_set_sigint_source (Base keeps
 // its own rooted reference for the episode's lifetime); the signal listener
-// thread reads this mirror lock-free and uses the object only under a GC
-// exclusion (see jl_sigint_request_cancellation).
-static _Atomic(jl_value_t *) jl_sigint_source = NULL;
+// thread uses the object only under a GC exclusion (see
+// jl_sigint_request_cancellation). Protected by `sigint_state_lock`.
+static jl_value_t *jl_sigint_source = NULL;
 
-// Episode generation, seqlock-style (odd while a swap is in progress): a
-// press records the generation it targeted, so a press for episode A can
-// never be delivered to a later-installed episode B (the source pointer
-// alone would be ABA-prone); consumption compares generations, never
-// dereferences. Writers are serialized by `sigint_state_lock`.
-static _Atomic(uint64_t) sigint_episode_gen = 2;
-// The generation a not-yet-dispatched press targeted; 0 = none pending.
+// Episode generation: a press records the generation it targeted, so a press
+// for episode A can never be delivered to a later-installed episode B (the
+// source pointer alone would be ABA-prone); consumption compares generations,
+// never dereferences. Protected by `sigint_state_lock`.
+static uint64_t sigint_episode_gen = 1;
+// The generation a not-yet-dispatched press targeted; 0 = none pending. Set
+// with `sigint_state_lock` held.
 static _Atomic(uint64_t) sigint_pending_gen = 0;
-
-JL_DLLEXPORT uint64_t jl_set_sigint_source(jl_value_t *src) JL_NOTSAFEPOINT
-{
-    // The signal thread may load the outgoing source concurrently: its use
-    // is covered by GC exclusion, not rooting, and marking a just-retired
-    // episode's subtree is the very cancellation that episode's press
-    // requested (idempotent, monotonic). The generation brackets the swap
-    // (odd = in progress) so the signal thread can snapshot a consistent
-    // (source, generation) pair.
-    uv_mutex_lock(&sigint_state_lock);
-    uint64_t g = jl_atomic_load_relaxed(&sigint_episode_gen) + 1; // odd
-    jl_atomic_store_release(&sigint_episode_gen, g);
-    jl_atomic_store(&jl_sigint_source,
-                    (src == NULL || src == jl_nothing) ? NULL : src);
-    jl_atomic_store_release(&sigint_episode_gen, g + 1); // even: complete
-    uv_mutex_unlock(&sigint_state_lock);
-    // Callers record the returned generation next to their rooted source
-    // reference; a stale press (recorded under an older generation) then
-    // self-invalidates at consumption.
-    return g + 1;
-}
 
 // Consume the pending press if (and only if) it targeted the caller's
 // episode generation; a press recorded for another generation stays
-// pending for the pass that owns that episode's view.
+// pending for the pass that owns that episode's view, or for the swap that
+// ends that episode.
 JL_DLLEXPORT int jl_consume_sigint_pending(uint64_t gen) JL_NOTSAFEPOINT
 {
     uint64_t p = jl_atomic_load_acquire(&sigint_pending_gen);
     if (p == 0 || p != gen)
         return 0;
     return jl_atomic_cmpswap(&sigint_pending_gen, &p, (uint64_t)0);
+}
+
+// Install the source of a new episode (`nothing` for none) and return its
+// generation, for the caller to record next to its rooted source reference.
+// `*pressed` tells whether a press of the outgoing episode was still pending:
+// no dispatch pass will look at that episode again, so the caller has to
+// deliver it. The lock excludes a press that is only half recorded (see
+// jl_sigint_request_cancellation), so none can fall between the two.
+JL_DLLEXPORT uint64_t jl_set_sigint_source(jl_value_t *src, int *pressed) JL_NOTSAFEPOINT
+{
+    uv_mutex_lock(&sigint_state_lock);
+    *pressed = jl_consume_sigint_pending(sigint_episode_gen);
+    uint64_t gen = ++sigint_episode_gen;
+    jl_sigint_source = src == jl_nothing ? NULL : src;
+    uv_mutex_unlock(&sigint_state_lock);
+    return gen;
 }
 
 JL_DLLEXPORT int jl_peek_sigint_dispatch(void) JL_NOTSAFEPOINT
@@ -704,20 +700,10 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
     // exclude the collector for the walk instead. The mirror load happens
     // inside the exclusion so the loaded object cannot have been swept.
     jl_safepoint_exclude_gc_begin();
-    // Snapshot a consistent (source, generation) pair: seqlock read
-    // against jl_set_sigint_source's bracketed swap.
-    uint64_t gen;
-    jl_cancel_source_t *src;
-    while (1) {
-        gen = jl_atomic_load_acquire(&sigint_episode_gen);
-        if (gen & 1) {
-            jl_cpu_pause();
-            continue;
-        }
-        src = (jl_cancel_source_t*)jl_atomic_load(&jl_sigint_source);
-        if (jl_atomic_load_acquire(&sigint_episode_gen) == gen)
-            break;
-    }
+    // Mark the source and record the press in one step: the episode can end
+    // at any time, and then jl_set_sigint_source must see both or neither.
+    uv_mutex_lock(&sigint_state_lock);
+    jl_cancel_source_t *src = (jl_cancel_source_t*)jl_sigint_source;
     if (src != NULL) {
         // Mark the whole descendant subtree, so the per-thread sends below
         // can identify a governed running task - even one bound to a scoped
@@ -731,6 +717,8 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
         // task's next cancellation point observes the state writes above.
         jl_membarrier();
     }
+    jl_atomic_store_release(&sigint_pending_gen, sigint_episode_gen);
+    uv_mutex_unlock(&sigint_state_lock);
     jl_safepoint_exclude_gc_end();
     // Everything below reads only per-thread state and tasks' strongly-held
     // fields - no weakly-reachable source pointers.
@@ -747,7 +735,6 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
         for (int16_t tid = 0; tid < (int16_t)nthreads; tid++)
             jl_send_cancellation_signal(tid);
     }
-    jl_atomic_store_release(&sigint_pending_gen, gen);
     deliver_sigint_notification();
     return 1;
 }
