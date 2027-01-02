@@ -23,7 +23,7 @@ ARCH_SRCS += win_setjmp
 endif
 endif
 
-HEADERS := $(wildcard *.h) $(wildcard *.inc) $(LIBUV_INC)/uv.h
+HEADERS := $(wildcard *.h) $(wildcard *.inc) $(LIBUV_INC)/uv.h $(SRCDIR)/MurmurHash3.c $(SRCDIR)/../julia_atomics.h
 
 OBJS := $(SRCS:%=$(BUILDDIR)/%.o) $(ARCH_SRCS:%=$(BUILDDIR)/%.o)
 DOBJS := $(SRCS:%=$(BUILDDIR)/%.dbg.obj) $(ARCH_SRCS:%=$(BUILDDIR)/%.dbg.obj)
