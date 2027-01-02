@@ -1183,6 +1183,7 @@ end
           end); edition) == (0, [4,5,6], [4,5,6])
 
     @test JuliaLowering.include_string(test_mod, """@fastmath 1 <= 2 <= 3""")
+    @test JuliaLowering.include_string(test_mod, """@fastmath @new_m(1 + 2) * 3""") == 9
 
     # top-level nospecialize
     @test JuliaLowering.include_string(test_mod, """

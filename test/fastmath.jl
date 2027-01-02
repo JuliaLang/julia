@@ -440,3 +440,72 @@ end
         end
     end
 end
+
+macro fm_quoted(ex)
+    return QuoteNode(ex)
+end
+macro fm_add_max(ex)
+    return quote
+        max = 1.0 # a variable of the macro, not the function
+        max + $(esc(ex))
+    end
+end
+macro fm_nested(ex)
+    return :(@fm_add_max $(esc(ex)) * 2.0)
+end
+macro fm_fastmath(ex)
+    return :(@fastmath @inbounds $(esc(ex)))
+end
+module FastMathPrivateMacro
+macro twice(ex)
+    return :(2 * $(esc(ex)))
+end
+macro fast_twice(ex)
+    return :(@fastmath @twice($(esc(ex))))
+end
+end
+
+@testset "other macros in the argument (#65183)" begin
+    fast(ex) = Base.remove_linenums!(macroexpand(@__MODULE__, :(@fastmath $ex)))
+    y_1, y_2, y_3 = 1.0, 2.0, 3.0
+    @test (@fastmath Base.@nexprs 2 j -> x_j = y_{j + 1} * 4.0) == 12.0
+    @test fast(:(Base.@nexprs 2 j -> x_j = y_{j + 1} * 4.0)) == Base.remove_linenums!(quote
+        x_1 = Base.FastMath.mul_fast(y_2, 4.0)
+        x_2 = Base.FastMath.mul_fast(y_3, 4.0)
+    end)
+    @test (@fastmath @fm_quoted a + sin(b)^2) == :(a + sin(b)^2)
+
+    # only code from the argument is changed
+    @test (@fastmath @fm_add_max y_2 * y_3) == 7.0
+    @test (@fastmath @fm_nested y_2 * y_3) == 13.0
+    ex = fast(:(@fm_nested y_2 * y_3))
+    @test occursin("mul_fast(y_2, y_3)", string(ex))
+    @test !occursin("add_fast", string(ex))
+    @test !occursin("max_fast", string(ex))
+
+    # the argument contains code from the caller of another macro
+    @test (@fm_fastmath @fm_add_max y_2 * y_3) == 7.0
+    @test occursin("mul_fast", string(macroexpand(@__MODULE__, :(@fm_fastmath @fm_add_max a * b))))
+
+    # macros that need a name
+    @test Core.eval(@__MODULE__, :(@fastmath @isdefined max))
+    @test (@fastmath @invokelatest max(1.0, 2.0)) == 2.0
+
+    # `@fastmath` in the result of a macro, with a macro that is not defined here
+    @test (FastMathPrivateMacro.@fast_twice y_2 + y_3) == 10.0
+    @test_throws "`@fm_undefined` not defined" fast(:(@fm_undefined a + b))
+
+    # `@.` and other macros between `@fastmath` and the operators don't disable fast math
+    @test fast(:(@. a + sin(b))) == :(Base.FastMath.add_fast.(a, Base.FastMath.sin_fast.(b)))
+    @test fast(:(Base.@. a + b)) == :(Base.FastMath.add_fast.(a, b))
+    @test occursin("add_fast.(", string(fast(:(@views @. a = b + c[:, 1]))))
+    function sum_simd(a)
+        s = zero(eltype(a))
+        @fastmath @inbounds @simd for i in eachindex(a)
+            s += a[i]
+        end
+        return s
+    end
+    @test sum_simd([1.0, 2.0, 3.0]) == 6.0
+    @test occursin("fadd fast", sprint(code_llvm, sum_simd, (Vector{Float64},)))
+end
