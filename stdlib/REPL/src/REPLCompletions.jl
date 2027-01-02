@@ -734,6 +734,59 @@ function expr_has_error(@nospecialize(e))
     any(expr_has_error, e.args)
 end
 
+# If `stmt` calls a builtin of `Core` on a global, as lowering does to declare and assign one,
+# return the name of the builtin and the global.
+function lowered_global_call(@nospecialize(stmt))
+    isexpr(stmt, :call) && length(stmt.args) >= 3 || return nothing
+    f, mod, name = stmt.args
+    f isa GlobalRef && f.mod === Core && mod isa Module && name isa QuoteNode || return nothing
+    s = name.value
+    s isa Symbol || return nothing
+    return f.name, GlobalRef(mod, s)
+end
+
+# Nothing in `src` is run, so when inference reads a global that `src` assigns, it would find the
+# old value, or none. It would also give up on all calls after the `:latestworld` that follows the
+# declaration of such a global. Replace these globals with slots, whose types inference tracks.
+# Return the slot of each global.
+function replace_assigned_globals!(src::Core.CodeInfo)
+    slots = IdDict{GlobalRef,Core.SlotNumber}()
+    for stmt in src.code
+        f, g = @something lowered_global_call(stmt) continue
+        f === :setglobal! && !haskey(slots, g) || continue
+        push!(src.slotnames, g.name)
+        push!(src.slotflags, 0x00)
+        slots[g] = Core.SlotNumber(length(src.slotnames))
+    end
+    isempty(slots) && return slots
+
+    code = src.code
+    types = IdDict{GlobalRef,Any}() # as declared in `src`
+    for (i, stmt) in pairs(code)
+        # reads
+        if stmt isa GlobalRef
+            code[i] = get(slots, stmt, stmt)
+            continue
+        elseif isexpr(stmt, :(=)) && stmt.args[2] isa GlobalRef
+            stmt.args[2] = get(slots, stmt.args[2], stmt.args[2])
+            continue
+        end
+        # declarations and assignments
+        f, g = @something lowered_global_call(stmt) continue
+        haskey(slots, g) || continue
+        if f === :declare_global
+            length(stmt.args) == 5 && (types[g] = stmt.args[5])
+            code[i] = nothing
+            isexpr(code[i+1], :latestworld) && (code[i+1] = nothing)
+        elseif f === :get_binding_type
+            code[i] = @something get(types, g, nothing) Core.get_binding_type(g.mod, g.name)
+        elseif f === :setglobal!
+            code[i] = Expr(:(=), slots[g], stmt.args[4])
+        end
+    end
+    return slots
+end
+
 # lower `ex` and run type inference on the resulting top-level expression
 function repl_eval_ex(@nospecialize(ex), context_module::Module; limit_aggressive_inference::Bool=false)
     expr_has_error(ex) && return nothing
@@ -754,11 +807,17 @@ function repl_eval_ex(@nospecialize(ex), context_module::Module; limit_aggressiv
     lwr isa Expr || return Const(lwr) # `ex` is literal
     isexpr(lwr, :thunk) || return nothing # lowered to `Expr(:error, ...)` or similar
     src = lwr.args[1]::Core.CodeInfo
+    slots = replace_assigned_globals!(src)
 
     mi = construct_toplevel_mi(src, context_module)
     interp = REPLInterpreter(limit_aggressive_inference)
     result = CC.InferenceResult(mi)
     frame = CC.InferenceState(result, src, #=cache=#:no, interp)
+    vartable = frame.bb_states[1].vartable
+    for (g, slot) in slots
+        value = try_eval_global(g, context_module)
+        value === nothing || (vartable[slot.id] = CC.VarState(value, #=ssadef=#0, #=undef=#false))
+    end
 
     # NOTE Use the fixed world here to make `REPLInterpreter` robust against
     #      potential invalidations of `Core.Compiler` methods.
