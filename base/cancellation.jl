@@ -18,6 +18,7 @@ const CancellationTokenSource = Core.CancellationTokenSource
 
 """
     CancellationToken(src::CancellationTokenSource)
+    CancellationToken()
 
 The observe side of a [`CancellationTokenSource`](@ref): code holding a
 token can be interrupted by - and can query ([`iscancelled`](@ref)) -
@@ -28,10 +29,14 @@ A token takes effect by scoping it over a computation via the
 [`CANCEL_TOKEN`](@ref) scoped value or by explicit token passing.
 Once the associated source is cancelled, the computation's cancellation points (see
 [`@cancel_check`](@ref)) throw a [`CancellationRequest`](@ref).
+
+`CancellationToken()` has no source and is never cancelled, like `CancellationToken.None` in
+.NET. An operation governed by it cannot be cancelled, as with `cancel = nothing`.
 """
 struct CancellationToken
-    source::CancellationTokenSource
+    source::Union{Nothing, CancellationTokenSource}
 end
+CancellationToken() = CancellationToken(nothing)
 
 """
     CancellationRequest
@@ -107,24 +112,26 @@ severity(cr::CancellationRequest) = cr.request
 
 Return `nothing` if the source has not been cancelled, or a
 `CancellationRequest` recording the current (monotonically escalating)
-severity if it has.
+severity if it has. For a token without a source (`CancellationToken()`),
+return `nothing`.
 """
 function cancel_severity(src::CancellationTokenSource)
     st = @atomic :acquire src.state
     st == 0x00 && return nothing
     return CancellationRequest(st)
 end
-cancel_severity(tok::CancellationToken) = cancel_severity(tok.source)
+cancel_severity(tok::CancellationToken) = (s = tok.source; s === nothing ? nothing : cancel_severity(s))
 
 """
     iscancelled(src::CancellationTokenSource)::Bool
     iscancelled(tok::CancellationToken)::Bool
 
 Whether the source has been cancelled (level-triggered: once cancelled, a
-source stays cancelled).
+source stays cancelled). A token without a source (`CancellationToken()`) is
+never cancelled.
 """
 iscancelled(src::CancellationTokenSource) = (@atomic :monotonic src.state) != 0x00
-iscancelled(tok::CancellationToken) = iscancelled(tok.source)
+iscancelled(tok::CancellationToken) = (s = tok.source; s !== nothing && iscancelled(s))
 
 ## Source construction and graph linkage
 
@@ -140,6 +147,8 @@ among them. Sources therefore form a directed acyclic graph; a source
 created under an already-cancelled parent is born cancelled. Linking one
 source under several parents is how an operation respects two independent
 lifetimes at once (say, a request scope and the connection it arrived on).
+A parent without a source (`CancellationToken()`) adds no link, so
+`CancellationTokenSource(CancellationToken())` is a root.
 
 A child source stays linked to its parents for exactly as long as it is
 reachable - a held token, or work governed by it, keeps it alive. Once
@@ -149,12 +158,16 @@ out of the graph; there is no explicit detach operation.
 Use [`CancellationToken`](@ref)`(src)` for the observe view, and
 [`cancel!`](@ref)`(src)` to request cancellation.
 """
-CancellationTokenSource(parent::CancellationToken) =
-    Core._new_cancel_source(parent.source)::CancellationTokenSource
+function CancellationTokenSource(parent::CancellationToken)
+    s = parent.source
+    s === nothing && return CancellationTokenSource()
+    return Core._new_cancel_source(s)::CancellationTokenSource
+end
 function CancellationTokenSource(parent::CancellationToken, rest::CancellationToken...)
-    srcs = CancellationTokenSource[parent.source]
-    for tok in rest
-        any(s -> s === tok.source, srcs) || push!(srcs, tok.source)
+    srcs = CancellationTokenSource[]
+    for tok in (parent, rest...)
+        s = tok.source
+        s === nothing || any(x -> x === s, srcs) || push!(srcs, s)
     end
     return Core._new_cancel_source(srcs...)::CancellationTokenSource
 end
@@ -1050,72 +1063,58 @@ end
 # always describes the current scope (see bound_cancel_default in
 # src/julia_threads.h). Reconstructing the token from the cached source is
 # exact: `CancellationToken` is an immutable wrapper, so the copy is egal to
-# the token in the scope.
-@inline function default_cancel_token()
+# the token in the scope (`CancellationToken()` for a scoped `nothing`).
+@inline function default_cancel_source()
     ct = current_task()
     if getfield(ct, :bound_cancel_default) !== 0x00
-        # the field's declared type (Union{Nothing, CancellationTokenSource})
-        # narrows through the `=== nothing` check without a type-tag load
-        s = @atomic :monotonic ct.bound_cancel_token
-        s === nothing && return nothing
-        return CancellationToken(s)
+        return @atomic :monotonic ct.bound_cancel_token
     end
-    return _default_cancel_token_slow(ct)
+    return _default_cancel_source_slow(ct)
 end
 
-@noinline function _default_cancel_token_slow(ct::Task)
-    tok = nothing
+@noinline function _default_cancel_source_slow(ct::Task)
+    src = nothing
     scope = Core.current_scope()::Union{Scope, Nothing}
     if scope !== nothing
         v = KeyValue.get(scope.values, CANCEL_TOKEN)
         if v !== nothing
             tok = something(v)::Union{Nothing, CancellationToken}
+            tok === nothing || (src = tok.source)
         end
     end
     # Cache the resolution for the current scope. The store is an untagged
     # unsafe point for CancellationLowering, so it cannot break a published
     # reset region's (region, token) coherence: any live region is torn down
     # before the store and re-established at the next cancellation point.
-    @atomic :monotonic ct.bound_cancel_token = tok === nothing ? nothing : tok.source
+    @atomic :monotonic ct.bound_cancel_token = src
     setfield!(ct, :bound_cancel_default, 0x01)
-    return tok
+    return src
 end
 
-@inline function default_cancel_source()
-    tok = default_cancel_token()
-    tok === nothing && return nothing
-    return (tok::CancellationToken).source
-end
+@inline default_cancel_token() = CancellationToken(default_cancel_source())
 
 ## `cancel` keyword-argument plumbing
 
 # The sentinel default for `cancel` keyword arguments: "use the scoped
 # default token". Resolution to a concrete token happens once, at the first
 # potential-block point of an operation, so fast paths never pay for the
-# scope lookup. `cancel = nothing` makes a wait explicitly non-cancellable.
-#
-# N.B.: a resolved token (`Union{Nothing, CancellationToken}`) is passed
-# through *positional* arguments internally: passing the union as a keyword
-# argument builds an abstractly-typed NamedTuple whose kwcall the optimizer
-# cannot devirtualize (which, among other things, breaks `juliac --trim`).
+# scope lookup. `cancel = nothing` makes a wait explicitly non-cancellable,
+# and resolves to `CancellationToken()`, so a resolved token always has the
+# concrete type `CancellationToken` and can be passed on as a keyword argument.
 struct UseDefaultToken end
 const DEFAULT_CANCEL = UseDefaultToken()
 const CancelTokenArg = Union{UseDefaultToken, CancellationToken, Nothing}
-const MaybeToken = Union{Nothing, CancellationToken}
 
 @inline resolve_cancel_token(::UseDefaultToken) = default_cancel_token()
-@inline resolve_cancel_token(tok::Union{CancellationToken, Nothing}) = tok
-
-# The source of a resolved token (`nothing` stays `nothing`).
-cancel_source(tok::CancellationToken) = tok.source
-cancel_source(::Nothing) = nothing
+@inline resolve_cancel_token(tok::CancellationToken) = tok
+@inline resolve_cancel_token(::Nothing) = CancellationToken()
 
 # The entry check of a public API taking a `cancel` keyword argument:
 # resolve the token and throw if it is already cancelled (uniformly
 # level-triggered for the scoped default and explicit tokens alike).
 @inline function check_cancel_arg(cancel::CancelTokenArg)
     tok = resolve_cancel_token(cancel)
-    tok === nothing || checkcancel(tok.source)
+    checkcancel(tok.source)
     return tok
 end
 

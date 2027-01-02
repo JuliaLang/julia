@@ -690,7 +690,7 @@ millisecond.
 function wait_with_timeout(c::GenericCondition; first::Bool=false, timeout::Real=0.0,
                            cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
     tok = Base.check_cancel_arg(cancel)
-    src = Base.cancel_source(tok)
+    src = tok.source
     ct = current_task()
     if timeout > 0.0
         tw = Base.TimeoutWait(timeout)

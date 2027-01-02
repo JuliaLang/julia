@@ -98,7 +98,7 @@ end
 
 # handle marshalling of `Cmd` arguments from Julia to C
 @noinline function _spawn_primitive(file, cmd::Cmd, stdio::SpawnIOs,
-                                    tok::MaybeToken=default_cancel_token())
+                                    tok::CancellationToken=default_cancel_token())
     # Entry cancellation check before the child exists: a spawn under an
     # already-cancelled token must not run the command (its side effects
     # cannot be taken back). `tok` is the *resolved* token of the public
@@ -158,13 +158,13 @@ end
     end
 end
 
-# The `tok::MaybeToken` threaded through the _spawn chain is the resolved
+# The `tok::CancellationToken` threaded through the _spawn chain is the resolved
 # token of the public operation; see _spawn_primitive.
-_spawn(cmds::AbstractCmd, tok::MaybeToken=default_cancel_token()) =
+_spawn(cmds::AbstractCmd, tok::CancellationToken=default_cancel_token()) =
     _spawn(cmds, SpawnIOs(), tok)
 
 function _spawn(cmd::AbstractCmd, stdios::Vector{Redirectable},
-                tok::MaybeToken=default_cancel_token())
+                tok::CancellationToken=default_cancel_token())
     pp = setup_stdios(stdios) do stdios
         return _spawn(cmd, stdios, tok)
     end
@@ -172,13 +172,13 @@ function _spawn(cmd::AbstractCmd, stdios::Vector{Redirectable},
 end
 
 # optimization: we can spawn `Cmd` directly without allocating the ProcessChain
-function _spawn(cmd::Cmd, stdios::SpawnIOs, tok::MaybeToken=default_cancel_token())
+function _spawn(cmd::Cmd, stdios::SpawnIOs, tok::CancellationToken=default_cancel_token())
     isempty(cmd.exec) && throw(ArgumentError("cannot spawn empty command"))
     return _spawn_primitive(cmd.exec[1], cmd, stdios, tok)
 end
 
 # assume that having a ProcessChain means that the stdio are setup
-function _spawn(cmds::AbstractCmd, stdios::SpawnIOs, tok::MaybeToken=default_cancel_token())
+function _spawn(cmds::AbstractCmd, stdios::SpawnIOs, tok::CancellationToken=default_cancel_token())
     return _spawn(cmds, stdios, ProcessChain(), tok)
 end
 
@@ -202,7 +202,7 @@ function _setup_redirect(redirect::CmdRedirect, stdios::SpawnIOs)
     return setup_stdio(handle, redirect.readable)
 end
 
-function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, tok::MaybeToken=default_cancel_token())
+function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, tok::CancellationToken=default_cancel_token())
     fdnum = redirect.stream_no + 1
     io, close_io = _setup_redirect(redirect, stdios)
     try
@@ -213,7 +213,7 @@ function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, tok::MaybeToken=default
     end
 end
 
-function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeToken)
+function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, chain::ProcessChain, tok::CancellationToken)
     fdnum = redirect.stream_no + 1
     io, close_io = _setup_redirect(redirect, stdios)
     try
@@ -224,7 +224,7 @@ function _spawn(redirect::CmdRedirect, stdios::SpawnIOs, chain::ProcessChain, to
     end
 end
 
-function _spawn(cmds::OrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeToken)
+function _spawn(cmds::OrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::CancellationToken)
     in_pipe, out_pipe = link_pipe(false, false)
     try
         stdios_left = _stdio_copy(stdios, 2, out_pipe)
@@ -238,7 +238,7 @@ function _spawn(cmds::OrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeT
     return chain
 end
 
-function _spawn(cmds::ErrOrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeToken)
+function _spawn(cmds::ErrOrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::CancellationToken)
     in_pipe, out_pipe = link_pipe(false, false)
     try
         stdios_left = _stdio_copy(stdios, 3, out_pipe)
@@ -252,13 +252,13 @@ function _spawn(cmds::ErrOrCmds, stdios::SpawnIOs, chain::ProcessChain, tok::May
     return chain
 end
 
-function _spawn(cmds::AndCmds, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeToken)
+function _spawn(cmds::AndCmds, stdios::SpawnIOs, chain::ProcessChain, tok::CancellationToken)
     _spawn(cmds.a, stdios, chain, tok)
     _spawn(cmds.b, stdios, chain, tok)
     return chain
 end
 
-function _spawn(cmd::Cmd, stdios::SpawnIOs, chain::ProcessChain, tok::MaybeToken)
+function _spawn(cmd::Cmd, stdios::SpawnIOs, chain::ProcessChain, tok::CancellationToken)
     isempty(cmd.exec) && throw(ArgumentError("cannot spawn empty command"))
     pp = _spawn_primitive(cmd.exec[1], cmd, stdios, tok)
     push!(chain.processes, pp)

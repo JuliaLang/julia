@@ -492,7 +492,7 @@ typedef struct JL_GC_TRACKED_TYPE _jl_task_t {
     // When nonzero, `bound_cancel_token` holds the cached resolution of the
     // scoped-default CANCEL_TOKEN lookup for the task's current `scope` (the
     // token's source, or `nothing` for "no governing token"), placed there by
-    // the slow path of `Base.default_cancel_token`. Owner-task private (no
+    // the slow path of `Base.default_cancel_source`. Owner-task private (no
     // concurrent reader consults it). Cleared wherever a new scope is
     // installed (codegen/interpreter `:enter` with scope, codegen's inline
     // leave restore) and by a cancellation point that publishes a different

@@ -598,7 +598,7 @@ isopen(pfw::FDWatcher) = !pfw.mask.timedout
 Base.stat(pfw::PollingFileWatcher) = Base.Filesystem.checkstat(@lock pfw.notify pfw.prev_stat)
 
 # n.b. this _wait may return spuriously early with a timedout event
-function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
+function _wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.CancellationToken)
     iolock_begin()
     preserve_handle(fdw)
     lock(fdw.notify)
@@ -641,7 +641,7 @@ function wait(fdw::_FDWatcher; readable=true, writable=true, cancel::Base.Cancel
     tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     return wait(fdw, FDEvent(readable, writable, false, false), tok)
 end
-function wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.MaybeToken)
+function wait(fdw::_FDWatcher, mask::FDEvent, tok::Base.CancellationToken)
     while true
         mask.timedout && return mask
         events = _wait(fdw, mask, tok)
@@ -669,7 +669,7 @@ function wait(socket::RawFD; readable=false, writable=false, cancel::Base.Cancel
     tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
     return wait(socket, FDEvent(readable, writable, false, false), tok)
 end
-function wait(fd::RawFD, mask::FDEvent, tok::Base.MaybeToken=Base.default_cancel_token())
+function wait(fd::RawFD, mask::FDEvent, tok::Base.CancellationToken=Base.default_cancel_token())
     fdw = _FDWatcher(fd, mask)
     try
         return wait(fdw, mask, tok)
@@ -684,7 +684,7 @@ end
         tok = Base.resolve_cancel_token(Base.precheck_cancel_arg(cancel))
         return wait(socket, FDEvent(readable, writable, false, false), tok)
     end
-    function wait(socket::WindowsRawSocket, mask::FDEvent, tok::Base.MaybeToken=Base.default_cancel_token())
+    function wait(socket::WindowsRawSocket, mask::FDEvent, tok::Base.CancellationToken=Base.default_cancel_token())
         fdw = _FDWatcher(socket, mask)
         try
             return wait(fdw, mask, tok)

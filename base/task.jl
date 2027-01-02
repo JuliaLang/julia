@@ -408,7 +408,7 @@ _wait(t::Task; cancel::CancelTokenArg=DEFAULT_CANCEL) =
 # With `cancel_value`, a cancellation of the governing token (at or above
 # `min_severity`) is returned as the `CancellationRequest` instead of being
 # thrown; `nothing` means the task completed.
-function _wait(t::Task, tok::MaybeToken; min_severity::UInt8=0x00,
+function _wait(t::Task, tok::CancellationToken; min_severity::UInt8=0x00,
                cancel_value::Bool=false)
     t === current_task() && throw(ConcurrencyViolationError("deadlock detected: cannot wait on current task"))
     if !istaskdone(t)
@@ -500,7 +500,7 @@ function wait(t::Task; throw=true, cancel::CancelTokenArg=DEFAULT_CANCEL)
     end
     nothing
 end
-@noinline function wait(t::Task, tok::MaybeToken; throw=true)
+@noinline function wait(t::Task, tok::CancellationToken; throw=true)
     # Inlining a blocking call buys nothing; this also keeps the inlineable `fetch(::Task)` small.
     _wait(t, tok)
     if throw && istaskfailed(t)
@@ -627,7 +627,7 @@ IteratorSize(::Type{PendingWaits}) = SizeUnknown()
 end
 
 function _wait_multiple(tasks::Vector{Task}, throwexc::Bool=false, all::Bool=false, failfast::Bool=false,
-                        tok::MaybeToken=default_cancel_token())
+                        tok::CancellationToken=default_cancel_token())
     if (all && !failfast) || length(tasks) <= 1
         exception = false
         # Force everything to finish synchronously for the case of waitall
@@ -675,7 +675,7 @@ function _wait_multiple(tasks::Vector{Task}, throwexc::Bool=false, all::Bool=fal
     # can consume registrations. Keep registrations for pending tasks, and
     # dequeue completed tasks so a late notify cannot wake a later park.
     ct = current_task()
-    src = cancel_source(tok)
+    src = tok.source
     src === nothing || checkcancel(src)
     # when cancellable, slot 1 is left for the source (which takes the first free slot)
     nsrc = src === nothing ? 0 : 1
@@ -796,11 +796,11 @@ end
 
 function sync_end(c::Channel{Any}, src::Union{Nothing, CancellationTokenSource}=nothing)
     local c_ex
-    tok = src === nothing ? nothing : CancellationToken(src)
+    tok = CancellationToken(src)
     while isready(c)
         r = take!(c)
         if isa(r, Task)
-            cancelled = _wait(r, tok; cancel_value=tok !== nothing)
+            cancelled = _wait(r, tok; cancel_value=src !== nothing)
             if cancelled isa CancellationRequest
                 # Our own scope (or an ancestor) was cancelled. The children
                 # run under the same scope's token, so the tree walk already

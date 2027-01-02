@@ -325,11 +325,11 @@ end
 # catching. Value-mode returns follow the normal wake contract (the
 # caller's lock is held), and the registration rides the walk's watcher
 # delivery, so no exception is constructed anywhere on the path.
-function wait(c::GenericCondition, tok::MaybeToken; first::Bool=false,
+function wait(c::GenericCondition, tok::CancellationToken; first::Bool=false,
               min_severity::UInt8=0x00, cancel_value::Bool=false)
     ct = current_task()
     assert_havelock(c)
-    src = cancel_source(tok)
+    src = tok.source
     # Entry check (skipped for throwing teardown re-parks; a value-mode
     # wait checks against its floor). For the throwing flavor, like every
     # throw out of this internal layer, the waiting frame's own lock level

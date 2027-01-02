@@ -103,8 +103,8 @@ getalladdrinfo(host::AbstractString; cancel::Base.CancelTokenArg=Base.DEFAULT_CA
 # lookup, so the request itself doubles as the wait witness; a wait that
 # ends without the completion callback having run `uv_cancel`s the lookup
 # and detaches the request. Caller must hold the iolock.
-_wait_dns_req(req::Ptr{Cvoid}, tok::Base.MaybeToken) =
-    Base._wait_uvreq(Base.cancel_source(tok), req, req, true, nothing)
+_wait_dns_req(req::Ptr{Cvoid}, tok::Base.CancellationToken) =
+    Base._wait_uvreq(tok.source, req, req, true, nothing)
 
 """
     getaddrinfo(host::AbstractString, IPAddr) -> IPAddr

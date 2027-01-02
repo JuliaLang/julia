@@ -1336,9 +1336,9 @@ function read(s::IO, nb::Integer = typemax(Int); cancel::CancelTokenArg=DEFAULT_
 end
 
 function read(s::IO, ::Type{String}; cancel::CancelTokenArg=DEFAULT_CANCEL)
-    # thread the token (or an explicit `nothing` shield) into the inner
-    # read, which does the actual blocking; the sentinel keeps the plain
-    # call, which any user-defined `read` method supports
+    # thread the resolved token into the inner read, which does the actual
+    # blocking; the sentinel keeps the plain call, which any user-defined
+    # `read` method supports
     cancel === DEFAULT_CANCEL && return String(read(s)::Vector{UInt8})
     cancel = check_cancel_arg(cancel)
     return String(read(s; cancel)::Vector{UInt8})
@@ -1351,10 +1351,11 @@ struct EachLine{IOT <: IO}
     stream::IOT
     ondone::Function
     keep::Bool
-    cancel::CancelTokenArg
+    cancel::Union{UseDefaultToken, CancellationToken}
     EachLine(stream::IO=stdin; ondone::Function=()->nothing, keep::Bool=false,
              cancel::CancelTokenArg=DEFAULT_CANCEL) =
-        new{typeof(stream)}(stream, ondone, keep, cancel)
+        new{typeof(stream)}(stream, ondone, keep,
+                            cancel === nothing ? CancellationToken() : cancel)
 end
 
 """

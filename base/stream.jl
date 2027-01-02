@@ -401,7 +401,7 @@ function check_open(x::Union{LibuvStream, LibuvServer})
     end
 end
 
-function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_token())
+function wait_readnb(x::LibuvStream, nb::Int, tok::CancellationToken=default_cancel_token())
     # fast path before iolock acquire
     bytesavailable(x.buffer) >= nb && return
     open = isopen(x) && x.status != StatusEOF # must precede readerror check
@@ -737,7 +737,7 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
         return
     end
     tok = resolve_cancel_token(cancel)
-    src = cancel_source(tok)
+    src = tok.source
     # entry check: throw before issuing the shutdown request
     _iolocked_checkcancel(src)
     req = Libc.malloc(_sizeof_uv_shutdown)
@@ -776,7 +776,7 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     nothing
 end
 
-function wait_close(x::Union{LibuvStream, LibuvServer}, tok::MaybeToken=nothing)
+function wait_close(x::Union{LibuvStream, LibuvServer}, tok::CancellationToken=CancellationToken())
     preserve_handle(x)
     lock(x.cond)
     locked = true
@@ -1390,9 +1390,9 @@ uv_write(s::LibuvStream, p::Vector{UInt8}, cancel::CancelTokenArg=DEFAULT_CANCEL
 # point. The caller must have acquired the iolock, which is released before
 # returning.
 function _uv_write_wait(s::LibuvStream, p::Ptr{UInt8}, n::UInt,
-                        tok::MaybeToken, @nospecialize(owner), partial::Bool,
+                        tok::CancellationToken, @nospecialize(owner), partial::Bool,
                         chunk::UInt=MAX_OS_WRITE)
-    src = cancel_source(tok)
+    src = tok.source
     # entry check: throw before handing anything to libuv
     _iolocked_checkcancel(src)
     local uvw, lastn, others
@@ -1643,11 +1643,7 @@ end
 function _uv_write_owned(s::LibuvStream, p::Ptr{UInt8}, n::UInt, cancel::CancelTokenArg,
                          @nospecialize(owner), partial::Bool)
     tok = resolve_cancel_token(cancel)
-    # branch on the token explicitly: a Union-typed `tok` alongside the
-    # deliberately unspecialized `owner` leaves the callee unresolvable
-    # for trimmed builds
-    nb = tok === nothing ? _uv_write_wait(s, p, n, nothing, owner, partial) :
-                           _uv_write_wait(s, p, n, tok, owner, partial)
+    nb = _uv_write_wait(s, p, n, tok, owner, partial)
     # With `partial` set, nb < n means the wait was cancelled: the write
     # reports the count of accepted bytes (like a short write) and the
     # cancellation itself is delivered at the caller's next cancellation
@@ -1794,8 +1790,7 @@ function _unsafe_write_owned(s::LibuvStream, p::Ptr{UInt8}, n::UInt, cancel::Can
             # next iteration's entry check deliver (level-triggered)
             _requeue_unwritten!(s, arr, nb)
             if !partial
-                tok = resolve_cancel_token(cancel)
-                tok === nothing || checkcancel(tok.source)
+                checkcancel(resolve_cancel_token(cancel))
             end
         end
     end
@@ -1837,8 +1832,7 @@ function flush(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
                 # drop it - it stays buffered for a later flush - then
                 # deliver the cancellation
                 _requeue_unwritten!(s, arr, nb)
-                tok = resolve_cancel_token(cancel)
-                tok === nothing || checkcancel(tok.source)
+                checkcancel(resolve_cancel_token(cancel))
             end
             return
         end
@@ -2291,7 +2285,7 @@ bytesavailable(s::BufferStream) = bytesavailable(s.buffer)
 isreadable(s::BufferStream) = (isopen(s) || bytesavailable(s) > 0) && s.buffer.readable
 iswritable(s::BufferStream) = isopen(s) && s.buffer.writable
 
-function wait_readnb(s::BufferStream, nb::Int, tok::MaybeToken=default_cancel_token())
+function wait_readnb(s::BufferStream, nb::Int, tok::CancellationToken=default_cancel_token())
     lock(s.cond)
     locked = true
     try
@@ -2369,7 +2363,7 @@ function readuntil(s::BufferStream, c::UInt8; keep::Bool=false, cancel::CancelTo
     return bytes
 end
 
-function wait_close(s::BufferStream, tok::MaybeToken=default_cancel_token())
+function wait_close(s::BufferStream, tok::CancellationToken=default_cancel_token())
     lock(s.cond)
     locked = true
     try
