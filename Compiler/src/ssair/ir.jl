@@ -1515,7 +1515,10 @@ scan the compacted prefix when `to == active_bb`. `from` and `to` are non-rename
 function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from::Int, to::Int)
     # Note: We recursively kill as many edges as are obviously dead.
     (; bb_rename_pred, bb_rename_succ, result_bbs, domtree, domtree_cache) = compact.cfg_transform
-    preds = result_bbs[bb_rename_succ[to]].preds
+    # If a dead block leads back to itself, the recursion has already killed its other edges, too
+    bb_rename_pred[from] < 0 && return nothing
+    to_bb = result_bbs[bb_rename_succ[to]]
+    preds = to_bb.preds
     succs = result_bbs[bb_rename_pred[from]].succs
     deleteat!(preds, findfirst(x::Int->x==bb_rename_pred[from], preds)::Int)
     deleteat!(succs, findfirst(x::Int->x==bb_rename_succ[to], succs)::Int)
@@ -1525,7 +1528,7 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
     end
     # Check if the block is now dead
     if length(preds) == 0 || (domtree !== nothing && bb_unreachable(domtree, bb_rename_succ[to]))
-        to_succs = result_bbs[bb_rename_succ[to]].succs
+        to_succs = to_bb.succs
         for succ in copy(to_succs)
             new_succ = findfirst(x::Int->x==succ, bb_rename_pred)
             new_succ === nothing && continue
@@ -1535,39 +1538,35 @@ function kill_edge_terminator!(compact::IncrementalCompact, active_bb::Int, from
         empty!(to_succs)
         if to < active_bb
             # Kill all statements in the block
-            stmts = result_bbs[bb_rename_succ[to]].stmts
+            stmts = to_bb.stmts
             for stmt in stmts
-                compact.result[stmt][:stmt] = nothing
+                compact[SSAValue(stmt)] = nothing
             end
             compact.result[last(stmts)][:stmt] = ReturnNode()
-        else
-            # Tell compaction to not schedule this block. A value of -2 here
-            # indicates that the block is not to be scheduled, but there should
-            # still be an (unreachable) BB inserted into the final IR to avoid
-            # disturbing the BB numbering.
-            bb_rename_succ[to] = -2
+            compact.result[last(stmts)][:type] = Union{} # with another type, DCE could delete it
         end
+        # Tell compaction to not schedule this block, if it hasn't been compacted yet, and to
+        # drop the values that a `PhiCNode` takes from it (when folding branches,
+        # `bb_rename_pred` is the same vector). A value of -2 here
+        # indicates that the block is not to be scheduled, but there should
+        # still be an (unreachable) BB inserted into the final IR to avoid
+        # disturbing the BB numbering.
+        bb_rename_succ[to] = -2
     else
         # Remove this edge from all phi nodes in `to` block
         # NOTE: It is possible for `to` to contain only `nothing` statements,
         #       so we must be careful to stop at its last statement
         if to <= active_bb
-            bb = result_bbs[bb_rename_succ[to]]
-            stmts = compacted_stmt_range(compact, bb, active_bb, to)
-            idx = first(stmts)
-            while idx <= last(stmts)
+            for idx in compacted_stmt_range(compact, to_bb, active_bb, to)
                 stmt = compact.result[idx][:stmt]
-                if stmt === nothing
-                    idx += 1
-                    continue
-                end
-                isa(stmt, PhiNode) || break
+                is_valid_phiblock_stmt(stmt) || break
+                isa(stmt, PhiNode) || continue
                 i = findfirst(x::Int32->x==bb_rename_pred[from], stmt.edges)
                 if i !== nothing
+                    isassigned(stmt.values, i) && kill_current_use!(compact, stmt.values[i])
                     deleteat!(stmt.edges, i)
                     deleteat!(stmt.values, i)
                 end
-                idx += 1
             end
         else
             stmts = compact.ir.cfg.blocks[to].stmts
@@ -1822,7 +1821,7 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             values = Any[]
             for value in stmt.values
                 if isa(value, SSAValue)
-                    blk = block_for_inst(compact.ir.cfg, value.id)
+                    blk = block_for_inst(compact.ir, value.id)
                     if bb_rename_pred[blk] < 0
                         continue
                     end
