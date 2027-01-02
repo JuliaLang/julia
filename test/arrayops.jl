@@ -833,6 +833,12 @@ end
     @test p[1,1]==a[2,2] && p[1,2]==a[3,2]
     @test p[2,1]==a[2,3] && p[2,2]==a[3,3]
 
+    # Offset axes on a strided view must map to positions in the dense result (#64222).
+    a = reshape(collect(1:12), 4, 3)
+    rows = Base.IdentityUnitRange(2:3)
+    @test permutedims(view(a, rows, :)) == [2 3; 6 7; 10 11]
+    @test permutedims(view(a, rows, 2), (1,)) == [6, 7]
+
     # of a non-strided subarray
     a = reshape(1:60, 3, 4, 5)
     s = view(a,:,[1,2,4],[1,5])
