@@ -651,6 +651,7 @@ end
 
 function __init__()
     # Base library init
+    init_task_lock(roottask)
     global _atexit_hooks_finished = false
     Filesystem.__postinit__()
     reinit_stdio()
