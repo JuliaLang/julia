@@ -160,6 +160,8 @@ Standard library changes
   commands without pipes or redirections through `$SHELL -c` on systems other than Windows. It no
   longer reads the `JULIA_SHELL` environment variable. The new `export NAME=value` and `unset NAME`
   commands in shell mode set and remove environment variables for later commands ([#20401]).
+* Tab completion of keys after `x[` now works for any type with a `haskey` method, such as `NamedTuple`
+  and `RegexMatch`, not only `AbstractDict` ([#63457]).
 
 #### SharedArrays
 
