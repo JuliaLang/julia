@@ -1409,6 +1409,12 @@ end
             @test any(f -> (f & INBOUNDS) != 0, flags)  # inside @inbounds
             @test any(f -> (f & INBOUNDS) == 0, flags)  # outside
         end
+        # A typed comprehension marks its store, but not the user's expressions
+        let ci = find_method_ci(jlower_e("function f(A, I); Int[A[i] for i in I]; end"))
+            marked = [st.args[1].name for (st, flag) in zip(ci.code, ci.ssaflags)
+                      if (flag & INBOUNDS) != 0 && Meta.isexpr(st, :call)]
+            @test marked == [:push!, :setindex!]
+        end
     end
 
     @testset "inline" begin
