@@ -100,6 +100,38 @@ end
     end
 end
 
+# LLVM replaces this loop by a scalable vector loop, with a pass that AArch64 adds to the
+# pipeline and that does not preserve MemorySSA. The host may lack SVE, and the JIT and the
+# first target of an image are limited to its features, so compile a package for a second target.
+@testset "vectorized byte comparison with SVE" begin
+    if Sys.islinux() && Sys.ARCH === :aarch64 && !coverage && Base.JLOptions().use_pkgimages == 1
+        mktempdir() do dir
+            write(joinpath(dir, "SVEMismatch.jl"), """
+                module SVEMismatch
+                function mismatch(a::Ptr{UInt8}, b::Ptr{UInt8}, i::UInt32, n::UInt32)
+                    while true
+                        i += UInt32(1)
+                        i == n && break
+                        unsafe_load(a + i) == unsafe_load(b + i) || break
+                    end
+                    return i
+                end
+                precompile(mismatch, (Ptr{UInt8}, Ptr{UInt8}, UInt32, UInt32))
+                end
+                """)
+            script = """Base.compilecache(Base.PkgId("SVEMismatch"))"""
+            cmd = addenv(`$(Base.julia_cmd()) -O2 --startup-file=no -e $script`,
+                         "JULIA_LOAD_PATH" => dir, "JULIA_DEPOT_PATH" => joinpath(dir, "depot"),
+                         "JULIA_CPU_TARGET" => "native;native,+sve,clone_all",
+                         "JULIA_LLVM_ARGS" => "--print-after=loop-idiom-vectorize --print-module-scope",
+                         "JULIA_OBJCACHE" => "0")
+            err = IOBuffer()
+            @test success(pipeline(cmd; stderr=err))
+            @test occursin("<vscale x 16 x i8>", String(take!(err)))
+        end
+    end
+end
+
 if !is_debug_build && opt_level > 0
     # Make sure getptls call is removed at IR level with optimization on
     @test !occursin(" call ", strip_debug_calls(get_llvm(identity, Tuple{String})))

@@ -481,14 +481,21 @@ static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB
                 LPM.addPass(AfterLICMMarkerPass());
                 LPM.addPass(SimpleLoopUnswitchPass(/*NonTrivial*/true, true));
             }
-            invokeLateLoopOptimizationCallbacks(LPM, PB, O);
-            //We don't know if the loop callbacks support MSSA
             FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */true));
         }
-        if (getSpeedupLevel(O) >= 2) {
+        {
+            LoopPassManager LPM;
+            invokeLateLoopOptimizationCallbacks(LPM, PB, O);
             // Fully unroll small constant-trip loops before IRCE splits them into
             // pre/main/post loops with unknown trip counts (#62798)
-            FPM.addPass(createFunctionToLoopPassAdaptor(LoopFullUnrollPass()));
+            if (getSpeedupLevel(O) >= 2)
+                LPM.addPass(LoopFullUnrollPass());
+            // The callbacks may not preserve MSSA: LoopIdiomVectorize, which LLVM adds on
+            // AArch64 and RISC-V, does not
+            if (!LPM.isEmpty())
+                FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA = */false));
+        }
+        if (getSpeedupLevel(O) >= 2) {
             // Forward stores into the loads LICM just hoisted (the sizes of an array
             // allocated before the loop), so IndVarSimplify sees the loop bound and a
             // bounds check as the same value; GVN only runs after it. MemorySSA is built
