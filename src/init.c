@@ -76,10 +76,13 @@ void jl_init_stack_limits(int ismaster, void **stack_lo, void **stack_hi)
         pthread_getattr_np(pthread_self(), &attr);
 #endif
         void *stackaddr;
-        size_t stacksize;
+        size_t stacksize, guardsize;
         pthread_attr_getstack(&attr, &stackaddr, &stacksize);
+        pthread_attr_getguardsize(&attr, &guardsize);
         pthread_attr_destroy(&attr);
-        *stack_lo = stackaddr;
+        // The guard pages are below `stackaddr` (since glibc 2.27). Include them, as
+        // for the stacks of tasks: an access to them is a stack overflow.
+        *stack_lo = (char*)stackaddr - guardsize;
         *stack_hi = (char*)stackaddr + stacksize;
         return;
 #  elif defined(_OS_DARWIN_)
