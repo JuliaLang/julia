@@ -708,6 +708,98 @@ let keep = JuliaLowering.include_string(test_mod, """
     @test keep == Set{Base.PkgId}()
 end
 
+# With the flisp lowering, closures share a variable that is assigned again by the next
+# iteration of a loop, or after jumping back (issue #37690)
+@testset "(AI) flisp: variables assigned in a loop: $code" for (is_boxed, results, code) in [
+        (true, [3, 3, 3], """
+            let x, fs = []
+                for i in 1:3
+                    x = i
+                    push!(fs, ()->x)
+                end
+                fs
+            end""")
+        (true, [3, 3, 3], """
+            function f(x, fs=[])
+                for i in 1:3
+                    x = i
+                    push!(fs, ()->x)
+                    i == 2 && continue
+                end
+                fs
+            end
+            f(0)""")
+        (true, [2], """
+            let x, fs = []
+                for i in 1:2
+                    try
+                        x = i
+                        i == 2 && error()
+                        push!(fs, ()->x)
+                    catch
+                    end
+                end
+                fs
+            end""")
+        (true, [3, 3, 3], """
+            function f(i, fs=[])
+                @label again
+                x = (i += 1)
+                push!(fs, ()->x)
+                i < 3 && @goto again
+                fs
+            end
+            f(0)""")
+        # The label is in a loop, but not the assignment
+        (true, [2, 2], """
+            function f(i, fs=[])
+                local x
+                for _ in 1:1
+                    @label again
+                end
+                x = (i += 1)
+                push!(fs, ()->x)
+                i < 2 && @goto again
+                fs
+            end
+            f(0)""")
+        # Each iteration has its own variable
+        (false, [1, 2, 3], """
+            let fs = []
+                for i in 1:3
+                    x = i
+                    push!(fs, ()->x)
+                end
+                fs
+            end""")
+        (false, [1, 2, 3], """
+            function f(i, fs=[])
+                @label again
+                let x = (i += 1)
+                    push!(fs, ()->x)
+                end
+                i < 3 && @goto again
+                fs
+            end
+            f(0)""")
+        # Nothing jumps back to before the assignment
+        (false, [3], """
+            function f(i, fs=[])
+                @label again
+                (i += 1) < 3 && @goto again
+                x = i
+                push!(fs, ()->x)
+                i < 3 && @goto done
+                @label done
+                fs
+            end
+            f(0)""")
+    ]
+    closures = fl_eval(@newmod(), code)
+    @test all(f -> (f.x isa Core.Box) == is_boxed, closures)
+    @test [f() for f in closures] == results
+end
+
 # Function where arguments are captured into closure and assigned (boxed)
 @test JuliaLowering.include_string(test_mod, """
 begin
