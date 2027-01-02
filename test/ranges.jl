@@ -2740,6 +2740,22 @@ end
     @test reverse(reverse(1.0:0.0)) === 1.0:0.0
 end
 
+@testset "empty StepRange{Bool}" begin
+    for start in (false, true), stop in (false, true), step in (-2, -1, 1, 2, Int8(-1), true)
+        r = @inferred StepRange(start, step, stop)
+        ints = Int(start):Int(step):Int(stop)
+        @test isempty(r) == isempty(ints)
+        @test length(r) == length(ints)
+        @test collect(r)::Vector{Bool} == collect(ints)
+        @test StepRange{Bool,typeof(step)}(ints) === r
+    end
+    @test (3:2)[StepRange(false, -1, true)] == Int[]
+    # only the start is a `Bool`
+    for start in (false, true), stop in (-5, 5), step in (-1, 1)
+        @test collect(StepRange{Integer,Int}(start, step, stop)) == Int(start):step:stop
+    end
+end
+
 @testset "issue #64408: empty ranges with non-IEEEFloat types" begin
     for r in (BigFloat(1):BigFloat(-1), BigFloat(1):BigFloat(1):BigFloat(-1),
               BigFloat(-1):BigFloat(-1):BigFloat(1),
