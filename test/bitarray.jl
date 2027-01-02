@@ -296,6 +296,13 @@ timesofar("utils")
         @test_throws DimensionMismatch BitVector((iszero(i%4) for i in 1:n1, j in 1:n2))
         @test_throws DimensionMismatch BitMatrix((isodd(i) for i in 1:3))
 
+        # iterators that return more elements than their length: here a vector that grows (#28763)
+        for n in (1, 10, 64, 4095, 4096, 4097, 8192)
+            v = collect(1:n)
+            @test BitArray(isodd(i) for i in v) == isodd.(v)
+            @test_throws ArgumentError BitArray((i == n && push!(v, n + 1); isodd(i)) for i in v)
+        end
+
         # iterators that are not generators, and iterators longer than the internal bit cache
         for itr in (Iterators.take(Iterators.cycle([true, false, false]), 10_000),
                     (isodd(i) for i in 1:10_000),
