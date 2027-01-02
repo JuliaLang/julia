@@ -2946,6 +2946,31 @@ end
     @test test_length(SR(Int64(1), 1, Int64(0)), Int64(0))
 end
 
+@testset "StepRange with an unsigned step, or one wider than the elements" begin
+    ends = Int8[-128, -100, -1, 0, 1, 99, 100, 127]
+    for step in (0x01, 0x64, 0xc8, 0xff, UInt(1), UInt(200), 300, -300, big(300), -300//1),
+            start in ends, stop in ends
+        r = StepRange(start, step, stop)
+        s = Int(start):Int(step):Int(stop)
+        @test r isa StepRange{Int8,typeof(step)}
+        @test (first(r), last(r), length(r)) == (first(s), last(s), length(s))
+    end
+    for T in (Int, Int128)
+        U = unsigned(T)
+        @test last(StepRange(T(0), U(1), T(-5))) === T(-1)
+        @test last(StepRange(typemin(T), typemax(U), typemax(T))) === typemax(T)
+        @test last(StepRange(typemin(T), typemax(U), typemax(T) - T(1))) === typemin(T)
+    end
+    r = StepRange(0, UInt(1), -1)
+    @test StepRange{Int,UInt}(0:1:-1) === r
+    @test promote(0:1:-1, StepRange(1, UInt(1), 3)) === (r, StepRange(1, UInt(1), 3))
+    # `start` and `stop` of different types
+    for (start, step, stop) in ((Int8(-128), Int8(1), -1000), (0, UInt(1), Int8(-5)),
+                                (-5, -1, UInt(3)), (0x00, 1, Int8(-5)), (1000, 1, Int8(-5)))
+        @test isempty(StepRange{Integer,typeof(step)}(start, step, stop))
+    end
+end
+
 @testset "LinRange eltype for element types that wrap integers" begin
     struct RealWrapper{T <: Real} <: Real
         x :: T
