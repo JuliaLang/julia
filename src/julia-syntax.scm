@@ -4629,7 +4629,7 @@ f(x) = yt(x)
                         (alldefs (expr-find-all
                                   (lambda (ex) (and (length> ex 2) (eq? (car ex) 'method)
                                                     (not (eq? ex e))
-                                                    (eq? (method-expr-name ex) name)))
+                                                    (eq? (cadr ex) name)))
                                   (lam:body lam)
                                   identity
                                   (lambda (x) (and (pair? x) (not (eq? (car x) 'lambda)))))))
