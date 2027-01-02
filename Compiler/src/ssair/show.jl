@@ -1223,10 +1223,15 @@ function Base.show(io::IO, mi_info::Timings.InferenceFrameInfo)
             show_tuple_as_call(io, def.name, mi.specTypes; argnames, qualified=true)
         end
     else
-        di = mi.cache.debuginfo
-        file, line = debuginfo_firstline(di)
-        file = string(file)
-        line = isempty(file) || line < 0 ? "<unknown>" : "$file:$line"
+        line = "<unknown>"
+        if isdefined(mi, :cache)
+            ci = mi.cache
+            # `ci.debuginfo` isn't set if `ci` holds the lowered code, which has its own
+            di = ci.owner === :uninferred ? ci.inferred.debuginfo : ci.debuginfo
+            file, firstline = debuginfo_firstline(di)
+            file = string(file)
+            isempty(file) || firstline < 0 || (line = "$file:$firstline")
+        end
         print(io, "Toplevel InferenceFrameInfo thunk from ", def, " starting at ", line)
     end
 end
