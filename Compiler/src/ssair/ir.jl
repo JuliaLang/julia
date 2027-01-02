@@ -1584,6 +1584,20 @@ struct Refined
     Refined(@nospecialize(val)) = new(val)
 end
 
+"""
+    quoted(x)
+
+Return `x` made safe for inserting as a constant into IR. Besides the AST and IR nodes
+that `Base.quoted` wraps, this wraps the markers that the optimizer itself puts in the
+place of a value while it transforms IR. Otherwise a constant of one of these types in
+the user's code would be taken for such a marker.
+"""
+function quoted(@nospecialize(x))
+    if isa(x, Union{OldSSAValue, NewSSAValue, Refined, OOBToken, UndefToken, SkipToken})
+        return QuoteNode(x)
+    end
+    return Base.quoted(x)
+end
 
 # Whether `gr` names a primordial constant: a constant binding of `Core` or `Core.Intrinsics`
 # (a builtin, intrinsic, or core type) covering world age 1. The runtime keeps these immutable,

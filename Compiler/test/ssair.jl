@@ -1113,6 +1113,33 @@ end
     end
 end
 
+# Constants of the types that the optimizer uses as markers in the IR
+struct MarkerBox
+    x::Any
+end
+const marker_boxes = map(MarkerBox, (Compiler.OldSSAValue(1), NewSSAValue(1), NewSSAValue(-1),
+    Compiler.Refined(1), Compiler.OOB_TOKEN, Compiler.UNDEF_TOKEN, Compiler.SKIP_TOKEN))
+folded_marker(::Val{i}, x) where i = (s = string(x); (s, Ref{Any}(marker_boxes[i].x)))
+@inline marker_or_arg(::Val{i}, b, s) where i = (t = b ? marker_boxes[i] : MarkerBox(s); t.x)
+lifted_marker(v::Val, b, x) = marker_or_arg(v, b, string(x))
+function optimized_closure(@nospecialize(f), @nospecialize(tt))
+    ir = only(Base.code_ircode(f, tt))[1]
+    ir.argtypes[1] = Tuple{}
+    return Core.OpaqueClosure(ir)
+end
+@testset "constant $(marker_boxes[i].x)" for i in eachindex(marker_boxes)
+    marker = marker_boxes[i].x
+    let oc = optimized_closure(folded_marker, (Val{i}, Int))
+        s, ref = oc(Val(i), 10)
+        @test s == "10"
+        @test ref[] === marker
+    end
+    let oc = optimized_closure(lifted_marker, (Val{i}, Bool, Int))
+        @test oc(Val(i), true, 10) === marker
+        @test oc(Val(i), false, 10) == "10"
+    end
+end
+
 # Test that things don't break if one branch of the frontend PhiNode becomes unreachable
 const global_error_switch_const1::Bool = false
 function gen_unreachable_phinode_edge1(world::UInt, source, args...)
