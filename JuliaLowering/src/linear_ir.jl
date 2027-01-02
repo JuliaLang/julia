@@ -70,7 +70,8 @@ mutable struct LinearIRContext <: AbstractLoweringContext
     const argmap::Dict{IdTag, IdTag}
     const rettype_ssa::Base.RefValue{Union{Nothing,SyntaxTree}}
     const break_targets::Dict{NameKey, JumpTarget}
-    const break_label_stack::Vector{NameKey}  # tracks nesting order of symbolicblock labels
+    # tracks nesting order of symbolicblock labels, and whether each belongs to a loop
+    const break_label_stack::Vector{Tuple{NameKey, Bool}}
     const handler_token_stack::Vector{SyntaxTree}
     const catch_token_stack::Vector{SyntaxTree}
     const finally_handlers::Vector{FinallyHandler}
@@ -91,7 +92,7 @@ function LinearIRContext(ctx, is_toplevel_thunk, lambda_bindings)
     LinearIRContext(SyntaxList(), ctx.bindings, Ref(0),
                     is_toplevel_thunk, lambda_bindings, Dict{IdTag,IdTag}(),
                     Ref{Union{Nothing,SyntaxTree}}(nothing),
-                    Dict{NameKey,JumpTarget}(), NameKey[],
+                    Dict{NameKey,JumpTarget}(), Tuple{NameKey, Bool}[],
                     SyntaxList(), SyntaxList(),
                     Vector{FinallyHandler}(), Dict{NameKey,JumpTarget}(),
                     Vector{JumpOrigin}(), Set{NameKey}(), Dict{Symbol, Any}(), ctx.mod)
@@ -305,7 +306,7 @@ function emit_break(ctx, ex)
     # If targeting loop-exit, check for intervening named @label blocks
     if nk.name == "loop-exit"
         for i in lastindex(ctx.break_label_stack):-1:1
-            lbl = ctx.break_label_stack[i].name
+            lbl = ctx.break_label_stack[i][1].name
             lbl == "loop-exit" && break
             if lbl != "loop-cont" && !contains(lbl, '#')
                 throw(LoweringError(ex,
@@ -313,12 +314,14 @@ function emit_break(ctx, ex)
             end
         end
     end
-    # If targeting loop-cont, check for intervening loop-exit (@label block)
+    # If targeting loop-cont, check for intervening anonymous @label blocks.  The
+    # loop-exit of a loop is fine: we are in its iterator or condition, where
+    # `continue` belongs to the outer loop.
     if nk.name == "loop-cont"
         for i in lastindex(ctx.break_label_stack):-1:1
-            lbl = ctx.break_label_stack[i].name
-            lbl == "loop-cont" && break
-            if lbl == "loop-exit"
+            (key, is_loop) = ctx.break_label_stack[i]
+            key.name == "loop-cont" && break
+            if key.name == "loop-exit" && !is_loop
                 throw(LoweringError(ex, "`continue` inside an anonymous `@label` block is not allowed"))
             end
         end
@@ -821,7 +824,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         result_var = need_value ? new_local_binding(ctx, ex, "") : nothing
         outer_target = get(ctx.break_targets, nk, nothing)
         ctx.break_targets[nk] = JumpTarget(end_label, ctx, result_var)
-        push!(ctx.break_label_stack, nk)
+        push!(ctx.break_label_stack, (nk, numchildren(ex) == 3))
         body_val = compile(ctx, ex[2], need_value, false)
         pop!(ctx.break_label_stack)
         if !isnothing(result_var) && !isnothing(body_val)

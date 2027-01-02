@@ -271,6 +271,61 @@ let
 end
 """) == [(1,1), (2,1), (3,1)]
 
+# `continue` in the iterator or condition of an inner loop belongs to the outer loop
+@testset "continue in inner loop head" for run in (jl_eval, fl_eval)
+    @test run(test_mod, """
+    let a = []
+        for i = 1:3
+            for j = (i == 2 ? continue : 1:2)
+                push!(a, (i, j))
+            end
+        end
+        a
+    end
+    """) == [(1, 1), (1, 2), (3, 1), (3, 2)]
+
+    @test run(test_mod, """
+    let a = []
+        for i = 1:3
+            for j = 1:2, k = (i == 2 ? continue : j:2)
+                push!(a, (i, j, k))
+            end
+        end
+        a
+    end
+    """) == [(1, 1, 1), (1, 1, 2), (1, 2, 2), (3, 1, 1), (3, 1, 2), (3, 2, 2)]
+
+    @test run(test_mod, """
+    let a = []
+        for i = 1:3
+            while (i == 2 && continue; true)
+                push!(a, i)
+                break
+            end
+        end
+        a
+    end
+    """) == [1, 3]
+
+    # but not in an anonymous `@label` block, neither around the inner loop nor in its head
+    for code in ("""
+        for i = 1:3
+            @label begin
+                while (i == 2 && continue; true)
+                    break
+                end
+            end
+        end
+        """, """
+        for i = 1:3
+            for j = (@label begin; i == 2 && continue; 1:2; end)
+            end
+        end
+        """)
+        @test_throws "`continue` inside an anonymous `@label` block is not allowed" run(test_mod, code)
+    end
+end
+
 # An unlabeled break exits an anonymous `@label` block
 @test JuliaLowering.include_string(test_mod, """
 @label begin

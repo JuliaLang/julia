@@ -2209,7 +2209,7 @@ function expand_for(ctx, ex)
         ]
     end
 
-    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop]
+    @ast ctx ex [:symbolicblock loop_exit_label(ex) loop "loop"::symbol]
 end
 
 #-------------------------------------------------------------------------------
@@ -4667,6 +4667,7 @@ function expand_forms_2(ctx::DesugaringContext, ex::SyntaxTree, docs=nothing)
                     ]
                 ]
             ]
+            "loop"::symbol
         ]
     elseif k == :inert || k == :syntaxinert || k == :foreignsymbol
         ex
