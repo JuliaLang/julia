@@ -24,7 +24,7 @@ CLANG_TRIPLETS=$(filter %-darwin %-freebsd,$(TRIPLETS))
 NON_CLANG_TRIPLETS=$(filter-out %-darwin %-freebsd,$(TRIPLETS))
 
 # These are the projects currently using BinaryBuilder; both GCC-expanded and non-GCC-expanded:
-BB_PROJECTS=openssl libssh2 nghttp2 mpfr curl libgit2 pcre libuv unwind llvmunwind dsfmt objconv p7zip zlib zstd libpicosat libsuitesparse blastrampoline libtracyclient mmtk_julia compilerrt mimalloc framehopunwind
+BB_PROJECTS=openssl libssh2 nghttp2 mpfr curl libgit2 pcre libuv unwind llvmunwind dsfmt objconv p7zip zlib zstd libpicosat libsuitesparse blastrampoline libtracyclient compilerrt mimalloc framehopunwind
 BB_GCC_EXPANDED_PROJECTS=openblas csl
 BB_CXX_EXPANDED_PROJECTS=gmp llvm clang llvm-tools lld
 # These are non-BB source-only deps
@@ -104,7 +104,7 @@ $(foreach triplet,$(CLANG_TRIPLETS),$(eval $(call checksum_dep,llvm-tools,$(trip
 
 # External stdlibs
 checksum-stdlibs:
-	-+$(MAKE) $(QUIET_MAKE) -C "$(JULIAHOME)/stdlib" $(SKIP_FC_CHECK) checksumall
+	-+$(MAKE) $(QUIET_MAKE) -C "$(JULIAHOME)/stdlib" $(SKIP_FC_CHECK) DEPS_GIT=0 checksumall
 all: checksum-stdlibs
 .PHONY: checksum-stdlibs
 
@@ -130,11 +130,11 @@ pack-checksum-suitesparse: | checksum-libsuitesparse
 .PHONY: checksum-suitesparse suitesparse
 checksum-suitesparse: checksum-libsuitesparse
 suitesparse: libsuitesparse
-# This is a bit tricky: we want llvmunwind, framehopunwind, clang, and lld to be separate from unwind and llvm,
-# so we add a rule to process those first
+# This is a bit tricky: we want llvmunwind, framehopunwind, clang, lld, and compilerrt to be separate from
+# unwind and llvm, so we add a rule to process those first
 pack-checksum-llvm pack-checksum-unwind: | pack-checksum-llvmunwind
 pack-checksum-unwind: | pack-checksum-framehopunwind
-pack-checksum-llvm: | pack-checksum-clang pack-checksum-lld
+pack-checksum-llvm: | pack-checksum-clang pack-checksum-lld pack-checksum-compilerrt
 # and the name for LLVMLibUnwind is awkward, so handle that packing with a regex
 checksum-llvm.*unwind: checksum-llvmunwind
 	@# nothing to do but disable the prefix rule
