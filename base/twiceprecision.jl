@@ -689,12 +689,19 @@ function range_start_stop_length(start::T, stop::T, len::Integer) where {T<:IEEE
             end
         end
     end
+    (isfinite(start) && isfinite(stop)) || throw(ArgumentError("start and stop must be finite, got $start and $stop"))
     _linspace(start, stop, len)
+end
+
+# Ranges of narrower types store `Float64`s, so compute them in that precision. In `T`,
+# `len` might not be exact, and intermediate results could overflow or underflow.
+function _linspace(start::T, stop::T, len::Integer) where {T<:Union{Float16,Float32}}
+    r = _linspace(Float64(start), Float64(stop), len)
+    StepRangeLen{T}(Float64(r.ref), Float64(r.step), length(r), r.offset)
 end
 
 function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
     len = len + 0 # promote with Int
-    (isfinite(start) && isfinite(stop)) || throw(ArgumentError("start and stop must be finite, got $start and $stop"))
     # Find the index that returns the smallest-magnitude element
     Δ, Δfac = stop-start, 1
     if !isfinite(Δ)   # handle overflow for large endpoints
@@ -724,9 +731,17 @@ function _linspace(start::T, stop::T, len::Integer) where {T<:IEEEFloat}
         return steprangelen_hp(T, start, (-start, stop), 0, len, oneunit(L))
     end
     # 2x calculations to get high precision endpoint matching while also
-    # preventing overflow in ref_hi+(i-offset)*step_hi
-    m, k = prevfloat(floatmax(T)), max(imin-1, len-imin)
-    step_hi_pre = clamp(step, max(-(m+ref)/k, (-m+ref)/k), min((m-ref)/k, (m+ref)/k))
+    # preventing overflow in (i-offset)*step_hi and ref_hi+(i-offset)*step_hi
+    m, n1, n2 = prevfloat(floatmax(T)), imin-1, len-imin
+    m1, m2 = step < 0 ? (m-ref, m+ref) : (m+ref, m-ref)  # room for n1 steps down and n2 steps up
+    step_max = min(m/max(n1, n2), m1/n1, m2/n2)
+    step_hi_pre = clamp(step, -step_max, step_max)
+    if step_hi_pre != step && 1 < imin < len
+        # step_lo has to make up the difference, so it is not small. Leave the last bits of ref
+        # to ref_lo, so that ref_hi+(i-offset)*step_hi has no low part that gets rounded twice.
+        # (If ref is start or stop, keep it: ref_lo might not be exact enough to restore it.)
+        ref = truncbits(ref, 2)
+    end
     nb = nbitslen(T, len, imin)
     step_hi = truncbits(step_hi_pre, nb)
     # For narrower `T`, the range stores `Float64`s, so compute the low parts in that precision

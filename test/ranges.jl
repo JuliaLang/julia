@@ -1333,11 +1333,11 @@ end
 
 @testset "range with very large endpoints for type $T" for T = (Float32, Float64)
     largeint = Int(min(maxintfloat(T), typemax(Int)))
-    a = floatmax()
+    a = floatmax(T)
     for i = 1:5
         @test [range(a, stop=a, length=1);] == [a]
         @test [range(-a, stop=-a, length=1);] == [-a]
-        b = floatmax()
+        b = floatmax(T)
         for j = 1:5
             @test [range(-a, stop=b, length=0);] == []
             @test [range(-a, stop=b, length=2);] == [-a,b]
@@ -1360,6 +1360,43 @@ end
         a = prevfloat(a)
     end
     @test (1:2:3)[StepRangeLen{Bool}(true,-1,2)] == [1]
+end
+
+@testset "elements of ranges near floatmax for type $T" for T in (Float16, Float32, Float64)
+    m = floatmax(T)
+    for a in (m, prevfloat(m, 3), m*T(0.97)), b in (m, prevfloat(m, 2), m*T(0.89)), n in 3:12
+        for (x, y) in ((-a, b), (a, -b))
+            v = collect(range(x, y; length=n))
+            @test first(v) == x
+            @test last(v) == y
+            @test maximum(abs, v - collect(LinRange(x, y, n))) <= 2eps(m)
+        end
+    end
+    # the other end is the element closest to zero
+    for y in (-m/4, T(0.3), T(-sqrt(2))), n in 3:12
+        r = range(m, y; length=n)
+        @test first(r) == m
+        @test last(r) == y
+    end
+end
+
+@testset "endpoints of ranges near floatmin for type $T" for T = (Float16, Float32)
+    x = floatmin(T)
+    for (a, b) in ((zero(T), x), (-x, x), (x/3, -x/7)), n in (3:12..., 1001)
+        r = range(a, b; length=n)
+        @test first(r) == a
+        @test last(r) == b
+    end
+end
+
+@testset "ranges whose length is not exact in their element type" begin
+    for (a, b, n) in ((0.42228013f0, 0f0, 33555315), (sqrt(2f0), 0f0, 2^24 + 1),
+                      (1f0, -sqrt(2f0), 2^27 + 5), (Float16(1e-4), Float16(0.25), 2^16))
+        r = range(a, b; length=n)
+        @test length(r) == n
+        @test first(r) == a
+        @test last(r) == b
+    end
 end
 
 # issue #20380
