@@ -3521,6 +3521,37 @@ end
     end
 end
 
+@testset "rem by an integer with RoundUp and RoundFromZero" begin
+    @test rem(0x04, 0x03, RoundUp) === 0xfe
+    @test rem(0x04, 0x03, RoundFromZero) === 0xfe
+    @test rem(4, UInt(3), RoundUp) === -2 % UInt
+    @test rem(4, 0x03, RoundUp) === rem(4, 0x03, RoundFromZero) === -2
+    @test @inferred(rem(-4, 0x03, RoundFromZero)) === 2
+    @test rem(0x04, 3, RoundUp) === -2
+    @test rem(5, typemin(Int), RoundUp) === 5
+    @test rem(-5, typemin(Int), RoundUp) === typemax(Int) - 4
+    @test rem(typemin(Int), -1, RoundUp) === 0
+    @test rem(true, true, RoundUp) === 0
+    @test rem(4.0, 0x03, RoundUp) === -2.0
+    @test rem(4.0f0, 0x03, RoundFromZero) === -2.0f0
+    @test rem(4.0, typemin(Int), RoundUp) === 4.0
+    @test rem(big(4.0), 0x03, RoundUp) == -2
+    @test rem(4//3, 0x03, RoundUp) === -5//3
+    @test rem(pi, 0x03, RoundUp) === mod(Float64(pi), -3.0)
+    @test divrem(4.0, 0x03, RoundUp) === (2.0, -2.0)
+    @test_throws OverflowError rem(0x04//0x03, 0x03, RoundUp) # -5//3
+    @test rem(0x04//0x03, Int8(-3), RoundUp) === 0x04//0x03
+    @test rem(0x05//0x01, Int8(-3), RoundUp) === 0x02//0x01
+    for T in (Int8, UInt8), r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === (Int(x) - Int(y) * div(Int(x), Int(y), r)) % T
+                  for x in typemin(T):typemax(T), y in typemin(T):T(17):typemax(T) if !iszero(y))
+    end
+    for r in (RoundUp, RoundFromZero)
+        @test all(rem(x, y, r) === divrem(x, y, r)[2]
+                  for x in typemin(Int16):Int16(99):typemax(Int16), y in 0x01:0xff)
+    end
+end
+
 @testset "rem and div just below a half with RoundNearestTiesAway" begin
     for T in (Float16, Float32, Float64, BigFloat), y in (one(T), -one(T))
         x = -copysign(prevfloat(T(0.5)), y)
