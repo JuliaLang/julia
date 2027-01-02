@@ -3613,7 +3613,11 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                         int saved_channel = e->bound_channel;
                         int saved_depth = e->open_depth;
                         enter_upper_bound(xx, e);
-                        int sub = var_gt((jl_tvar_t*)y, xx->ub, e, param, yy, yinner);
+                        // `A->ub` can be `B` itself, or a union with `B` as a member, e.g. in `S<:Union{T,Int}`.
+                        // `B` can't be its own lower bound, so compare `A->ub` with it like any other type, which
+                        // only adds the other members. `B` can still get in through one like `Vector{<:B}`.
+                        int sub = jl_has_typevar(xx->ub, (jl_tvar_t*)y) ? subtype(xx->ub, y, e, param) :
+                            var_gt((jl_tvar_t*)y, xx->ub, e, param, yy, yinner);
                         e->bound_channel = saved_channel;
                         e->open_depth = saved_depth;
                         return sub;
