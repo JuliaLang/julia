@@ -1511,6 +1511,8 @@ function _append!(a::AbstractVector, ::Union{HasLength,HasShape}, iter)
     sizehint!(a, length(a) + n; shrink=false)
     for item in iter
         push!(a, item)
+        # an `iter` that reads from `a` may get longer as `a` grows, so don't ask for more
+        (n -= 1) == 0 && break
     end
     a
 end
@@ -1580,7 +1582,8 @@ function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, 
     return a
 end
 
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
+# growing at the front moves the data of `a`, so copy an array that shares it first
+prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), unalias(a, iter))
 pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
 function prepend!(a::AbstractVector, iter...)
     _any_shares_memory(a, iter) && return _add_copies!(prepend!, a, reverse(iter))
@@ -1591,12 +1594,14 @@ end
 function _prepend!(a::Vector, ::Union{HasLength,HasShape}, iter)
     @_terminates_locally_meta
     require_one_based_indexing(a)
-    n = Int(length(iter))::Int
-    sizehint!(a, length(a) + n; first=true, shrink=false)
+    len = Int(length(iter))::Int
+    sizehint!(a, length(a) + len; first=true, shrink=false)
     n = 0
     for item in iter
         n += 1
         pushfirst!(a, item)
+        # an `iter` that reads from `a` may get longer as `a` grows, so don't ask for more
+        n == len && break
     end
     reverse!(a, 1, n)
     a
