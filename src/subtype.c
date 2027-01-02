@@ -239,6 +239,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // Nesting depth of Vararg element intersections, where disjoint types admit empty tuples.
     // Each intersect_all starts a new scope.
     int vararg_elements;
+    // Set for an element of two Varargs that can both be empty, also in a nested intersect_all
+    int8_t optional_element;
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -3892,6 +3894,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->cchecks = NULL;
     e->Loffset = 0;
     e->vararg_elements = 0;
+    e->optional_element = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -6090,6 +6093,11 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
         if (vx && vy) {
             jl_savedenv_t se;
             save_env(e, &se, 1);
+            int8_t optional = e->optional_element;
+            // In an invariant parameter, both tuples have to be equal. If neither Vararg has a length,
+            // they aren't `Tuple{}` then (except for elements of type `Union{}`).
+            if (param != PARAM_INVARIANT || vvx == JL_VARARG_BOUND || vvy == JL_VARARG_BOUND)
+                e->optional_element = 1;
             e->vararg_elements++;
             int save_optional = e->optional;
             e->optional = 1;
@@ -6101,6 +6109,7 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                                    param);
             e->vararg_elements--;
             e->optional = save_optional;
+            e->optional_element = optional;
             if (ii == jl_bottom_type)
                 restore_env(e, &se, 1);
             free_env(&se);
@@ -6498,6 +6507,16 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     jl_value_t *lb = xx->var->lb, *ub = xx->var->ub;
                     if (!jl_has_free_typevars(lb) && !jl_has_free_typevars(ub) && jl_types_equal(lb, ub))
                         return intersect_var((jl_tvar_t*)y, lb, e, !R, param);
+                    // If the inner variable occurs covariantly here, the enclosing tuples can only be
+                    // equal if `y` contains all of its values. Then both are equal to its declared
+                    // upper bound. (`xx->ub` can already depend on `y`.) This isn't so if it may be
+                    // diagonal, since then it only has concrete values. And `y` can be anything if it
+                    // may not occur at all, in an element of a Vararg.
+                    if (!e->optional_element && xx->depth0 == e->invdepth && !jl_has_free_typevars(ub) &&
+                        (!is_leaf_typevar(xx->var) || vb_body_occurs_inv(xx))) {
+                        xx->lb = xx->ub = ub;
+                        return intersect_var((jl_tvar_t*)y, ub, e, !R, param);
+                    }
                     return subtype_in_env(yy->ub, yy->lb, e) ? y : jl_bottom_type;
                 }
                 if (xub == xlb && jl_is_typevar(xub) && xub != x) {
