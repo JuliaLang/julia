@@ -6835,6 +6835,43 @@ precompile_test_harness("package images and --math-mode") do dir
     end
 end
 
+# Options in `JULIA_LLVM_ARGS` can change the code, so a session without them must not use a
+# package image that was compiled with them.
+precompile_test_harness("package images and JULIA_LLVM_ARGS") do dir
+    Base.CacheFlags().use_pkgimages || return
+    mkpath(joinpath(dir, "LLVMArgsPkg", "src"))
+    write(joinpath(dir, "LLVMArgsPkg", "Project.toml"),
+          """
+          name = "LLVMArgsPkg"
+          uuid = "3c0e6d0b-58a5-4c0b-9b43-1f0c3b7f2d11"
+          version = "0.1.0"
+          """)
+    write(joinpath(dir, "LLVMArgsPkg", "src", "LLVMArgsPkg.jl"),
+          """
+          module LLVMArgsPkg
+          f(x) = x + 1
+          precompile(f, (Int,))
+          end
+          """)
+    code = "using LLVMArgsPkg; print(Base.pkgorigins[Base.PkgId(LLVMArgsPkg)].cachepath)"
+    sep = Sys.iswindows() ? ';' : ':'
+    image_used(llvm_args) = read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $code`,
+                                        "JULIA_LOAD_PATH" => dir,
+                                        "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * sep,
+                                        "JULIA_LLVM_ARGS" => llvm_args), String)
+
+    special = image_used("-vectorize-loops=false")
+    @test image_used("-vectorize-loops=false") == special
+    plain = image_used(nothing)
+    @test plain != special
+    @test image_used("") == plain
+    # an image without options serves all sessions
+    @test image_used("-vectorize-slp=false") == plain
+    # both are kept
+    @test isfile(special)
+    @test sort(filter(endswith(".ji"), readdir(dirname(plain); join=true))) == sort([plain, special])
+end
+
 # Cache rejection reasons and how they are reported when loading triggers precompilation:
 # caches left behind by another version of Julia collapse into one generic message, while
 # actionable reasons (e.g. changed source) are reported by name without version noise.
@@ -6869,7 +6906,8 @@ precompile_test_harness("cache rejection reasons") do dir
         flagscache = joinpath(dirname(cachefile), "RejectReasons_flagsonly.ji")
         header = open(cachefile) do io
             Base.isvalid_cache_header(io)
-            nbytes = position(io) + 3
+            Base.read_cache_flags(io)
+            nbytes = position(io)
             read(seekstart(io), nbytes)
         end
         write(flagscache, header)

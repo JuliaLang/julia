@@ -672,6 +672,12 @@ Arguments to be passed to the LLVM backend. If this is set, the JIT does not use
 code cache (see [`JULIA_OBJCACHE`](@ref JULIA_OBJCACHE)), so that the options apply to all code
 that it compiles.
 
+The arguments have no effect on code that is already compiled, in the system image or in the
+[package images](@ref pkgimages) of precompiled packages. To compile the code of all packages
+with them, also use the command line option `--pkgimages=no` and
+[`JULIA_OBJCACHE=0`](@ref JULIA_OBJCACHE). A package image that is created while this variable
+is set is only used by sessions with the same value.
+
 ### `JULIA_FALLBACK_REPL`
 
 Forces the fallback repl instead of REPL.jl.

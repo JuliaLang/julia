@@ -2614,6 +2614,16 @@ end
     @test Base.translate_cache_flags(Base.CacheFlags(cf; coverage=1), cf) == ["--code-coverage=user", "--code-coverage-mode=hit"]
     @test Base.translate_cache_flags(cf, counted) == ["--code-coverage=none"]
 
+    # LLVM options are shown only if there are any. An image without options serves all requests.
+    llvm = Base.CacheFlags(cf; llvm_args="-a=\"\$b\" -c")
+    @test repr(llvm) == "CacheFlags(; use_pkgimages=true, debug_level=3, check_bounds=3, inline=true, opt_level=3, ieee_math=true, coverage=0, llvm_args=\"-a=\\\"\\\$b\\\" -c\")"
+    @test parse(Base.CacheFlags, repr(llvm)) == llvm != cf
+    @test_throws "Malformed CacheFlags string" parse(Base.CacheFlags, "CacheFlags(; llvm_args=1)")
+    @test Base.match_cache_llvm_args(llvm, llvm)
+    @test Base.match_cache_llvm_args(llvm, cf)
+    @test !Base.match_cache_llvm_args(cf, llvm)
+    @test !Base.match_cache_llvm_args(Base.CacheFlags(cf; llvm_args="-c"), llvm)
+
     # Counts can serve hit requests, but not the other way around.
     for (requested, compatible) in ((1, (1, 2)), (2, (2,)))
         req = Base.CacheFlags(cf; coverage=requested)

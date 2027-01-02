@@ -57,6 +57,12 @@ that were created with different flags will be rejected.
   process reports only those its scope selects (user code for `user`, files
   under the tracked path for `@<path>`).
 
+The value of the environment variable [`JULIA_LLVM_ARGS`](@ref JULIA_LLVM_ARGS) is recorded too.
+A package image that was created with LLVM options is rejected unless the options are the same.
+One that was created without any is accepted whatever the options are. So setting the variable
+does not cause packages to be compiled again, but it also has no effect on the code in such an
+image. Use `--pkgimages=no` and `JULIA_OBJCACHE=0` to compile that code with the options.
+
 Compatible coverage flags do not override dependency identity checks. Selecting
 a different image for an out-of-scope dependency can require rebuilding its
 dependents as well.
