@@ -611,6 +611,74 @@ end
             @test intersect(start:Day(1):stop, start:Day(5):stop) == start:Day(5):stop
             @test intersect(start-Day(10):Day(1):stop-Day(10), start:Day(5):stop) ==
                 start:Day(5):stop-Day(10)-mod(stop-start, Day(5))
+
+            # `Time` wraps around at midnight (#47577)
+            @test isempty(intersect(Time(0):Hour(2):Time(23), Time(1):Hour(2):Time(23)))
+            @test isempty(intersect(Time(22):Hour(-2):Time(0), Time(1):Hour(2):Time(23)))
+            @test intersect(Time(0):Minute(7):Time(23), Time(1):Minute(5):Time(23)) ===
+                Time(1, 10):Minute(35):Time(22, 45)
+            # A product of the steps and the difference of the starts does not fit in an Int64
+            r = DateTime(2000):Millisecond(100_001):DateTime(2024)
+            s = DateTime(2020):Millisecond(99_999):DateTime(2024)
+            @test intersect(r, s) == filter(in(r), s)
+            # Different types of steps
+            @test intersect(Time(0):Hour(3):Time(23), Time(1):Minute(40):Time(23)) == [Time(3), Time(9), Time(15), Time(21)]
+            # Steps without a common multiple, which an empty range does not need
+            @test isempty(intersect(stop:Month(1):start, start:Day(1):stop))
+            @test isempty(intersect(start:Day(1):stop, stop:Month(1):start))
+        end
+
+        @testset "StepRanges with values that overflow (#47577)" begin
+            steprange(::Type{T}, start, step, stop) where {T} = StepRange{T,T}(start, step, stop)
+            @test isempty(intersect(steprange(Int8, -56, 121, -56), steprange(Int8, 35, 62, 34)))
+            @test intersect(steprange(Int8, 0, 20, 120), steprange(Int8, 40, 50, 90)) == [40]
+            for T in (UInt8, UInt, UInt128)
+                @test intersect(steprange(T, 0, 3, 9), steprange(T, 3, 3, 9)) === steprange(T, 3, 3, 9)
+                @test intersect(steprange(T, 0, 3, 30), steprange(T, 5, 7, 26)) == [12]
+                @test isempty(intersect(steprange(T, 0, 2, 8), steprange(T, 1, 2, 9)))
+            end
+            @test intersect(Int64(0):2:Int64(2)^60, Int64(2)^60-60:9:Int64(2)^60) === Int64(2)^60-60:18:Int64(2)^60-6
+            # Steps that are coprime, and whose product overflows
+            for (T, n) in ((Int64, 40), (UInt64, 40), (Int128, 100), (UInt128, 100))
+                a, b = T(2)^n + T(1), T(2)^n - T(1)
+                r = T(0):a:typemax(T)
+                @test intersect(r, 5a-3b:b:typemax(T)-b) == [5a]
+                T <: Signed && @test intersect(5a+3b:-b:T(1), r) == [5a]
+                @test isempty(intersect(r, 5a-3b:b:5a-b))
+            end
+
+            # The step only has to fit if it is needed
+            @test intersect(0:Int8(100):899, 0:Int8(90):899) == [0]
+            @test_throws OverflowError intersect(0:Int8(100):900, 0:Int8(90):900)
+            r = steprange(Int8, 5, -128, -123)
+            @test intersect(r, steprange(Int8, -128, 1, 127)) === r
+            @test_throws OverflowError intersect(steprange(Int8, -128, 1, 127), r)
+
+            # Signed and unsigned ranges. An unsigned step can't give a descending result.
+            u = UInt(0):UInt(1):UInt(10)
+            @test intersect(10:-1:0, u) === intersect(u, 10:-1:0) === u
+            @test intersect(-1:2:5, UInt(1):UInt(2):UInt(6)) === UInt(1):UInt(2):UInt(5)
+            @test isempty(intersect(-1:2:5, UInt(2):UInt(2):UInt(6)))
+            @test isempty(intersect(StepRange(-5, UInt(2), 5), StepRange(-4, UInt(2), 4)))
+
+            # Compare with the common elements, for endpoints all over the range of the types
+            function test_intersect(r, s)
+                common = filter(in(collect(s)), collect(r))
+                S = promote_type(typeof(step(r)), typeof(step(s)))
+                S <: Unsigned && sort!(common)
+                fits = length(common) < 2 || typemin(S) <= Int(common[2]) - Int(common[1]) <= typemax(S)
+                try
+                    return intersect(r, s) == common && fits
+                catch e
+                    return e isa OverflowError && !fits
+                end
+            end
+            for R in (Int8, UInt8), S in (Int8, UInt8)
+                ranges(T) = (steprange(T, start, step, stop)
+                    for start in typemin(T):T(51):typemax(T), stop in typemin(T):T(51):typemax(T),
+                        step in (T === Int8 ? (1, 7, 100, -9, -128) : (1, 7, 100, 128)))
+                @test all(splat(test_intersect), Iterators.product(ranges(R), ranges(S)))
+            end
         end
 
         @testset "Two AbstractRanges" begin
