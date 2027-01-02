@@ -1057,6 +1057,38 @@ end
     @test first(b) == a[Base.first_index(b)]
 end
 
+@testset "logical indexing of an offset vector with a mask of other dimensionality" begin
+    A = collect(1:9)
+    r = Base.IdentityUnitRange(6:9)
+    V = view(A, r)
+    @testset for W in (V, PermutedDimsArray(V, (1,))) # IndexLinear and IndexCartesian
+        for mask in (Bool[isodd(i) for i in 1:9, j in 1:1, k in 1:1],
+                     BitArray(isodd(i) for i in 1:9, j in 1:1, k in 1:1))
+            for M in (view(mask, r, 1:1), view(mask, r, 1:1, 1:1))
+                @test @inferred(W[M]) == @inferred(view(W, M)) == [7, 9]
+                W[M] = [-7, -9]
+                @test A == [1, 2, 3, 4, 5, 6, -7, 8, -9]
+                W[M] .= [7, 9]
+                @test A == 1:9
+            end
+        end
+        for M in (trues(4, 1), view(trues(9, 2), r, 1:2), view(trues(9, 1), r, 1:0), fill(true))
+            @test_throws BoundsError W[M]
+            @test_throws BoundsError view(W, M)
+        end
+    end
+
+    V = view(A, Base.IdentityUnitRange(6:6))
+    @testset for W in (V, PermutedDimsArray(V, (1,))), T in (Array, BitArray)
+        @test @inferred(W[T(fill(true))]) == @inferred(view(W, T(fill(true)))) == [6]
+        @test isempty(W[T(fill(false))]) && isempty(view(W, T(fill(false))))
+        W[T(fill(true))] = [-6]
+        @test A == [1, 2, 3, 4, 5, -6, 7, 8, 9]
+        W[T(fill(true))] .= 6
+        @test A == 1:9
+    end
+end
+
 @testset "StepRangeLen of CartesianIndex-es" begin
     v = view(1:2, StepRangeLen(CartesianIndex(1,1), CartesianIndex(1,1), 0))
     @test isempty(v)
