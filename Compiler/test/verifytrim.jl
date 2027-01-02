@@ -44,7 +44,7 @@ end
 # `precompile` is reachable from `Base.__init__`, through `atexit`, so that every call
 # in the rewriting of its hint has to be resolved
 let infos = typeinf_ext_toplevel(
-    Any[Base.method_instance(Base.hint_call_signature, (Type,))],
+    Any[only(Base.method_instances(Base.hint_call_signature, (Type,), Base.get_world_counter()))],
     [Base.get_world_counter()],
     true,
     false,
