@@ -147,6 +147,10 @@ Standard library changes
   `Set` and the other set functions. Before, they used `==` for some types and lengths of the
   arguments. This changes results that depend on `NaN`, `missing` or the sign of a zero:
   `[NaN] ⊆ [NaN]` is now `true`, and `[0.0] ⊆ [-0.0]` is `false` ([#61893]).
+* Reductions with both `dims` and `init`, such as `sum(A; dims=1, init=0)`, now take the element type
+  of the result from the reduced values, instead of converting them to the type of `init`. The example
+  used to throw an `InexactError` for most arrays of `Float64`. This also means that the sums of an
+  `Int32` array with `init=Int32(0)` are now of type `Int`, as they are without `dims`.
 
 #### Dates
 

@@ -410,8 +410,21 @@ end
 _mapreduce_dim(f, op, ::_InitialValue, A::AbstractArrayOrBroadcasted, ::Colon) =
     _mapreduce(f, op, IndexStyle(A), A)
 
-_mapreduce_dim(f, op, nt, A::AbstractArrayOrBroadcasted, dims::D) where {D} =
-    mapreducedim!(f, op, reducedim_initarray(A, dims, nt), A)
+function _mapreduce_dim(f::F, op::OP, nt, A::AbstractArrayOrBroadcasted, dims::D) where {F,OP,D}
+    T = typeof(nt)
+    Tf = promote_op(f, A isa AbstractArray ? eltype(A) : promote_op(first, typeof(A)))
+    Tr = promote_op(op, T, Tf)
+    if Tr <: T || isempty(A)
+        return mapreducedim!(f, op, reducedim_initarray(A, dims, nt), A)
+    end
+    # The reduced values may have another type than `nt`. Reduce into an array that can hold
+    # both, then take the element type from the values. No slice is empty, so they all come from
+    # `op`, and have the type `Tr` if that is concrete and `op` is known to stay in it.
+    Tp = promote_op(op, Tf, Tf) # the slices may be reduced in parts
+    closed = promote_op(op, T, Tp) <: Tr && promote_op(op, Tr, Tf) <: Tr && promote_op(op, Tr, Tp) <: Tr
+    R = mapreducedim!(f, op, reducedim_initarray(A, dims, nt, closed ? Union{T,Tr} : Any), A)
+    return closed && isconcretetype(Tr) ? AbstractArray{Tr}(R) : map(identity, R)
+end
 
 _mapreduce_dim(f::F, op::OP, ::_InitialValue, A::AbstractArrayOrBroadcasted, dims::D) where {F,OP,D} =
     _mapreducedim_seeded!(f, op, reducedim_init(f, op, A, dims), A, dims)

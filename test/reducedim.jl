@@ -2,6 +2,9 @@
 
 using Random
 
+isdefined(Main, :OffsetArrays) || @eval Main include("testhelpers/OffsetArrays.jl")
+using .Main.OffsetArrays
+
 # main tests
 
 # issue #35800
@@ -105,6 +108,53 @@ A = Array{Int}(undef, 0, 3)
 @test maximum(zeros(0, 2); dims=1, init=-1) == fill(-1, 1, 2)
 @test minimum(zeros(0, 2); dims=1, init=1) == ones(1, 2)
 @test extrema(zeros(0, 2); dims=1, init=(1, -1)) == fill((1, -1), 1, 2)
+
+@testset "values that do not have the type of `init`" begin
+    half(x) = x / 2
+    unstable(x) = x > 1 ? x / 2 : x
+    first_something(x, y) = x === nothing ? y : x
+    @testset for (f, op, init, vals) in [
+                (identity, +, 0, [0.5, 0.25]),
+                (identity, +, 0f0, [2.0^200, 1.0]),
+                (identity, +, false, [1, 2]),
+                (identity, +, 0, UInt[1, 2]),
+                (identity, +, 0, [1im, 2]),
+                (identity, +, 0, [1, missing]),
+                (identity, +, 0, [missing]),
+                (identity, +, 0, Union{Missing,Int}[1, 2]),
+                (identity, +, 0, Any[1, 2]),
+                (identity, +, 0, Any[1, 0.5]),
+                (identity, Base.add_sum, Int8(0), Int8[100, 101]),
+                (identity, Base.add_sum, 0x00, [true]),
+                (identity, *, 1, [0.5, 2.0]),
+                (identity, max, 0, [0.5, 0.25]),
+                (identity, first_something, nothing, [1, 2]),
+                (half, +, 0, [1, 2]),
+                (unstable, +, 0, [1, 2]),
+            ], m in (2, 20), dims in (1, 2, (1, 2))
+        A = eltype(vals)[vals[mod1(i + j, length(vals))] for i in 1:m, j in 1:3]
+        # reduce each slice on its own: the values have to be the same, and of the same type
+        expected = [mapreduce(f, op, A[1 in dims ? (:) : i, 2 in dims ? (:) : j]; init)
+                    for i in (1 in dims ? (1:1) : axes(A, 1)), j in (2 in dims ? (1:1) : axes(A, 2))]
+        R = mapreduce(f, op, A; dims, init)
+        @test isequal(R, expected) && typeof(R) === typeof(expected)
+    end
+    @test sum([0.5 0.25], dims=2, init=0) == [0.75;;]
+    @test sum([1e40 1.0], dims=2, init=0f0) == [1e40;;]
+    @test prod([0.5 0.25], dims=2, init=1) == [0.125;;]
+    @test extrema([0.5 0.25], dims=2, init=(1, 0)) == [(0.25, 0.5);;]
+    @test reduce(/, [1 2], dims=2, init=1) == [0.5;;]
+    @test count(trues(300, 1), dims=1, init=0x00) == [300;;]
+    @test isequal(sum(Any[1 2; 0.5 1; 1 missing], dims=2, init=0), [3; 1.5; missing;;])
+    @test sum(view([0.5 0.25], 1:1, 1:2), dims=2, init=0) == [0.75;;]
+    @test sum(PermutedDimsArray([0.5 0.25], (2, 1)), dims=1, init=0) == [0.75;;]
+    @test sum(OffsetArray([0.5 0.25], 0, 1), dims=2, init=0) == OffsetArray([0.75;;], 0, 1)
+    @test sum(Broadcast.instantiate(Broadcast.broadcasted(/, [1 2], 4)), dims=2, init=0) == [0.75;;]
+    @test isequal(sum(fill(0.5), dims=1, init=0), fill(0.5))
+    # the type of the result is that of `init` only if there are no values
+    @test @inferred(Matrix{Int}, sum([0.5 0.25], dims=2, init=0)) isa Matrix{Float64}
+    @test sum(zeros(0, 2), dims=1, init=0) isa Matrix{Int}
+end
 
 # Test reduction along first dimension; this is special-cased for
 # size(A, 1) >= 16
