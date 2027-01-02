@@ -189,14 +189,15 @@ function Format(f::AbstractString)
         if b == UInt8('*')
             dynamic_width = true
             numarguments += 1
+            pos > len && throw(InvalidFormatStringError("Format specifier is incomplete", f, last_percent_pos, pos-1))
             b = bytes[pos]
             pos += 1
         else
             while UInt8('0') <= b <= UInt8('9')
                 width = 10 * width + (b - UInt8('0'))
+                pos > len && throw(InvalidFormatStringError("Format specifier is incomplete", f, last_percent_pos, pos-1))
                 b = bytes[pos]
                 pos += 1
-                pos > len && break
             end
         end
         # parse precision
