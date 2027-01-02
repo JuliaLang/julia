@@ -244,7 +244,7 @@ list_deletefirst!(qr::ILLRef{WaitEntry}, val::WaitEntry) =
     list_deletefirst!(qr, val, _find_slot(val, qr.waitee))
 
 function list_deletefirst!(qr::ILLRef{WaitEntry}, val::WaitEntry, vi::Int)
-    vi == 0 && return qr.list
+    (vi == 0 || _slot_owner(val, vi) !== qr.waitee) && return qr.list
     q = qr.list
     o = qr.waitee
     head = q.head

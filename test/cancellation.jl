@@ -1034,9 +1034,10 @@ end
     c4 = Channel{Int}(0)
     t1, t2 = @async(take!(c4)), @async(take!(c4))
     ts4 = [t1, t2, t1, t2]
-    wa4 = @async waitall(ts4)
+    wa4 = @async waitall(ts4; cancel=nothing)
     @test timedwait(() -> (x = @atomic wa4.waiting_on; x isa Base.WaitEntryN), 10.0) == :ok
     w4 = (@atomic wa4.waiting_on)::Base.WaitEntryN
+    @test Base._nslots(w4) == 2
     @test count(i -> Base._slot_owner(w4, i) isa Base.ThreadSynchronizer, 1:Base._nslots(w4)) == 2
     put!(c4, 0)
     @test timedwait(10.0) do

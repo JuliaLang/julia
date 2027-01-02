@@ -606,7 +606,7 @@ function wait_dequeue!(x::DoneWait, w::WaitEntry, why::UInt8)
     t = x.t
     donenotify = t.donenotify::ThreadSynchronizer
     lock(donenotify)
-    _slot_owner(w, x.slot) === donenotify && list_deletefirst!(waitqueue(t), w, x.slot)
+    list_deletefirst!(waitqueue(t), w, x.slot)
     unlock(donenotify)
     return nothing
 end
@@ -672,19 +672,20 @@ function _wait_multiple(tasks::Vector{Task}, throwexc::Bool=false, all::Bool=fal
 
     # Re-run `park!` for pending tasks after each wake: the previous park
     # may have stopped at a completed task, and notifications while unarmed
-    # can consume registrations. Keep registrations for pending tasks, but
-    # synchronize with completed tasks' notifiers before reusing their slots.
+    # can consume registrations. Keep registrations for pending tasks, and
+    # dequeue completed tasks so a late notify cannot wake a later park.
     ct = current_task()
     src = cancel_source(tok)
     src === nothing || checkcancel(src)
-    # slot 1 is left for the source, which takes the first free slot
+    # when cancellable, slot 1 is left for the source (which takes the first free slot)
+    nsrc = src === nothing ? 0 : 1
     slot = zeros(Int, length(tasks))
-    seen = IdDict{Task,Int}()
+    seen = sizehint!(Dict{Task,Int}(), nremaining)
     for (i, done) in enumerate(done_mask)
-        done || (slot[i] = get!(seen, tasks[i], length(seen) + 2))
+        done || (slot[i] = get!(seen, tasks[i], length(seen) + 1 + nsrc))
     end
     ws = PendingWaits(tasks, slot, done_mask, src)
-    w = WaitEntryN(ct, length(seen) + 1)
+    w = WaitEntryN(ct, length(seen) + nsrc)
     while true
         # suspend only when the park armed (a `false` park means a waitable
         # fired - a completion, or the source - and the self-claim won)
