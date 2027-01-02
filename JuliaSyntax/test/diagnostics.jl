@@ -123,6 +123,16 @@ end
         Diagnostic(20, 19, :error, "Expected `end`")
     ]
 
+    let msg = "invalid iteration spec: destructuring requires parentheses, as in `(x, y) in iter`"
+        @test diagnostic("[x for x, y in z]") == Diagnostic(7, 11, :error, msg)
+        @test diagnostic("for x, y, z = w; end") == Diagnostic(4, 11, :error, msg)
+        @test diagnostic("for i, (a, b) in z end") == Diagnostic(4, 13, :error, msg)
+    end
+    let msg = "invalid iteration spec: expected one of `=` `in` or `∈`"
+        @test diagnostic("[x for x in y, 1]") == Diagnostic(17, 16, :error, msg)
+        @test diagnostic("[x for x in y, 1, 2]") == Diagnostic(17, 19, :error, msg)
+    end
+
     @test diagnostic("\"\$(x,y)\"") ==
         Diagnostic(3, 7, :error, "invalid interpolation syntax")
 

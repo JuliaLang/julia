@@ -2871,17 +2871,8 @@ function peek_skip_newline_in_gen(ps::ParseState, n=1)
     return k
 end
 
-# parse comma-separated "assignment" but allowing `in` and `∈` as assignment operators
-#
-# i = rhs   ==>  (= i rhs)
-# i in rhs  ==>  (= i rhs)
-# i ∈ rhs   ==>  (= i rhs)
-#
-# i = 1:10       ==>  (= i (call : 1 10))
-# (i,j) in iter  ==>  (= (tuple-p i j) iter)
-#
-# flisp: parse-iteration-spec
-function parse_iteration_spec(ps::ParseState)
+# Parse the left hand side of an iteration spec
+function parse_iteration_lhs(ps::ParseState)
     mark = position(ps)
     # Handle `outer` contextual keyword
     parse_pipe_lt(with_space_sensitive(ps))
@@ -2898,12 +2889,42 @@ function parse_iteration_spec(ps::ParseState)
             emit(ps, mark, K"outer")
         end
     end
+end
+
+# parse comma-separated "assignment" but allowing `in` and `∈` as assignment operators
+#
+# i = rhs   ==>  (= i rhs)
+# i in rhs  ==>  (= i rhs)
+# i ∈ rhs   ==>  (= i rhs)
+#
+# i = 1:10       ==>  (= i (call : 1 10))
+# (i,j) in iter  ==>  (= (tuple-p i j) iter)
+#
+# flisp: parse-iteration-spec
+function parse_iteration_spec(ps::ParseState)
+    mark = position(ps)
+    parse_iteration_lhs(ps)
+    lhs_end = position(ps)
+    has_comma = peek(ps) == K","
+    while peek(ps) == K","
+        # Not valid, but what is missing depends on what comes after the list:
+        # parentheses if it is `in`, else the iterator of the first element.
+        bump(ps, TRIVIA_FLAG)
+        parse_iteration_lhs(ps)
+    end
     if peek_skip_newline_in_gen(ps) in KSet"= in ∈"
+        if has_comma
+            # x, y in iter  ==>  (iteration (in (error (tuple x y)) iter))
+            emit(ps, mark, K"tuple")
+            emit(ps, mark, K"error",
+                 error="invalid iteration spec: destructuring requires parentheses, as in `(x, y) in iter`")
+        end
         bump(ps, TRIVIA_FLAG)
         parse_pipe_lt(ps)
     else
         # Recovery heuristic
-        recover(ps, error="invalid iteration spec: expected one of `=` `in` or `∈`") do ps, k
+        # x in xs, a, b  ==>  (iteration (in x xs) (in a (error b)))
+        recover(ps, mark=lhs_end, error="invalid iteration spec: expected one of `=` `in` or `∈`") do ps, k
             k in KSet", NewlineWs" || is_closing_token(ps, k)
         end
         # Or try parse_pipe_lt ???
