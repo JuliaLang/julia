@@ -3,6 +3,7 @@
 ## Code for searching and viewing documentation
 
 using Markdown
+using Base.JuliaSyntax: SyntaxNode, parsestmt, is_prefix_call
 
 using Base.Docs: catdoc, modules, DocStr, Binding, MultiDoc, keywords, isfield, namify, bindingexpr,
     defined, resolve, getdoc, meta, aliasof, signature
@@ -31,6 +32,21 @@ helpmode(line::AbstractString, mod::Module=Main) = helpmode(stdout, line, mod)
 # passing the string through the entire mechanism.
 const extended_help_on = Ref{Any}(nothing)
 
+# Recover only a name or a qualified name, never an expression that would
+# require evaluating part of an unfinished call.
+function incomplete_call_name(line)
+    occursin('(', line) || return nothing
+    node = parsestmt(SyntaxNode, line; ignore_errors=true, ignore_warnings=true)
+    kind(node) == K"call" && is_prefix_call(node) || return nothing
+    name = node[1]
+    while kind(name) == K"."
+        kind(name[2]) == K"Identifier" || return nothing
+        name = name[1]
+    end
+    kind(name) == K"Identifier" || return nothing
+    return Expr(node[1])
+end
+
 function _helpmode(io::IO, line::AbstractString, mod::Module=Main, internal_accesses::Union{Nothing, Set{Pair{Module,Symbol}}}=nothing)
     line = strip(line)
     ternary_operator_help = (line == "?" || line == "?:")
@@ -53,8 +69,11 @@ function _helpmode(io::IO, line::AbstractString, mod::Module=Main, internal_acce
     x = Meta.parse(line; raise = false, depwarn = false, mod)
     assym = Symbol(line)
     expr =
-        if haskey(keywords, assym) || Base.isoperator(assym) || isexpr(x, :error) ||
-            isexpr(x, :invalid) || isexpr(x, :incomplete)
+        if isexpr(x, :incomplete)
+            name = incomplete_call_name(line)
+            brief && name !== nothing && (extended_help_on[] = string(name))
+            something(name, assym)
+        elseif haskey(keywords, assym) || Base.isoperator(assym) || isexpr(x, :error) || isexpr(x, :invalid)
             # Docs for keywords must be treated separately since trying to parse a single
             # keyword such as `function` would throw a parse error due to the missing `end`.
             assym
