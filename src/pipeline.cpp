@@ -459,6 +459,21 @@ struct IRCEWithCleanupPass : OptionalPassInfoMixin<IRCEWithCleanupPass> {
         return PA;
     }
 };
+
+// MemCpyOpt, except in a function that calls `setjmp`. It merges two stack slots if the control
+// flow never needs both, and lets a call store its result right where it is copied to
+// afterwards. Either way, a value that is still needed in the handler of a `try` can be
+// overwritten in the body, because the CFG has no edge from a call that throws to the handler.
+// StackSlotColoring leaves such functions alone for the same reason. StackColoring does not, but it
+// only goes by lifetime markers, and we don't end the lifetime of a slot that a handler needs:
+// AllocOpt can't put an object on the stack that escapes in `escape_live_into_handlers`.
+struct MemCpyOptUnlessSetjmpPass : OptionalPassInfoMixin<MemCpyOptUnlessSetjmpPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        if (F.callsFunctionThatReturnsTwice())
+            return PreservedAnalyses::all();
+        return MemCpyOptPass().run(F, AM);
+    }
+};
 } // namespace
 
 static void buildLoopOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options) JL_NOTSAFEPOINT {
@@ -554,7 +569,7 @@ static void buildScalarOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *
             FPM.addPass(InstCombinePass());
             FPM.addPass(CorrelatedValuePropagationPass());
             FPM.addPass(ADCEPass());
-            FPM.addPass(MemCpyOptPass());
+            FPM.addPass(MemCpyOptUnlessSetjmpPass());
             FPM.addPass(DSEPass());
             FPM.addPass(IRCEPass());
             FPM.addPass(JumpThreadingPass());
@@ -562,7 +577,7 @@ static void buildScalarOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *
         } else if (getSpeedupLevel(O) >= 1) {
             JULIA_PASS(FPM.addPass(AllocOptPass()));
             FPM.addPass(SROAPass(SROAOptions::ModifyCFG));
-            FPM.addPass(MemCpyOptPass());
+            FPM.addPass(MemCpyOptUnlessSetjmpPass());
             FPM.addPass(SCCPPass());
             FPM.addPass(BDCEPass());
             FPM.addPass(InstCombinePass());

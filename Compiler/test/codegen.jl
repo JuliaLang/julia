@@ -2828,3 +2828,56 @@ function undefined_root_caller(a, b, c, d, e, f)
     return a + b + c + d + e + f
 end
 @test undefined_root_caller((1000000 * i for i in 1:6)...) == 21000000
+
+# LLVM must keep what the body of a `try` writes to an object that is used after the handler
+@inline handler_try(f) = try f() catch end
+function handler_object(x::Int)
+    r = Ref(1)
+    handler_try() do
+        GC.@preserve r unsafe_store!(Ptr{Int}(pointer_from_objref(r)), x)
+        x > 1 && error()
+    end
+    return r[]
+end
+@test handler_object(2) == 2
+# here only a pointer and the token of `GC.@preserve` are live into the handler
+function handler_preserved(x::Int)
+    r = Ref(1)
+    GC.@preserve r begin
+        p = Ptr{Int}(pointer_from_objref(r))
+        handler_try(() -> (unsafe_store!(p, x); x > 1 && error()))
+        return unsafe_load(p)
+    end
+end
+@test handler_preserved(2) == 2
+# and here only a stack slot with the references in the tuple (LLVM finds out that the index is 1)
+function handler_slot(x::Int)
+    t = ((Ref(1), 1), (Ref(1), 2))[x - x + 1]
+    handler_try(() -> (t[1][] = x; x > 1 && error()))
+    return t[1][]
+end
+@test handler_slot(2) == 2
+# and here only the address of a field: codegen computes it where it loads the object
+mutable struct HandlerCell; v::Any; end
+mutable struct HandlerCells; c::HandlerCell; end
+function handler_field_address(r, x)
+    c = r.c
+    handler_try(() -> (c.v = x; x === nothing && error()))
+    return c.v
+end
+@test handler_field_address(HandlerCells(HandlerCell(1)), nothing) === nothing
+@test handler_field_address(HandlerCells(HandlerCell(1)), 2) === 2
+# the slot of a tuple that is made only after the handler doesn't escape there
+@noinline handler_call(x::Int) = x > 1000 ? error() : x
+function handler_unrelated(n::Int)
+    try handler_call(n) catch end
+    s = 0
+    for i in 1:n
+        t = (Ref(i), Ref(i))
+        handler_call(i)
+        s += t[i - i + 1][]
+    end
+    return s
+end
+handler_unrelated(1)
+@test @allocated(handler_unrelated(10)) == 0

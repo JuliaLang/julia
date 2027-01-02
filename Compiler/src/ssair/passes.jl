@@ -140,6 +140,11 @@ function has_safe_def(
     isempty(worklist) && return false
     while !isempty(worklist)
         pred = pop!(worklist)
+        # The virtual predecessor 0 of a catch block stands for the exceptions that lead there.
+        # The block of the `:enter` is a predecessor, too, and a field that is defined there is
+        # still defined after an exception. (The walk ends at the `new` before it gets to the
+        # predecessor 0 of the entry block.)
+        pred == 0 && continue
         # if this block has already been examined, bail out to avoid infinite cycles
         pred in seen && return false
         idx = last(ir.cfg.blocks[pred].stmts)
@@ -1977,10 +1982,27 @@ function try_resolve_finalizer!(ir::IRCode, alloc_idx::Int, finalizer_idx::Int, 
     return nothing
 end
 
+# Is a field stored to in the body of a `try` into whose handler it is live? Then an exception
+# carries the stored value to the handler, but no edge of the CFG does, so no φ node can.
+# (An `isdefined` does not make the field live here: it is only folded if the field is defined at
+# the `:enter`, see `has_safe_def`, and then the field stays defined.)
+function stored_for_handler(ir::IRCode, handler_info::Union{Nothing,HandlerInfo{SimpleHandler}}, fielduse::SSADefUse, live_in_bbs::Vector{Int})
+    for def in fielduse.defs
+        while true
+            handler = gethandler(handler_info, def)
+            handler === nothing && break
+            def = get_enter_idx(handler)
+            (ir[SSAValue(def)][:stmt]::EnterNode).catch_dest in live_in_bbs && return true
+        end
+    end
+    return false
+end
+
 function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}, used_ssas::Vector{Int}, lazydomtree::LazyDomtree, inlining::Union{Nothing,InliningState})
     𝕃ₒ = inlining === nothing ? SimpleInferenceLattice.instance : optimizer_lattice(inlining.interp)
     lazypostdomtree = LazyPostDomtree(ir)
     finalizers = Tuple{Int,Int,SSADefUse,Bool}[]
+    handler_info = nothing # computed when a field that is stored to is live into a catch block
     function find_finalizer_useidx(defuse::SSADefUse)
         finalizer_useidx = nothing
         for (useidx, use) in enumerate(defuse.uses)
@@ -2067,6 +2089,11 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
             isempty(du.uses) && continue
             push!(du.defs, defidx)
             ldu = compute_live_ins(ir.cfg, du)
+            # is the field stored to, and live into a catch block (virtual predecessor 0)?
+            if length(du.defs) > 1 && any(bb::Int -> 0 in ir.cfg.blocks[bb].preds, ldu.live_in_bbs)
+                handler_info === nothing && (handler_info = compute_trycatch(ir))
+                stored_for_handler(ir, handler_info, du, ldu.live_in_bbs) && @goto skip
+            end
             if isempty(ldu.live_in_bbs)
                 phiblocks = Int[]
             else

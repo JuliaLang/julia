@@ -3153,3 +3153,42 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+# SROA must not forward the initial value of a field to a handler, or past it, if the body of
+# the `try` stored to the field: no φ node can carry the stored value, for lack of a CFG edge.
+# The inner handler never ends normally, so the object is live only into the outer one.
+@inline function store_in_nested_try!(r, b::Bool)
+    try
+        try
+            r[] = 2
+            b && error()
+        catch
+            rethrow()
+        end
+    catch
+    end
+    nothing
+end
+@test (b -> (r = Ref(1); store_in_nested_try!(r, b); r[]))(true) == 2
+# an object that no handler needs is still taken apart
+@test !any(isnew, code_typed1((Int, Bool)) do x, b
+    y = 0
+    try
+        r = Ref(x)
+        r[] += 1
+        b && error()
+        y = r[]
+    catch
+    end
+    return y
+end.code)
+
+# If `new` leaves the field undefined, SROA walks back through the catch block, which has the
+# virtual predecessor 0. The body of the `try` does not store to the object.
+@inline parse_in_try(s) = (try; parse(Int, s); catch; end; nothing)
+@test !any(isnew, code_typed1((String, Bool)) do s, c
+    r = Ref{Any}()
+    c ? (r[] = 5) : (r[] = 6)
+    parse_in_try(s)
+    return r[]
+end.code)
