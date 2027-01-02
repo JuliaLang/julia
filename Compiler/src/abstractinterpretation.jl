@@ -3270,8 +3270,13 @@ function abstract_call_unknown(interp::AbstractInterpreter, @nospecialize(ft),
     if isa(ft, PartialOpaque)
         newargtypes = copy(arginfo.argtypes)
         newargtypes[1] = ft.env
+        newfargs = arginfo.fargs
+        if newfargs !== nothing
+            newfargs = copy(newfargs)
+            newfargs[1] = nothing # the captures are not the value of any argument here
+        end
         return abstract_call_opaque_closure(interp,
-            ft, ArgInfo(arginfo.fargs, newargtypes), si, vtypes, sv, #=check=#true)
+            ft, ArgInfo(newfargs, newargtypes), si, vtypes, sv, #=check=#true)
     end
     wft = widenconst_split(ft)
     if hasintersect(wft, Builtin)
