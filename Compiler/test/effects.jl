@@ -2207,3 +2207,8 @@ function condition_changes_type(k)
     end
 end
 @test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))
+
+@testset "getfield on Module" begin
+    @test !Compiler.is_consistent(Base.infer_effects((m::Module,) -> getfield(m, :x), (Module,)))
+    @test !Compiler.is_consistent(Base.infer_effects((m::Union{Module, Symbol},) -> getfield(m, :x), (Union{Module, Symbol},)))
+end

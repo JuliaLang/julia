@@ -3152,6 +3152,7 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     end
     bcheck = getfield_boundscheck(argtypes)
     nothrow = getfield_nothrow(𝕃, argtypes, bcheck)
+    ismod = hasintersect(widenconst_split(obj), Module)
     if is_relocatable_ptr_field(argtypes[1], argtypes[2])
         if !ismutabletype(widenconst_split(obj)) || is_mutation_free_argtype(obj)
             # access to immutable / mutation-free types is not modelled by `inaccessiblememonly`
@@ -3160,6 +3161,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
         else
             consistent = CONSISTENT_IF_INACCESSIBLEMEMONLY
         end
+    elseif ismod
+        consistent = ALWAYS_FALSE
     elseif is_immutable_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # :consistent if the argtype is immutable or the field is const
         consistent = ALWAYS_TRUE
@@ -3181,7 +3184,7 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     else
         noub = ALWAYS_TRUE
     end
-    if hasintersect(widenconst_split(obj), Module)
+    if ismod
         # Modeled more precisely in abstract_eval_getglobal
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_relocatable_ptr_field(argtypes[1], argtypes[2])
