@@ -3253,7 +3253,7 @@ end
     sig = Tuple{
         Compiler.IRCode, Int, Int, Compiler.SSADefUse, Compiler.InliningState,
         Compiler.LazyDomtree, Compiler.LazyPostDomtree,
-        Compiler.CallInfo,
+        Compiler.CallInfo, Bool,
     }
     src = code_typed1(Compiler.try_resolve_finalizer!, sig)
     # `finalizer_stmt` should be narrowed to `Expr` so `length(finalizer_stmt.args) >= 4`
