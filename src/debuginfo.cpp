@@ -86,14 +86,17 @@ static void processFDEs(const char *EHFrameAddr, size_t EHFrameSize, callback f)
 }
 #endif
 
-jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer)
+jl_code_instance_t *JITDebugInfoRegistry::lookupCodeInstance(size_t pointer, jl_debuginfo_t **debuginfo)
 {
     if (!jl_lock_profile_rd())
         return nullptr;
     auto region = cimap.lower_bound(pointer);
     jl_code_instance_t *linfo = NULL;
-    if (region != cimap.end() && pointer < region->first + region->second.first)
-        linfo = region->second.second;
+    if (region != cimap.end() && pointer < region->first + region->second.size) {
+        linfo = region->second.ci;
+        if (debuginfo)
+            *debuginfo = region->second.debuginfo;
+    }
     jl_unlock_profile();
     return linfo;
 }
@@ -453,9 +456,11 @@ void JITDebugInfoRegistry::registerJITObject(
                 (uint8_t*)(uintptr_t)SectionLoadAddr, (size_t)SectionSize, UnwindData);
 #endif
         jl_code_instance_t *codeinst = NULL;
+        jl_debuginfo_t *debuginfo = NULL;
         auto it = sym_to_ci.find(sName);
         if (it != sym_to_ci.end()) {
             codeinst = it->second;
+            debuginfo = Info.ci_debuginfo.lookup(codeinst);
         }
         // opaque-closure code instances were made global roots when they were
         // emitted (see jl_emit_codeinsts_to_jit_impl).
@@ -463,7 +468,7 @@ void JITDebugInfoRegistry::registerJITObject(
         JL_GC_PROMISE_ROOTED(codeinst);
         jl_profile_atomic([&]() JL_NOTSAFEPOINT {
             if (codeinst)
-                cimap[Addr] = std::make_pair(Size, codeinst);
+                cimap[Addr] = {Size, codeinst, debuginfo};
             hassection = true;
             objectmap.insert(std::pair{SectionLoadAddr, SectionInfo{
                 ObjectCopy,
@@ -1380,7 +1385,7 @@ extern "C" JL_DLLEXPORT_CODEGEN int jl_getFunctionInfo_impl(jl_frame_t **frames_
     uint64_t slide;
     uint64_t symsize;
     if (jl_DI_for_fptr(pointer, &symsize, &slide, &Section, &context)) {
-        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer);
+        frames[0].ci = getJITDebugRegistry().lookupCodeInstance(pointer, &frames[0].debuginfo);
         int nf = lookup_pointer(Section, context, frames_out, pointer, slide, true, noInline);
         if (nf == 1 && !(*frames_out)[0].func_name) {
             // There is no debug info for this code, for example because it is a jlcall wrapper.

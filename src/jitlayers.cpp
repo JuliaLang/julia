@@ -291,6 +291,7 @@ jl_emitted_output_t jl_codegen_output_t::finish(std::unique_ptr<LLVMContext> ctx
                               funcs.invoke ? intern(funcs.invoke->getName()) : nullptr,
                               funcs.specptr ? intern(funcs.specptr->getName()) : nullptr};
     }
+    info->ci_debuginfo = std::move(ci_debuginfo);
     for (auto &[call, target] : call_targets)
         info->call_targets[call] = intern(target.decl->getName());
     for (auto [val, gv] : global_targets) {
@@ -539,6 +540,16 @@ jl_emit_codeinsts_to_jit_impl(jl_code_instance_t **codeinsts, jl_code_info_t **s
         if (!jl_emit_codeinst(out, codeinst, src)) { // contains safepoints
             JL_GC_POP();
             return;
+        }
+
+        // If the source of `codeinst` was discarded, `src` is from inferring it again (see
+        // add_codeinsts_to_jit!) and may be optimized differently, for example with other
+        // calls inlined. The debuginfo of `codeinst` still describes the discarded source, so
+        // keep that of `src`, for backtraces to look up the statements of this code in.
+        if (src && src->debuginfo) {
+            jl_debuginfo_t *debuginfo = jl_atomic_load_relaxed(&codeinst->debuginfo);
+            if (!debuginfo || !jl_egal((jl_value_t*)debuginfo, (jl_value_t*)src->debuginfo))
+                out.ci_debuginfo[codeinst] = (jl_debuginfo_t*)jl_as_global_root((jl_value_t*)src->debuginfo, 1);
         }
 
         // contains safepoints

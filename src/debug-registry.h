@@ -141,7 +141,12 @@ private:
     typedef rev_map<uint64_t, jl_object_file_entry_t> objfilemap_t;
 
     objectmap_t objectmap{};
-    rev_map<size_t, std::pair<size_t, jl_code_instance_t *>> cimap{};
+    struct CodeInstanceInfo {
+        size_t size;
+        jl_code_instance_t *ci;
+        jl_debuginfo_t *debuginfo; // of the code, if it is not that of `ci`
+    };
+    rev_map<size_t, CodeInstanceInfo> cimap{};
 
     Locked<llvm::DenseMap<uint64_t, image_info_t>> image_info{};
 
@@ -154,7 +159,7 @@ public:
 
     libc_frames_t libc_frames{};
 
-    jl_code_instance_t *lookupCodeInstance(size_t pointer) JL_NOTSAFEPOINT;
+    jl_code_instance_t *lookupCodeInstance(size_t pointer, jl_debuginfo_t **debuginfo = nullptr) JL_NOTSAFEPOINT;
     void registerJITObject(const llvm::object::ObjectFile &Object,
                            std::function<uint64_t(const llvm::StringRef &)> getLoadAddress,
                            const jl_linker_info_t &Info) JL_NOTSAFEPOINT;

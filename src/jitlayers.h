@@ -374,6 +374,7 @@ private:
 
 struct jl_linker_info_t {
     DenseMap<jl_code_instance_t *, jl_codeinst_funcs_t<orc::SymbolStringPtr>> ci_funcs;
+    DenseMap<jl_code_instance_t *, jl_debuginfo_t *> ci_debuginfo;
     // Key on the enum's underlying integer type: LLVM's DenseMapInfo requires
     // sentinel keys outside the key's value range, which an unfixed C enum
     // (jl_invoke_api_t) cannot represent (see LLVM 22 DenseMapInfo<Enum>).
@@ -431,6 +432,9 @@ public:
     DenseMap<std::pair<jl_code_instance_t *, std::underlying_type_t<jl_invoke_api_t>>, jl_codegen_call_target_t>
         call_targets;
     DenseMap<jl_code_instance_t *, jl_llvm_functions_t> ci_funcs;
+    // The debuginfo of the source of the code in ci_funcs, where it is not the debuginfo of
+    // the CodeInstance. Must be globally rooted, for the JIT to keep it for backtraces.
+    DenseMap<jl_code_instance_t *, jl_debuginfo_t *> ci_debuginfo;
     SmallVector<std::pair<jl_code_instance_t *, GlobalVariable *>, 0> external_fns;
 
     SmallVector<cfunc_decl_t,0> cfuncs;
