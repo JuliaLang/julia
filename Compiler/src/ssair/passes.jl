@@ -140,8 +140,12 @@ function has_safe_def(
     isempty(worklist) && return false
     while !isempty(worklist)
         pred = pop!(worklist)
-        # if this block has already been examined, bail out to avoid infinite cycles
-        pred in seen && return false
+        # The virtual predecessor 0 of a catch block stands for the exceptions that lead there.
+        # The block of the `:enter` is a predecessor, too, and a field that is defined there is
+        # still defined after an exception. (The walk ends at the `new` before it gets to the
+        # predecessor 0 of the entry block.)
+        pred == 0 && continue
+        pred in seen && continue
         idx = last(ir.cfg.blocks[pred].stmts)
         # NOTE `idx` isn't a load, thus we can use inclusive condition within the `find_def_for_use`
         def, _, _ = find_def_for_use(ir, domtree, allblocks, du, idx, true)
@@ -2042,15 +2046,12 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
                 end
                 for b in phiblocks
                     n = ir[phinodes[b]][:stmt]::PhiNode
-                    result_t = Bottom
                     for p in ir.cfg.blocks[b].preds
                         push!(n.edges, p)
-                        v = compute_value_for_block(ir, domtree, allblocks, du, phinodes, fidx, p)
-                        push!(n.values, v)
-                        result_t = tmerge(𝕃ₒ, result_t, argextype(v, ir))
+                        push!(n.values, compute_value_for_block(ir, domtree, allblocks, du, phinodes, fidx, p))
                     end
-                    ir[phinodes[b]][:type] = result_t
                 end
+                type_inserted_phis!(ir, sort!(phiblocks), phinodes, 𝕃ₒ)
                 # keep the types inference narrowed the reads to, which we can check
                 # only now that the types of the inserted phis are known
                 for use in du.uses
@@ -2098,6 +2099,30 @@ function sroa_mutables!(ir::IRCode, defuses::IdDict{Int,Tuple{SPCSet,SSADefUse}}
 
         @label skip
     end
+end
+
+# Set the types of the φ-nodes that `sroa_mutables!` inserted for a field, once all of them have
+# their values. They can use each other, and do so in a cycle if there is a loop. So start at
+# `Union{}` and merge the types of the values until nothing changes. If `phiblocks` is sorted,
+# this takes few rounds, because a φ-node mostly uses those of earlier blocks.
+function type_inserted_phis!(ir::IRCode, phiblocks::Vector{Int}, phinodes::IdDict{Int,SSAValue}, 𝕃ₒ::AbstractLattice)
+    for b in phiblocks
+        ir[phinodes[b]][:type] = Bottom
+    end
+    changed = true
+    while changed
+        changed = false
+        for b in phiblocks
+            inst = ir[phinodes[b]]
+            for v in (inst[:stmt]::PhiNode).values
+                val_t = argextype(v, ir)
+                ⊑(𝕃ₒ, val_t, inst[:type]) && continue
+                inst[:type] = tmerge(𝕃ₒ, inst[:type], val_t)
+                changed = true
+            end
+        end
+    end
+    return nothing
 end
 
 function form_new_preserves(origex::Expr, intermediaries::Union{Vector{Int},SPCSet}, new_preserves::Vector{Any})
