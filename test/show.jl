@@ -1978,6 +1978,14 @@ end
 RecordingDisplay() = RecordingDisplay(Any[])
 Base.display(d::RecordingDisplay, x::Int) = (push!(d.log, x); :plain)
 Base.display(d::RecordingDisplay, ::MIME"text/foo", x) = (push!(d.log, x); :foo)
+# `display(::AmbiguousDisplay, ::AmbiguouslyDisplayed)` is ambiguous, also with a MIME type.
+abstract type AbstractAmbiguousDisplay <: AbstractDisplay end
+struct AmbiguousDisplay <: AbstractAmbiguousDisplay end
+struct AmbiguouslyDisplayed end
+Base.display(::AmbiguousDisplay, x) = nothing
+Base.display(::AmbiguousDisplay, ::MIME, x) = nothing
+Base.display(::AbstractAmbiguousDisplay, ::AmbiguouslyDisplayed) = nothing
+Base.display(::AbstractAmbiguousDisplay, ::MIME, ::AmbiguouslyDisplayed) = nothing
 # Fails the way a display does when it can't handle a value, so lower displays get a turn.
 struct RejectingDisplay <: AbstractDisplay end
 Base.display(::RejectingDisplay, x) = show(devnull, MIME("image/x-none"), x)
@@ -2032,6 +2040,20 @@ Base.show(io::IO, m::MIME"image/x-none", ::ForwardingShow) = show(io, m, 1)
             @test_throws MethodError f("text/bar", 1)
             @test_throws MethodError f(MIME("text/bar"), 1)
         end
+
+        # If the call of `display` is ambiguous, lower displays get a turn, and the error says so.
+        pushdisplay(AmbiguousDisplay())
+        let x = AmbiguouslyDisplayed()
+            for f in (display, redisplay)
+                @test_throws ["display(::", "AmbiguousDisplay, ::", "AmbiguouslyDisplayed) is ambiguous"] f(x)
+                for mime in ("text/bar", MIME("text/bar"))
+                    @test_throws ["display(::", "AmbiguousDisplay, ::MIME{Symbol(\"text/bar\")}, ::",
+                                  "AmbiguouslyDisplayed) is ambiguous"] f(mime, x)
+                end
+                @test f("text/foo", x) === f(MIME("text/foo"), x) === :foo
+            end
+        end
+        @test popdisplay() === AmbiguousDisplay()
 
         # A display that can't handle the value passes it down, other errors are not hidden.
         pushdisplay(RejectingDisplay())

@@ -395,7 +395,7 @@ function display(@nospecialize x)
             end
         end
     end
-    throw(MethodError(display, (x,)))
+    throw(undisplayable_error(display, x))
 end
 
 function display(m::MIME, @nospecialize x)
@@ -409,7 +409,22 @@ function display(m::MIME, @nospecialize x)
             end
         end
     end
-    throw(MethodError(display, (m, x)))
+    throw(undisplayable_error(display, m, x))
+end
+
+# The error to throw if no display in the stack took `args`; `f` is `display` or `redisplay`.
+# `xdisplayable` is false for an ambiguous call, too. If that is why a display was skipped, this
+# is the error of that call, because it lists the methods. If there are several such displays,
+# it is the bottom one, which would have been the last resort.
+function undisplayable_error(f, @nospecialize args...)
+    for d in displays
+        xdisplayable(d, args...) && continue
+        dargs = (d, args...)
+        if !isempty(Base.methods_including_ambiguous(display, Base.typesof(dargs...)))
+            return MethodError(display, dargs, Base.tls_world_age())
+        end
+    end
+    return MethodError(f, args)
 end
 
 displayable(d::D, ::MIME{mime}) where {D<:AbstractDisplay,mime} =
@@ -454,7 +469,7 @@ function redisplay(@nospecialize x)
             end
         end
     end
-    throw(MethodError(redisplay, (x,)))
+    throw(undisplayable_error(redisplay, x))
 end
 
 function redisplay(m::Union{MIME,AbstractString}, @nospecialize x)
@@ -468,7 +483,7 @@ function redisplay(m::Union{MIME,AbstractString}, @nospecialize x)
             end
         end
     end
-    throw(MethodError(redisplay, (m, x)))
+    throw(undisplayable_error(redisplay, MIME(m), x))
 end
 
 # default redisplay is simply to call display
