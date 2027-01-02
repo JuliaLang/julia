@@ -4664,13 +4664,20 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
         int interpretable = !jl_code_requires_compiler(src, 0);
         JL_GC_POP();
         if (interpretable) {
-            jl_debuginfo_t *di = NULL;
-            jl_svec_t *edges = jl_emptysvec;
-            jl_code_instance_t *codeinst = jl_new_codeinst(mi, jl_nothing,
-                (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type, NULL, NULL,
-                0, 1, ~(size_t)0, 0, jl_nothing, di, edges);
-            jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
-            jl_mi_cache_insert(mi, codeinst);
+            if (jl_is_method(def) && def->source == NULL && def->generator == NULL) {
+                // An opaque closure constructed from optimized IR. Its only CodeInstance has the code.
+                codeinst = jl_atomic_load_relaxed(&mi->cache);
+                jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
+            }
+            else {
+                jl_debuginfo_t *di = NULL;
+                jl_svec_t *edges = jl_emptysvec;
+                codeinst = jl_new_codeinst(mi, jl_nothing,
+                    (jl_value_t*)jl_any_type, (jl_value_t*)jl_any_type, NULL, NULL,
+                    0, 1, ~(size_t)0, 0, jl_nothing, di, edges);
+                jl_atomic_store_release(&codeinst->invoke, jl_fptr_interpret_call);
+                jl_mi_cache_insert(mi, codeinst);
+            }
             promote_cache_method(F, args, nargs, world, mi, mi == mi2 ? mi->specTypes : normalize_to_cacheable_sig(mi), cause);
             return codeinst;
         }
