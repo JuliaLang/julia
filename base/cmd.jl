@@ -605,13 +605,19 @@ redir_out(src::AbstractString, dest::AbstractCmd) = CmdRedirect(dest, FileRedire
 redir_err(src::AbstractCmd, dest::AbstractString) = CmdRedirect(src, FileRedirect(dest, false), STDERR_NO)
 redir_out_append(src::AbstractCmd, dest::AbstractString) = CmdRedirect(src, FileRedirect(dest, true), STDOUT_NO)
 redir_err_append(src::AbstractCmd, dest::AbstractString) = CmdRedirect(src, FileRedirect(dest, true), STDERR_NO)
+redir_out_append(src::AbstractCmd, dest::FileRedirect) = redir_out_append(src, dest.filename)
+redir_err_append(src::AbstractCmd, dest::FileRedirect) = redir_err_append(src, dest.filename)
+# Only files can be appended to: for a stream or another command, `append` makes no difference.
+redir_out_append(src::AbstractCmd, dest::Union{AbstractCmd,Redirectable}) = redir_out(src, dest)
+redir_err_append(src::AbstractCmd, dest::Union{AbstractCmd,Redirectable}) = redir_err(src, dest)
 
 """
     pipeline(command; stdin, stdout, stderr, append=false)
 
 Redirect I/O to or from the given `command`. Keyword arguments specify which of the
 command's streams should be redirected. `append` controls whether file output appends to the
-file. This is a more general version of the 2-argument `pipeline` function.
+file, and is ignored for output to a stream or another command.
+This is a more general version of the 2-argument `pipeline` function.
 `pipeline(from, to)` is equivalent to `pipeline(from, stdout=to)` when `from` is a command,
 and to `pipeline(to, stdin=from)` when `from` is another kind of data source.
 The redirects are applied in the order `stdin`, `stdout`, `stderr`, and any redirects of
