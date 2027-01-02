@@ -77,6 +77,24 @@ syntax: malformed `call`
 └───Expression: ::tombstone
 
 ########################################
+# Error: Invalid syntax in the function of a call
+(() -> (const x = 1; x))()
+#---------------------
+syntax: unsupported `const` inside function
+@ :1
+(() -> (const x = 1; x))()
+#       └─────────┘
+
+########################################
+# Error: Invalid syntax in the function of a call with keyword arguments
+(() -> break)(x; a=1)
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+(() -> break)(x; a=1)
+#      └───┘
+
+########################################
 # Simple broadcast
 x .* y .+ f.(z)
 #---------------------
@@ -329,6 +347,24 @@ x[i,end] .= y
 6   (call top.broadcasted top.identity %₅)
 7   (call top.materialize! %₄ %₆)
 8   (return %₄)
+
+########################################
+# Error: Invalid syntax in a call on the left hand side of in-place broadcast
+f(() -> break) .= y
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+f(() -> break) .= y
+#       └───┘
+
+########################################
+# Error: Invalid syntax in a call on the left hand side of broadcasted update
+f(() -> break) .+= y
+#---------------------
+syntax: unlabeled `break` outside of a `while` or `for` loop
+@ :1
+f(() -> break) .+= y
+#       └───┘
 
 ########################################
 # <: as a function call

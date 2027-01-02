@@ -601,11 +601,11 @@ vst1_call(vcx, st) = @stm st begin
             @fail(st, "cglobal must have one or two arguments")) &
         allv(vst1_call_arg, vcx, args)
     [:call f [:parameters kwargs...] args...] ->
-        (vst1_ident(vcx, f) | vst1(vcx, f)) &
+        vst1(vcx, f) &
         allv(vst1_call_arg, vcx, args) &
         allv(vst1_call_kwarg, vcx, kwargs)
     [:call f args...] ->
-        (vst1_ident(vcx, f) | vst1(vcx, f)) &
+        vst1(vcx, f) &
         allv(vst1_call_arg, vcx, args)
     [:call _...] -> @fail(st, "malformed `call`")
     _ -> unknown()
@@ -1044,7 +1044,9 @@ vst1_assign_lhs_nontuple(vcx, st; in_const=false, in_tuple=false) = @stm st begi
         vst1_ident(vcx, st; lhs=true)
 end
 
-vst1_dotassign_lhs(vcx, st) = vst1_assign_lhs(vcx, st) | vst1(vcx, st)
+# The left side of `.=` is evaluated like any other expression, so if it is
+# invalid, prefer the errors from `vst1` to those for an assignment target.
+vst1_dotassign_lhs(vcx, st) = vst1(vcx, st) | vst1_assign_lhs(vcx, st)
 
 # TODO: more validation is possible here, e.g. when row/nrow can show up in ncat
 vst1_arraylike(vcx, st) = @stm st begin
