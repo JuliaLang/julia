@@ -600,6 +600,14 @@
         @test parsestmt("var\"\\\\\\\"\"") == Symbol("\\\"")
         @test parsestmt("var\"\\\\x\"")    == Symbol("\\\\x")
         @test parsestmt("var\"x\"+y")      == Expr(:call, :+, :x, :y)
+
+        # The name is not normalized, unlike that of an ordinary identifier
+        @testset "var\"$(escape_string(s))\"" for s in
+                ("e\u0301", "\u00b5", "\u025b", "\u00b7", "\u0387", "\u2212", "\u210f", "c (\u00b5M)")
+            @test parsestmt("var\"$s\"")    === Symbol(s)
+            @test parsestmt("a.var\"$s\"")  == Expr(:., :a, QuoteNode(Symbol(s)))
+            @test parsestmt("@var\"$s\" a") == Expr(:macrocall, Symbol("@", s), LineNumberNode(1), :a)
+        end
     end
 
     @testset "vect" begin
