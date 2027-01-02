@@ -355,8 +355,26 @@ function emit_simple_assignment(ctx, srcref, lhs, rhs, op=:(=))
             rhs
         ])
     else
-        emit(ctx, @ast ctx srcref [op lhs rhs])
+        loc = !is_valid_ir_argument(ctx, rhs) && is_within_source(rhs, srcref) ? rhs : srcref
+        emit(ctx, @ast ctx loc [op lhs rhs])
     end
+end
+
+# Whether the source code of `ex` is part of that of `outer`, e.g. the right-hand side of an
+# assignment as written, rather than code that desugaring generated for an enclosing form.
+# Code from the same macro call is compared by its source in the macro expansion.
+function is_within_source(ex::SyntaxTree, outer::SyntaxTree)
+    src, outer_src = unexpanded_sourceref(ex), unexpanded_sourceref(outer)
+    is_within_ref(src, outer_src) || return false
+    if first_byte(src) == first_byte(outer_src) && last_byte(src) == last_byte(outer_src)
+        return is_within_ref(sourceref(ex), sourceref(outer))
+    end
+    return true
+end
+is_within_ref(@nospecialize(src), @nospecialize(outer)) = false
+function is_within_ref(src::SourceRef, outer::SourceRef)
+    return src.code === outer.code &&
+        first_byte(outer) <= first_byte(src) && last_byte(src) <= last_byte(outer)
 end
 
 function emit_assignment(ctx, srcref, lhs, rhs, op=:(=))

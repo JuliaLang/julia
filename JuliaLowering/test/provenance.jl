@@ -15,6 +15,16 @@ function test_byte_precise(di::Core.DebugInfo, nstmts::Int)
     end
 end
 
+function frames_to(f, name, args...)
+    frames = try
+        Base.invokelatest(f, args...)
+        @test false=="expected error"
+    catch
+        stacktrace(catch_backtrace())
+    end
+    return frames[1:findfirst(x->x.func===name, frames)]
+end
+
 @testset "SourceByteTable roundtrip" begin
     st_thunk = jl_lower(test_mod, JuliaSyntax.parsestmt(SyntaxTree, "1 + 2 - \n 3"); edition=JL_NEW_EDITION)
     st = st_thunk[1]
@@ -48,16 +58,6 @@ end
 end
 
 @testset "Assignments sunk into blocks are located at their last expressions" begin
-    function frames_to(f, name)
-        frames = try
-            Base.invokelatest(f, 1)
-            @test false=="expected error"
-        catch
-            stacktrace(catch_backtrace())
-        end
-        return frames[1:findfirst(x->x.func===name, frames)]
-    end
-
     let f = JuliaLowering.include_string(test_mod, """
         function f_assign_block_value(x)
             v = begin
@@ -67,7 +67,7 @@ end
             return v
         end
         """)
-        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_value)))
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_value, 1)))
         @test (fl.line, fl.col) == (4, 9)
     end
     let f = JuliaLowering.include_string(test_mod, raw"""
@@ -84,7 +84,7 @@ end
             end
         end
         """)
-        frames = frames_to(f, :f_assign_block)
+        frames = frames_to(f, :f_assign_block, 1)
         @test frames[end-1].func === Symbol("macro expansion")
         @test Base.StackTraces.frame_location(frames[end-1]).line == 10
     end
@@ -96,7 +96,7 @@ end
             end
         end
         """))
-        frames = frames_to(f, :f_assign_block_parsed)
+        frames = frames_to(f, :f_assign_block_parsed, 1)
         @test frames[end-1].func === Symbol("macro expansion")
         @test Base.StackTraces.frame_location(frames[end-1]).line == 4
     end
@@ -111,8 +111,80 @@ end
                                           LineNumberNode(300, :myfile),
                                           :(sin(y, "a")))),
                       :v)))
-        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_expr)))
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assign_block_expr, 1)))
         @test fl.line == 300
+    end
+end
+
+@testset "Assignments are located at the values they compute" begin
+    let f = JuliaLowering.include_string(test_mod, """
+        function f_assigns_call(x)
+            y =
+                sin(x)
+            return y
+        end
+        """)
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_assigns_call, "a")))
+        @test (fl.line, fl.col) == (3, 9)
+    end
+    let f = JuliaLowering.include_string(@newmod(provenance_macro_call, Main, JL_NEW_EDITION), raw"""
+        macro assign_call(x)
+            @legacy_quote_to_syntax quote
+                y =
+                    sin($x)
+                y
+            end
+        end
+        f_assign_call(x) = @assign_call(x)
+        """)
+        frames = frames_to(f, :f_assign_call, "a")
+        @test frames[end-1].func === Symbol("macro expansion")
+        fl = Base.StackTraces.frame_location(frames[end-1])
+        @test (fl.line, fl.col) == (4, 13)
+    end
+    let f = JuliaLowering.include_string(@newmod(provenance_macro_arg, Main, JL_NEW_EDITION), raw"""
+        macro assign_arg(x)
+            @legacy_quote_to_syntax quote
+                y = $x
+                y
+            end
+        end
+        f_assign_arg(x) = @assign_arg sin(x)
+        """)
+        frames = frames_to(f, :f_assign_arg, "a")
+        @test all(fr -> fr.func !== Symbol("macro expansion"), frames)
+        fl = Base.StackTraces.frame_location(last(frames))
+        @test (fl.line, fl.col, fl.line_end, fl.col_end) == (7, 31, 7, 36)
+    end
+end
+
+@testset "Assignments of values generated for enclosing forms keep their locations" begin
+    let f = JuliaLowering.include_string(test_mod, """
+        function f_iterates(xs, ys)
+            for a in xs, b in ys
+                nothing
+            end
+        end
+        """)
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_iterates, nothing, 1:1)))
+        @test (fl.line, fl.col) == (2, 8)
+        fl = Base.StackTraces.frame_location(last(frames_to(f, :f_iterates, 1:1, nothing)))
+        @test (fl.line, fl.col) == (2, 17)
+    end
+    let f = JuliaLowering.include_string(@newmod(provenance_macro_for, Main, JL_NEW_EDITION), raw"""
+        macro visit(xs, ys)
+            @legacy_quote_to_syntax quote
+                for a in $xs, b in $ys
+                    nothing
+                end
+            end
+        end
+        f_visits(xs, ys) = @visit(xs, ys)
+        """)
+        frames = frames_to(f, :f_visits, 1:1, nothing)
+        @test frames[end-1].func === Symbol("macro expansion")
+        fl = Base.StackTraces.frame_location(frames[end-1])
+        @test (fl.line, fl.col) == (3, 22)
     end
 end
 
