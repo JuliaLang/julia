@@ -258,6 +258,25 @@ let r, t, sock
     @test fetch(t)
 end
 
+@testset "reads of a LibuvStream keep the mark" begin # issue #24465
+    nb = Base.SZ_UNBUFFERED_IO + 100
+    data = rand(UInt8, 3nb)
+    for readsome in (s -> read(s, 10), s -> read(s, nb), s -> read(s, 4nb),
+                     s -> read!(s, Vector{UInt8}(undef, nb)), readavailable, read)
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        writer = @async (write(p, data); closewrite(p))
+        mark(p)
+        bytes = readsome(p)
+        @test !isempty(bytes) && bytes == first(data, length(bytes))
+        @test ismarked(p)
+        @test reset(p) == 0
+        @test read(p) == data
+        wait(writer)
+        close(p)
+    end
+end
+
 # issue #4535
 exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
 if valgrind_off
