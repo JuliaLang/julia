@@ -2313,6 +2313,9 @@ end
 
     @test min(CartesianIndex((2,3)), CartesianIndex((5,2))) == CartesianIndex((2,2))
     @test max(CartesianIndex((2,3)), CartesianIndex((5,2))) == CartesianIndex((5,3))
+    # minmax agrees with min and max, not with isless (issue #60934)
+    @test minmax(CartesianIndex((2,3)), CartesianIndex((5,2))) == (CartesianIndex((2,2)), CartesianIndex((5,3)))
+    @test minmax(CartesianIndex((5,2)), CartesianIndex((2,3))) == (CartesianIndex((2,2)), CartesianIndex((5,3)))
 
     @test Tuple(I1) == (2,3,0)
 
