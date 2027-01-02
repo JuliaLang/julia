@@ -1139,7 +1139,7 @@ julia> findmin(abs2, A, dims=2)
 """
 findmin(f, A::AbstractArray; dims::D=:) where {D} = _findmin(f, A, dims)
 
-function _findmin(f, A, region::D) where {D}
+function _findmin(f::F, A, region::D) where {F,D}
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0
@@ -1147,9 +1147,7 @@ function _findmin(f, A, region::D) where {D}
         end
         similar(A, promote_op(f, eltype(A)), ri), zeros(eltype(keys(A)), ri)
     else
-        fA = f(first(A))
-        findminmax!(f, isgreater, fill!(similar(A, _findminmax_inittype(f, A), ri), fA),
-                    zeros(eltype(keys(A)), ri), A)
+        _findminmax(f, isgreater, A, ri)
     end
 end
 
@@ -1212,7 +1210,7 @@ julia> findmax(abs2, A, dims=2)
 """
 findmax(f, A::AbstractArray; dims::D=:) where {D} = _findmax(f, A, dims)
 
-function _findmax(f, A, region::D) where {D}
+function _findmax(f::F, A, region::D) where {F,D}
     ri = reduced_indices0(A, region)
     if isempty(A)
         if prod(map(length, reduced_indices(A, region))) != 0
@@ -1220,10 +1218,28 @@ function _findmax(f, A, region::D) where {D}
         end
         similar(A, promote_op(f, eltype(A)), ri), zeros(eltype(keys(A)), ri)
     else
-        fA = f(first(A))
-        findminmax!(f, isless, fill!(similar(A, _findminmax_inittype(f, A), ri), fA),
-                    zeros(eltype(keys(A)), ri), A)
+        _findminmax(f, isless, A, ri)
     end
+end
+
+function _findminmax(f::F, op::OP, A, ri) where {F,OP}
+    T = _findminmax_inittype(f, A)
+    Tf = promote_op(f, eltype(A))
+    Rind = zeros(eltype(keys(A)), ri)
+    if Tf <: T
+        return findminmax!(f, op, fill!(similar(A, T, ri), f(first(A))), Rind, A)
+    end
+    return _findminmax_widen(f, op, T, Tf, Rind, A, ri)
+end
+
+# `f` may return values that are not of the expected type `T`. Compare them as they are, in an
+# array that can hold all of them, and choose the element type of the result at the end.
+function _findminmax_widen(f::F, op::OP, ::Type{T}, ::Type{Tf}, Rind, A, ri) where {F,OP,T,Tf}
+    Rval = fill!(similar(Array{Union{T,Tf}}, ri), f(first(A)))
+    findminmax!(f, op, Rval, Rind, A)
+    # Keep the usual case type stable, which `_findminmax_eltype` is not.
+    all(x -> x isa T, Rval) && return copyto!(similar(A, T, ri), Rval), Rind
+    return copyto!(similar(A, _findminmax_eltype(T, Rval), ri), Rval), Rind
 end
 
 function _findminmax_inittype(f, A::AbstractArray)
@@ -1234,6 +1250,22 @@ function _findminmax_inittype(f, A::AbstractArray)
     # certainly, some predicate functions return Bool, but not all.
     # Else, return the type of the transformation.
     return v0 isa T ? T : Missing <: eltype(A) ? Union{Missing, typeof(v0)} : typeof(v0)
+end
+
+# The element type for the values `R` found by `findminmax!`, if some are not of the expected
+# type `T`. This does not depend on what inference knows about `f`.
+function _findminmax_eltype(::Type{T}, R::AbstractArray) where {T}
+    S = mapreduce(typeof, promote_type, R)
+    P = promote_type(T, S) <: T ? T : S
+    # Promotion can throw for negative numbers and round large integers. In that case, let the
+    # values keep their types.
+    isunsigned = nonmissingtype(P) <: Union{Unsigned,Rational{<:Unsigned}}
+    function isexact(x)
+        x isa P && return true
+        isunsigned && x isa Real && x < 0 && return false
+        return isequal(convert(P, x), x)
+    end
+    return all(isexact, R) ? P : mapreduce(typeof, promote_typejoin, R)
 end
 
 reducedim1(R) = length(axes1(R)) == 1
