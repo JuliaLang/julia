@@ -3101,16 +3101,27 @@ precompile_test_harness("Issue #52063") do load_path
     catch e
         @test e isa SystemError
         @test e.prefix == "opening file or folder $(repr(fname))"
+        @test e.errnum == Libc.ENOENT
         true
     end
     touch(fname)
     @test include_dependency(fname) === nothing
+    not_in_dir = joinpath(fname, "file")
+    @test try
+        include_dependency(not_in_dir); false
+    catch e
+        @test e isa SystemError
+        @test e.prefix == "opening file or folder $(repr(not_in_dir))"
+        @test e.errnum == (Sys.iswindows() ? Libc.ENOENT : Libc.ENOTDIR)
+        true
+    end
     chmod(fname, 0x000)
     @test try
         include_dependency(fname); false
     catch e
         @test e isa SystemError
         @test e.prefix == "opening file or folder $(repr(fname))"
+        @test e.errnum == Libc.EACCES
         true
     end skip = (Sys.isunix() && Libc.geteuid() == 0)
     dir = mktempdir() do dir
@@ -3121,6 +3132,7 @@ precompile_test_harness("Issue #52063") do load_path
         catch e
             @test e isa SystemError
             @test e.prefix == "opening file or folder $(repr(dir))"
+            @test e.errnum == Libc.EACCES
             true
         end skip = (Sys.isunix() && Libc.geteuid() == 0)
         dir
