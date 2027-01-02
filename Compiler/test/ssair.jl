@@ -132,6 +132,40 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# Test that killing a long chain of blocks doesn't overflow the stack
+let
+    # Only block n+1 leads to the chain from block 2 to block n
+    dead_chain(n) = make_ircode(Any[
+        GotoNode(n + 1), (GotoNode(i + 1) for i in 2:n)..., GotoIfNot(true, 2), ReturnNode(0)]; verify=false)
+    is_killed(ir, n) = ir.cfg.blocks[n + 1].preds == [1] &&
+        all(bb -> isempty(bb.preds) && isempty(bb.succs), ir.cfg.blocks[2:n])
+    ir = dead_chain(100_000)
+    Compiler.kill_edge!(ir, 100_001, 2)
+    @test is_killed(ir, 100_000)
+    ir = Compiler.compact!(dead_chain(50_000), true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test is_killed(ir, 50_000)
+end
+
+# Test that a dead loop is removed if it leads to a block that isn't dead
+let code = Any[
+        # Block 1
+        GotoIfNot(true, 3),
+        # Block 2
+        GotoNode(4),
+        # Block 3
+        GotoIfNot(Argument(1), 6),
+        # Block 4
+        PhiNode(Int32[2, 3], Any[1, 2]),
+        ReturnNode(SSAValue(4)),
+        # Block 5
+        GotoNode(3),
+    ]
+    ir = Compiler.compact!(make_ircode(code; slottypes=Any[Any]), true)
+    @test Compiler.verify_ir(ir) === nothing
+    @test Any[phi.edges => phi.values for phi in ir.stmts.stmt if phi isa PhiNode] == Any[Int32[2] => Any[1]]
+end
+
 # Issue #32579 - Optimizer bug involving type constraints
 function f32579(x::Int, b::Bool)
     if b
