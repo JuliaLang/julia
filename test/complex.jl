@@ -1307,6 +1307,29 @@ end
 # complex with non-concrete eltype
 @test_throws ErrorException complex(Union{Complex{Int}, Nothing}[])
 
+# issue #59462, complex with an array eltype
+struct UninferredComplex59462 <: AbstractVector{Int} end
+Base.size(::UninferredComplex59462) = (2,)
+Base.getindex(::UninferredComplex59462, i::Int) = i
+Base.complex(x::UninferredComplex59462) = Base.inferencebarrier(complex(collect(x)))
+@testset "complex(::AbstractArray{<:AbstractArray})" begin
+    A = [[1, 2], [3]]
+    @test @inferred(complex(A))::Vector{Vector{Complex{Int}}} == A
+    @test @inferred(complex([A]))::Vector{Vector{Vector{Complex{Int}}}} == [A]
+    @test isempty(@inferred(complex(empty(A)))::Vector{Vector{Complex{Int}}})
+    @test @inferred(complex(fill([1])))::Array{Vector{Complex{Int}}, 0} == fill([1])
+    # like `convert`, keep the kind of array, and do not copy without need
+    @test complex(Diagonal([[1 2; 3 4]]))::Diagonal == Diagonal([[1 2; 3 4]])
+    B = [[1im], [2im]]
+    @test complex(B) === B
+    # the type of the elements of the result cannot be inferred
+    x = UninferredComplex59462()
+    @test complex([x])::Vector{Vector{Complex{Int}}} == [[1, 2]]
+    @test complex(fill(x))::Array{Vector{Complex{Int}}, 0} == fill([1, 2])
+    # elements that do not support `complex`
+    @test_throws "`complex` not defined on abstractly-typed arrays" complex([Real[1]])
+end
+
 @testset "ispow2 and iseven/isodd" begin
     @test ispow2(4+0im)
     @test ispow2(0.25+0im)

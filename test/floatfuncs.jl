@@ -103,6 +103,17 @@ end
     @test_throws ErrorException("`float` not defined on abstractly-typed arrays; please convert to a more specific type") float(Real[])
 end
 
+# issue #59462
+@testset "float(::AbstractArray{<:AbstractArray})" begin
+    A = [[1, 2], [3]]
+    @test @inferred(float(A))::Vector{Vector{Float64}} == A
+    @test isempty(@inferred(float(empty(A)))::Vector{Vector{Float64}})
+    @test float([1:2, 3:3]) == [1.0:2.0, 3.0:3.0]
+    B = [[1f0], [2f0]]
+    @test float(B) === B
+    @test_throws "`float` not defined on abstractly-typed arrays" float([Real[1]])
+end
+
 @testset "significant digits" begin
     # (would be nice to have a smart vectorized
     # version of signif)
