@@ -641,9 +641,9 @@ end
 iszero(x::Rational) = iszero(numerator(x))
 isone(x::Rational) = isone(numerator(x)) & isone(denominator(x))
 
-function lerpi(j::Integer, d::Integer, a::Rational, b::Rational)
-    ((d-j)*a)/d + (j*b)/d
-end
+lerpi(j::Integer, d::Integer, a::Rational, b::Rational) = _lerpi(j, d, a, b)
+
+_lerpi(j, d, a::Rational, b::Rational) = ((d-j)*a)/d + (j*b)/d
 
 float(::Type{Rational{T}}) where {T<:Integer} = float(T)
 

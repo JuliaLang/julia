@@ -1887,6 +1887,20 @@ end
     end
 end
 
+@testset "Issue #37276" begin
+    # elements of complex numbers and arrays are as precise as those of a range of reals
+    x, y = big"0.1", big"0.4"
+    @test LinRange(complex(big"0.0"), complex(big"1.0", big"4.0"), 11)[2] == complex(x, y)
+    @test LinRange([big"0.0", 0], [big"1.0", 4], 11)[2] == [x, y]
+    @test LinRange([complex(big"0.0")], [complex(big"1.0", big"4.0")], 11)[2] == [complex(x, y)]
+    @test LinRange(complex(0//1), complex(1//1, 4//1), 11)[2] === 1//10 + 2//5*im
+    @test LinRange([0//1, 1//1], [1//1, 2//1], 11)[2] == [1//10, 11//10]
+    @test LinRange([complex(0//1)], [complex(1//1, 4//1)], 11)[2] == [1//10 + 2//5*im]
+
+    @test all(==(complex(x, y)), LinRange(complex(x, y), complex(x, y), 6))
+    @test all(==([x, y]), LinRange([x, y], [x, y], 6))
+end
+
 @testset "Issue #64272" begin
     @test all(==(0.1), LinRange(0.1, 0.1, 6))
     @test issorted(collect(LinRange(0.9, nextfloat(0.9), 10)))
