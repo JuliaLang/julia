@@ -1739,6 +1739,14 @@ g26453(x::T,y::T) where {S,T>:S} = T
 @test_throws UndefVarError(:T, :static_parameter) g26453(1,1)
 @test issub_strict((Tuple{T,T} where T), (Tuple{T,T} where {S,T>:S}))
 
+# a tuple type must not replace a variable in the lower bound of another one with `Any`
+@test Tuple{Vector{Int}} <: Tuple{Vector{W} where {V, W>:V}}
+
+# types without free variables are not visited: this has 2^64 parts
+let t = foldl((t, _) -> Tuple{t,t}, 1:64; init = Any)
+    @test (Tuple{T,t} where T){Int} === Tuple{Int,t}
+end
+
 # issue #27632
 @test !(Tuple{Array{Int,0}, Int, Vararg{Int}} <: Tuple{AbstractArray{T,N}, Vararg{Int,N}} where {T, N})
 @test !(Tuple{Array{Int,0}, Int, Vararg{Int}} <: Tuple{AbstractArray{T,N}, Vararg{Any,N}} where {T, N})
