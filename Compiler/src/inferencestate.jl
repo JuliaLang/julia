@@ -153,7 +153,7 @@ function kill_def_use!(tpdum::TwoPhaseDefUseMap, def::Int, use::Int)
         useidx = findfirst(idx->tpdum.data[idx] == use, range)
         @assert useidx !== nothing
         idx = range[useidx]
-        while idx < lastindex(range)
+        while idx < last(range)
             ndata = tpdum.data[idx+1]
             ndata == 0 && break
             tpdum.data[idx] = ndata

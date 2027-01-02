@@ -48,6 +48,21 @@ end
     @test elements(bsbmp) == [1, 5]
 end
 
+@testset "TwoPhaseDefUseMap" begin
+    tpdum = Compiler.TwoPhaseDefUseMap(3)
+    for def in (1, 2, 2, 2, 3)
+        Compiler.count!(tpdum, Core.SSAValue(def))
+    end
+    Compiler.complete!(tpdum)
+    for (def, use) in ((1, 11), (2, 21), (2, 22), (2, 23), (3, 31))
+        Compiler.push!(tpdum[def], use)
+    end
+    Compiler.kill_def_use!(tpdum, 2, 21)
+    @test tpdum[1] == [11]
+    @test tpdum[2] == [22, 23]
+    @test tpdum[3] == [31]
+end
+
 @testset "IntDisjointSet" begin
     IntDisjointSet = Compiler.EscapeAnalysis.IntDisjointSet
     s = IntDisjointSet{Int}(2)
