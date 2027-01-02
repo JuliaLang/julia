@@ -521,6 +521,7 @@ function _to_float(number::U, ep) where {U<:Unsigned}
     return reinterpret(F, bits)
 end
 
+# caller has excluded `y == 0`, for which `urem_int` has undefined behavior
 function rem_internal(x::T, y::T) where {T<:IEEEFloat}
     @_terminates_locally_meta
     xuint = reinterpret(Unsigned, x)
@@ -588,6 +589,7 @@ function rem_internal(x::T, y::T) where {T<:IEEEFloat}
 end
 
 function rem(x::T, y::T) where {T<:IEEEFloat}
+    @_noub_meta # `rem_internal` is only reached with `y != 0`
     if isfinite(x) && !iszero(x) && isfinite(y) && !iszero(y)
         return copysign(rem_internal(abs(x), abs(y)), x)
     elseif isinf(x) || isnan(y) || iszero(y)  # y can still be Inf

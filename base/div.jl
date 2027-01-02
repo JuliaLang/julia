@@ -468,6 +468,7 @@ end
 # single truncated division gives the floor. No multiply-back, so a constant `y` lowers to a bare
 # multiply-shift. Division errors are checked on the original operands.
 function div(x::T, y::T, ::typeof(RoundDown)) where T<:BitSigned
+    @_noub_meta # `_sdiv_nocheck` is only reached with a valid divisor
     (iszero(y) | ((x == typemin(T)) & (y == -1))) && throw(DivideError())
     k = 8sizeof(T) - 1
     dsign = y >> k
@@ -486,6 +487,7 @@ function div(x::T, y::T, ::typeof(RoundUp)) where T<:Integer
 end
 # as for `RoundDown`: step `x` toward zero when the signs agree, then round the truncation up
 function div(x::T, y::T, ::typeof(RoundUp)) where T<:BitSigned
+    @_noub_meta # `_sdiv_nocheck` is only reached with a valid divisor
     (iszero(y) | ((x == typemin(T)) & (y == -1))) && throw(DivideError())
     s = ifelse(y < 0, -(x < 0) % T, (x > 0) % T)
     return _sdiv_nocheck(x -% s, y) +% (s != 0)
