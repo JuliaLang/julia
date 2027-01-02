@@ -528,6 +528,15 @@ end
     @test X == Xv
     X2 = get(A, Vector{Int}[[2:4;], [9:-2:-13;]], 0)
     @test X == X2
+    # tuples of index vectors and of other types of ranges, issue #64281
+    @test get(A, ([2:4;], [9:-2:-13;]), 0) == X
+    for I in (([4, 2, 2], [9, 1, 8]), (2:4, [9, 1, 8]), (view([3, 0], :), 8:-1:7),
+              (Int[], [8, 9]), ([4, 5], [1, 2]), ([24, 25, 1],), axes(zeros(4, 9)),
+              (0x02:0x04, big(7):big(9)))
+        X = @inferred get(A, I, 0)
+        @test X == [checkbounds(Bool, A, i...) ? A[i...] : 0 for i in Iterators.product(I...)]
+        @test X == get!(fill(-1, size(X)), A, I, 0)
+    end
 end
 @testset "arrays as dequeues" begin
     l = Any[1]

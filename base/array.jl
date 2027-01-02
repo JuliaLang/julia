@@ -3150,10 +3150,12 @@ function indcopy(A::AbstractArray, I::Union{Vector, GenericMemory})
     dst, src
 end
 
-function indcopy(A::AbstractArray, I::Tuple{Vararg{RangeIndex}})
+function indcopy(A::AbstractArray, I::Tuple{Vararg{Union{AbstractRange, AbstractVector{Int}}}})
     n = length(I)
-    dst::typeof(I) = ntuple(i-> _findin(I[i], index_axis(A, i, n)), n)::typeof(I)
-    src::typeof(I) = ntuple(i-> I[i][dst[i]], n)::typeof(I)
+    inds = ntuple(i-> index_axis(A, i, n), Val(n))
+    # `dst` and `src` can have other types than `I`, e.g. a part of a `OneTo` is a `UnitRange`
+    dst = map(_findin, I, inds)
+    src = map(getindex, I, dst)
     dst, src
 end
 
