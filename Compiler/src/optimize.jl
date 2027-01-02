@@ -386,6 +386,10 @@ function apply_type_unionall_def(@nospecialize(Targ), src::Union{IRCode,Incremen
     return stmt::Expr, body, tvars
 end
 
+# Whether `arg` is the result of a `typeof` call, which is always a concrete `DataType`.
+is_typeof_def(@nospecialize(arg), src::Union{IRCode,IncrementalCompact}) =
+    isa(arg, SSAValue) && is_known_call(src[arg][:stmt], typeof, src)
+
 function new_expr_effect_flags(𝕃ₒ::AbstractLattice, args::Vector{Any}, src::Union{IRCode,IncrementalCompact}, pattern_match=nothing)
     Targ = args[1]
     atyp = argextype(Targ, src)
@@ -483,6 +487,11 @@ function stmt_effect_flags(𝕃ₒ::AbstractLattice, @nospecialize(stmt), @nospe
             f === Core._apply_iterate && return (false, false, false)
             argtypes = Any[argextype(args[arg], src) for arg in 2:length(args)]
             effects = builtin_effects(𝕃ₒ, f, argtypes, rt)
+            if f === Core.apply_type && !is_nothrow(effects) &&
+               apply_type_nothrow(𝕃ₒ, argtypes, rt, (i::Int)->is_typeof_def(args[i+1], src))
+                # e.g. `NamedTuple{names, typeof(args)}`
+                effects = Effects(effects; nothrow=true)
+            end
             consistent = is_consistent(effects)
             effect_free = is_effect_free(effects)
             nothrow = is_nothrow(effects)
