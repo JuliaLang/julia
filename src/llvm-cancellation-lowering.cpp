@@ -12,7 +12,8 @@
 //
 // Additionally, the pass runs on every function codegen marked with the
 // julia.ipo_reset_safe attribute (its own IPO effects are reset_safe - the
-// same condition under which call sites to it may be tagged), even when it
+// same condition under which call sites to it may be tagged - or it is a
+// trampoline that calls such a function through the runtime), even when it
 // contains no cancellation point itself: such a function may execute inside
 // a caller's reset region that was kept open across a reset_safe call.
 // Machinery the runtime inserts implicitly (runtime library calls, dynamic
