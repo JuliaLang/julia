@@ -1368,11 +1368,16 @@ function expand_assignment(ctx, ex, is_const=false)
     kl = head(lhs)
     if kl == :curly
         expand_unionall_def(ctx, ex, lhs, rhs, is_const)
-    elseif head(rhs) == :(=)
+    elseif head(rhs) == :(=) && kl != :bindingid
         # Expand chains of assignments
         # a = b = rhs  ==>  rr=rhs; b=rr; a=rr
+        # A type alias definition ends the chain, since its rhs must be evaluated
+        # in the scope of the type parameters:
+        # a = X{T} = rhs  ==>  rr=(X{T}=rhs); a=rr
+        # (`rr` is a `:bindingid`, so the first of these isn't a chain again)
+        in_chain(ex) = head(ex) === :(=) && head(ex[1]) !== :curly
         stmts = SyntaxList()
-        rhs_end = rhs; while head(rhs_end) === :(=)
+        rhs_end = rhs; while in_chain(rhs_end)
             rhs_end = rhs_end[2]
         end
         if !is_identifier_like(rhs_end)
@@ -1382,7 +1387,7 @@ function expand_assignment(ctx, ex, is_const=false)
             rr = rhs_end
             assign_rr = nothing
         end
-        ex_i = ex; while head(ex_i) === :(=)
+        ex_i = ex; while in_chain(ex_i)
             push!(stmts, @ast ctx ex_i [:(=) ex_i[1] rr])
             ex_i = ex_i[2]
         end

@@ -328,15 +328,40 @@ end
         @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) == true
     end
 
-    # curly (type alias definition) in the middle of a chain
+    # ... and at type alias definitions, where the rhs is in the scope of the
+    # type parameters (JuliaLang/julia#60001)
     @test JuliaLowering.include_string(test_mod, """
     chain_ga = ChainAlias{T} = Vector
     (chain_ga, ChainAlias)
     """) == (Vector, Vector)
-    # but type parameters aren't in scope in the hoisted rhs (same in flisp)
-    @test_throws UndefVarError JuliaLowering.include_string(test_mod, """
-    chain_gb = ChainAlias2{T} = AbstractVector{T}
-    """)
+    @testset "type alias in a chain ($run)" for run in (fl_eval, jl_eval)
+        mod = Module()
+        @test run(mod, """
+        T = 1
+        a1 = A1{T} = Vector{T}
+        (a1, A1)
+        """) == (Vector, Vector)
+        @test run(mod, """
+        const a2 = b2 = A2{S<:Integer, N} = Array{S, N}
+        (a2, b2, A2)
+        """) == ntuple(Returns(Array{S, N} where {S<:Integer, N}), 3)
+        @test Base.invokelatest(isconst, mod, :a2)
+        @test !Base.invokelatest(isconst, mod, :b2)
+        @test Base.invokelatest(isconst, mod, :A2)
+        @test run(mod, """
+        let r = Ref{Any}()
+            a::Type = r[] = A{S} = Vector{S}
+            (a, r[], A)
+        end
+        """) == (Vector, Vector, Vector)
+        # the alias is defined before the other left hand sides are evaluated
+        @test run(mod, """
+        let r = Dict()
+            r[A] = A{S} = Vector{S}
+            r
+        end
+        """) == Dict(Vector => Vector)
+    end
 
     # invalid lhss are rejected anywhere in a chain
     @test_throws LoweringError JuliaLowering.include_string(test_mod, """
