@@ -40,6 +40,8 @@ deepcopy_internal(x::Union{Symbol,Core.MethodInstance,Method,GlobalRef,DataType,
 deepcopy_internal(x::Tuple, stackdict::IdDict) =
     ntuple(i->deepcopy_internal(x[i], stackdict), length(x))
 deepcopy_internal(x::Module, stackdict::IdDict) = error("deepcopy of Modules not supported")
+# the values belong to other threads, which can change them during the copy
+deepcopy_internal(x::OncePerThread, stackdict::IdDict) = error("deepcopy of OncePerThread not supported")
 
 function deepcopy_internal(x::SimpleVector, stackdict::IdDict)
     if haskey(stackdict, x)
@@ -122,6 +124,23 @@ function _deepcopy_memory_t(@nospecialize(x::Memory), T, stackdict::IdDict)
             end
             di = Core.memoryrefnew(dr, i, false)
             Core.memoryrefset!(di, xi, :not_atomic, false)
+        end
+    end
+    return dest
+end
+function deepcopy_internal(x::AtomicMemory, stackdict::IdDict)
+    if haskey(stackdict, x)
+        return stackdict[x]::typeof(x)
+    end
+    dest = typeof(x)(undef, length(x))
+    stackdict[x] = dest
+    for i = 1:length(x)
+        if isassigned(x, i)
+            xi = @atomic :monotonic x[i]
+            if !isbits(xi)
+                xi = deepcopy_internal(xi, stackdict)::typeof(xi)
+            end
+            @atomic :monotonic dest[i] = xi
         end
     end
     return dest
