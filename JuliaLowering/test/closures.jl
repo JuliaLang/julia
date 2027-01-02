@@ -2378,3 +2378,22 @@ end
     f(3)
     """) == 0
 end
+
+@testset "keyword methods in an inner scope of a local function" begin
+    # `f` is a new closure in each iteration, and has to capture its own internal function
+    ex = """
+    let fs = Any[], f
+        let; global f() = 0; end; let; local f() = 0; end  # other functions
+        for i in 1:2
+            let; f() = 0; end
+            let; f(x; k=1) = i; end
+            push!(fs, f)
+        end
+        (fs[1](0), fs[2](0))
+    end
+    """
+    @test jl_eval(Module(), ex) === (1, 2)
+    @test fl_eval(Module(), ex) === (1, 2)
+    # In a method signature, where flisp rejects keyword methods of local functions
+    @test jl_eval(Module(), "let; g(::(f() = 0; let; f(x; k=1) = x; end; f(Int))) = 1; g(0); end") === 1
+end

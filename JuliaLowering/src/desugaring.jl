@@ -2895,9 +2895,10 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
         mangled = string("#", n, "#kw_body#", module_unique_name(ctx.layer.mod))
         # probably not desirable, but fixes eval-into-closed-module
         m1_sc = escape_layer(mtable.context, true)
-        @mknode(newsym(ctx, mtable, mangled);
-                context=SyntaxContext(
-                    m1_sc.layer, m1_sc.unexpanded, m1_sc.edition, true))
+        name = @mknode(newsym(ctx, mtable, mangled);
+                       context=SyntaxContext(
+                           m1_sc.layer, m1_sc.unexpanded, m1_sc.edition, true))
+        head(mtable) === :identifier ? setmeta!(name, :kw_body_of, mtable) : name
     end
     # (1) Body method.  This contains the actual function body, and requires
     # every possible default to be filled.  `rett` is only passed here since it
