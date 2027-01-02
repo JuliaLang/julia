@@ -587,8 +587,17 @@ end
         _getundefs(a) == _getundefs(b) || return false
         widenconst(a) == widenconst(b) || return false
         a.fields === b.fields && return true # fast path
-        for i in 1:length(a.fields)
-            is_lattice_equal(lattice, a.fields[i], b.fields[i]) || return false
+        nflds = length(a.fields)
+        for i in 1:nflds
+            af = a.fields[i]
+            bf = b.fields[i]
+            if i == nflds && isvarargtype(af)
+                # A trailing `Vararg` matches the information in the type,
+                # so there's nothing to check here beyond the == above.
+                @assert isvarargtype(bf)
+                continue
+            end
+            is_lattice_equal(lattice, af, bf) || return false
         end
         return true
     end
