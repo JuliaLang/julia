@@ -900,7 +900,6 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
 }
 
 static int profile_started = 0;
-mach_timespec_t timerprof;
 static pthread_t profiler_thread;
 clock_serv_t clk;
 static mach_port_t profile_port = 0;
@@ -1086,6 +1085,17 @@ void jl_profile_thread_mach(int tid)
     jl_thread_resume(tid);
 }
 
+// Set the alarm for one sample
+static void profile_arm_timer(void) JL_NOTSAFEPOINT
+{
+    uint64_t delay = profile_random_delay(nsecprof);
+    mach_timespec_t timerprof;
+    timerprof.tv_sec = delay / GIGA;
+    timerprof.tv_nsec = delay % GIGA;
+    kern_return_t ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
+    HANDLE_MACH_ERROR("clock_alarm", ret);
+}
+
 void *mach_profile_listener(void *arg)
 {
     (void)arg;
@@ -1118,8 +1128,7 @@ void *mach_profile_listener(void *arg)
         if (profile_running) {
             jl_check_profile_autostop();
             // Reset the alarm
-            kern_return_t ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
-            HANDLE_MACH_ERROR("clock_alarm", ret)
+            profile_arm_timer();
         }
     }
 }
@@ -1151,17 +1160,13 @@ JL_DLLEXPORT int jl_profile_start_timer(uint8_t all_tasks)
         profile_started = 1;
     }
 
-    timerprof.tv_sec = nsecprof/GIGA;
-    timerprof.tv_nsec = nsecprof%GIGA;
-
     // hold the lock so that `jl_profile_init` cannot free the buffer while we transition to running
     uv_mutex_lock(&bt_data_prof_lock);
     profile_running = 1;
     profile_all_tasks = all_tasks;
     uv_mutex_unlock(&bt_data_prof_lock);
     // ensure the alarm is running
-    ret = clock_alarm(clk, TIME_RELATIVE, timerprof, profile_port);
-    HANDLE_MACH_ERROR("clock_alarm", ret);
+    profile_arm_timer();
 
     return 0;
 }

@@ -388,6 +388,27 @@ end
     Profile.init(n=n_, delay=delay_)
 end
 
+@testset "random time between samples (#9224)" begin
+    n_, delay_ = Profile.init()
+    # On FreeBSD in CI, most of the times are the same with a delay of 10 ms, probably because
+    # its timer is too coarse
+    delay = Sys.isfreebsd() ? 0.1 : 0.01
+    Profile.init(; delay)
+    Profile.clear()
+    t = @elapsed @profile busywait(Sys.isfreebsd() ? 5 : 2, 20)
+    data = Profile.fetch()
+    task = UInt(pointer_from_objref(current_task()))
+    clocks = [data[i - Profile.META_OFFSET_CPUCYCLECLOCK] for i in eachindex(data) if
+              Profile.is_block_end(data, i) && data[i - Profile.META_OFFSET_TASKID] == task]
+    # `diff` is right even if a 32-bit clock wraps around
+    gaps = sort!(Float64.(diff(clocks)))
+    gaps .*= t / sum(gaps) # from clock cycles to (approximately) seconds
+    # a delay can last longer than requested, but not shorter
+    @test gaps[1] < gaps[end ÷ 2 + 1] - delay / 4
+    Profile.clear()
+    Profile.init(n = n_, delay = delay_)
+end
+
 @testset "Line number correction" begin
     @profile busywait(1, 20)
     _, fdict0 = Profile.flatten(Profile.retrieve()...)

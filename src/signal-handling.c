@@ -33,6 +33,7 @@ volatile jl_bt_element_t *profile_bt_data_prof = NULL;
 volatile size_t profile_bt_size_max = 0;
 volatile size_t profile_bt_size_cur = 0;
 static volatile uint64_t nsecprof = 0;
+static _Atomic(uint64_t) profile_delay_rng_seed = 0;
 volatile int profile_running = 0;
 volatile int profile_all_tasks = 0;
 static const uint64_t GIGA = 1000000000ULL;
@@ -56,6 +57,7 @@ JL_DLLEXPORT int jl_profile_init(size_t maxsize, uint64_t delay_nsec)
     }
     profile_bt_size_max = maxsize;
     nsecprof = delay_nsec;
+    jl_atomic_store_relaxed(&profile_delay_rng_seed, jl_rand());
     if (profile_bt_data_prof != NULL)
         free((void*)profile_bt_data_prof);
     profile_bt_data_prof = (jl_bt_element_t*) calloc(maxsize, sizeof(jl_bt_element_t));
@@ -86,6 +88,19 @@ JL_DLLEXPORT size_t jl_profile_maxlen_data(void)
 JL_DLLEXPORT uint64_t jl_profile_delay_nsec(void)
 {
     return nsecprof;
+}
+
+// Draw the time until the next sample, uniformly from [0.5, 1.5) * delay.
+// If it were constant, a program that repeats itself could run in lockstep with the profiler,
+// so that all samples would hit the same part of it.
+static uint64_t profile_random_delay(uint64_t delay) JL_NOTSAFEPOINT
+{
+    // Don't draw from `jl_rand`, which picks the task to sample: the lowest bit of the numbers
+    // in `cong` alternates, so with two draws per sample, some tasks would rarely be picked.
+    uint64_t seed = jl_atomic_load_relaxed(&profile_delay_rng_seed);
+    uint64_t next = delay - delay / 2 + cong(delay, &seed);
+    jl_atomic_store_relaxed(&profile_delay_rng_seed, seed);
+    return next;
 }
 
 JL_DLLEXPORT void jl_profile_clear_data(void)
