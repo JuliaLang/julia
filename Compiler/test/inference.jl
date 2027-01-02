@@ -9668,4 +9668,11 @@ end
     @test Base.infer_return_type((T::Type{Int},) -> Core.modifyfield!(T, :types, (_, v) -> v, Core.svec(), :sequentially_consistent), (Type{Int},)) !== Union{}
 end
 
+@testset "typeegal_apply_type_tfunc with TypeofBottom" begin
+    f_typeegal_isa(@nospecialize(T)) = Core.TypeEgal{T} isa DataType
+    @test Base.infer_return_type(f_typeegal_isa, (Type,)) === Bool
+    @test !any(s -> s === ReturnNode(false), only(code_typed(f_typeegal_isa, (Type,)))[1].code)
+    @test Base.infer_return_type(T -> Core.TypeEgal{T}, (Type,)) == Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}
+end
+
 end # module inference

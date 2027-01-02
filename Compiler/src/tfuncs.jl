@@ -1939,11 +1939,16 @@ end
 
 function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     length(argtypes) == 2 || return Bottom
-    ai = widenslotwrapper(argtypes[2])
+    ai = maybe_singleton_const(widenslotwrapper(argtypes[2]))
     if isa(ai, Const)
         v = ai.val
         isa(v, Type) || return Bottom
         return Const(Core.apply_type(Core.TypeEgal, v))
+    end
+    wai = widenconst(ai)
+    hasintersect(wai, Type) || return Bottom
+    if hasintersect(wai, Core.TypeofBottom)
+        return Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}
     end
     return Core.TypeEgal
 end
