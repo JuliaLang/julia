@@ -89,9 +89,24 @@ end
     write(buf, "ABC")
     seekstart(buf)
     @test read(buf) == b"dxABCij"
+
+    # A zero-byte write to a strided view must leave the buffer untouched.
+    buf = IOBuffer(view(UInt8[1, 2, 3], 1:2:3); read=true, write=true)
+    @test unsafe_write(buf, Ref(UInt32(0)), 0) == 0
+    @test read(buf) == UInt8[1, 3]
+    seekstart(buf)
+    @test write(buf, "ab") == 2
+    @test read(seekstart(buf)) == b"ab"
 end
 
 @testset "Copying" begin
+    # Read-only copies must preserve the logical size even with excess storage.
+    v = UInt8[1, 2, 3]
+    pop!(v)
+    @test read(copy(IOBuffer(v))) == UInt8[1, 2]
+    buf = IOBuffer(b"abc"; read=true, write=false, truncate=true)
+    @test isempty(read(copy(buf)))
+
     # Test offset is preserved when copying
     v = UInt8[]
     pushfirst!(v, UInt8('a'), UInt8('b'), UInt8('c'))
@@ -275,12 +290,15 @@ end
     buffer = IOBuffer()
     @test_throws ArgumentError write(buffer, buffer)
 
-    # Write to another IOBuffer with limited size
-    to = IOBuffer(;maxsize=4)
-    from = IOBuffer(collect(b"abcdefghi"))
-    write(to, from)
-    @test String(take!(to)) == "abcd"
-    @test eof(from)
+    # Short writes, including retries against a full buffer, preserve unwritten bytes.
+    for from in (IOBuffer("abcdefghi"), IOBuffer(b"abcdefghi"), PipeBuffer(collect(b"abcdefghi")))
+        skip(from, 1)
+        to = IOBuffer(maxsize=4)
+        @test write(to, from) == 4
+        @test write(to, from) == 0
+        @test take!(to) == b"bcde"
+        @test read(from) == b"fghi"
+    end
 
     # Write to another IOBuffer when closed
     to = IOBuffer()
