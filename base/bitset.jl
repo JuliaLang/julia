@@ -279,6 +279,7 @@ end
 @inline _is_convertible_Int(n) = typemin(Int) <= n <= typemax(Int)
 @inline delete!(s::BitSet, n::Int) = _setint!(s, n, false)
 @inline delete!(s::BitSet, n::Integer) = _is_convertible_Int(n) ? delete!(s, Int(n)) : s
+delete!(s::BitSet, x) = filter!(!isequal(x), s)
 
 popfirst!(s::BitSet) = pop!(s, first(s))
 

@@ -229,6 +229,10 @@ end
     @test setdiff(s1, 0) == s1
     @test setdiff(s1, -9:0) == s1
 
+    # elements that are not integers
+    @test setdiff(BitSet([0, 1, 2]), [-0.0, 1.5, 2.0]) == BitSet([0, 1])
+    @test setdiff(BitSet([1, 2]), Any[1, "a", missing]) == BitSet([2])
+
     @test symdiff(BitSet([1, 2, 3, 4]), BitSet([2, 4, 5, 6])) ==
           symdiff(BitSet([2, 4, 5, 6]), BitSet([1, 2, 3, 4])) ==
           symdiff(BitSet([1, 2, 3, 4]), [2, 4, 5, 6]) ==

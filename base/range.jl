@@ -1077,9 +1077,18 @@ function getindex(r::StepRange, s::AbstractRange{T}) where {T<:Integer}
         f = r.start
         fs = first(s)
         st = r.step
-        start = oftype(f, f + (fs - firstindex(r)) * st)
-        st *= step(s)
+        sst = step(s)
         len = length(s)
+        if st * sst isa BitUnsigned && (st isa Signed || (sst isa Signed && !(s isa AbstractUnitRange)))
+            # the new step can be negative, so use signed integers that can hold every product
+            wide(x) = signed(widen(x))
+            start = oftype(f, f +(wide(fs) - firstindex(r)) * wide(st))
+            s isa AbstractUnitRange || (st = wide(st) * wide(sst))
+            stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (wide(len) - 1) * st)
+            return StepRange(start, st, stop)
+        end
+        start = oftype(f, f + (fs - firstindex(r)) * st)
+        st *= sst
         stop = oftype(f, isempty(s) ? _empty_stop(start, st) : start + (len - oneunit(len)) * st)
         return range(start, stop; step=st)
     end

@@ -2812,6 +2812,18 @@ end
     @test x[UInt(1)] == -1.0
     a = StepRangeLen(1,2,3,2)
     @test a[UInt(1)] == -1
+    # slices of a `StepRange` whose step is negative
+    @test @inferred((UInt(1):UInt(1):UInt(4))[4:-1:1]) == 4:-1:1
+    @test (0x01:0x02:0x09)[Int8(3):Int8(-1):Int8(1)] == 5:-2:1
+    @test (10:-1:1)[UInt(1):UInt(3)] == 10:-1:8
+    @test @inferred((1:-1:-4)[UInt(3):UInt(4)]) === -1:-1:-2
+    @test isempty((1:-1:-4)[UInt(3):UInt(2)])
+    # the step fits in the element type but not in `Int`
+    let u = UInt(typemax(Int)) + 1
+        @test (UInt(0):u÷2:u)[1:2:3] == [0, u]
+    end
+    # the element type and the step are kept
+    @test (0x01:0x02:0x09)[Int8(1):Int8(3)] === 0x01:0x02:0x05
 end
 
 @testset "StepRangeLen of CartesianIndex-es" begin

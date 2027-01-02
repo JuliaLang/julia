@@ -633,6 +633,12 @@ end
         @test_throws DimensionMismatch f!(fill(ini, 1, 3, 1, 1), B)
         @test_throws DimensionMismatch f!(fill(ini, 1, 1, 2, 1), B)
     end
+    for (f!, val, ind) in ((findmin!, 1, 2), (findmax!, 3, 1))
+        A = [3, 1, 2]
+        @test f!([0], zeros(Int, 1, 1), A) == ([val], fill(ind, 1, 1))
+        @test_throws DimensionMismatch f!([0], zeros(Int, 1, 0), A)
+        @test_throws DimensionMismatch f!([0], zeros(Int, 1, 2), A)
+    end
 end
 
 function unordered_test_for_extrema(a; dims_test = ((), 1, 2, (1,2), 3))
