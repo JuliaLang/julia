@@ -2299,6 +2299,23 @@ precompile_test_harness("BadInvalidations") do load_path
     end
 end
 
+precompile_test_harness("compile=min package has no native code") do load_path
+    write(joinpath(load_path, "CompileMinInit.jl"),
+        """
+        module CompileMinInit
+        Base.Experimental.@compiler_options compile=min
+        const ran = Ref(false)
+        __init__() = (ran[] = true; nothing)
+        end # module CompileMinInit
+        """)
+    _, ocachefile = Base.compilecache(Base.PkgId("CompileMinInit"))
+    @test ocachefile === nothing
+    @eval using CompileMinInit
+    invokelatest() do
+        @test CompileMinInit.ran[]
+    end
+end
+
 # https://github.com/JuliaLang/julia/issues/48074
 # A package without code has no .so, so its loaded .ji is the file that cannot be replaced.
 precompile_test_harness("WindowsCacheOverwrite") do load_path
