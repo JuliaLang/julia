@@ -392,6 +392,7 @@ test_programs = [
     "@S[a b]",
     "@S[a; b]",
     "@S[a ;; b]",
+    "@+= x",
     "[x,y ; z]",
     "[a ;;; b ;;;; c]",
     "[a b ; c d]",

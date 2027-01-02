@@ -584,6 +584,10 @@
         @test parsestmt("@var\"\\\"\" a") == Expr(:macrocall, Symbol("@\""), LineNumberNode(1), :a)
         @test parsestmt("A.@var\"#\" a") == Expr(:macrocall, Expr(:., :A, QuoteNode(Symbol("@#"))), LineNumberNode(1), :a)
 
+        # compound assignment operators
+        @test parsestmt("@+= a") == Expr(:macrocall, Symbol("@+="), LineNumberNode(1), :a)
+        @test parsestmt("A.@+= a") == Expr(:macrocall, Expr(:., :A, QuoteNode(Symbol("@+="))), LineNumberNode(1), :a)
+
         # Square brackets
         @test parsestmt("@S[a,b]") ==
             Expr(:macrocall, Symbol("@S"), LineNumberNode(1), Expr(:vect, :a, :b))
@@ -872,6 +876,8 @@
             Expr(:import, Expr(:., :A, :+))
         @test parsestmt("import A.:(+)", ignore_warnings=true) ==
             Expr(:import, Expr(:., :A, :+))
+        @test parsestmt("import A.:+=", ignore_warnings=true) ==
+            Expr(:import, Expr(:., :A, :+=))
         @test parsestmt("import A.:(+) as y", ignore_warnings=true, version=v"1.6") ==
             Expr(:import, Expr(:as, Expr(:., :A, :+), :y))
     end
