@@ -880,7 +880,15 @@ static bool is_typeofbottom_typealias(jl_value_t *jt)
            (jl_is_some_Type(jt) && jl_some_Type_T(jt) == jl_bottom_type);
 }
 
-static Type *_julia_type_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, jl_value_t *jt, bool *isboxed, bool no_boxing) JL_CANSAFEPOINT
+// Whether `jt` is a `Bool` or a `VecElement` of it, both an `i1` in registers
+static bool is_bool_type(jl_value_t *jt)
+{
+    while (jl_is_vecelement_type(jt))
+        jt = jl_tparam0(jt);
+    return jt == (jl_value_t*)jl_bool_type;
+}
+
+static Type *_julia_type_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, jl_value_t *jt, bool *isboxed, bool no_boxing, bool i8_bool=false) JL_CANSAFEPOINT
 {
     // this function converts a Julia Type into the equivalent LLVM type
     if (isboxed) *isboxed = false;
@@ -891,6 +899,8 @@ static Type *_julia_type_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, jl
             return getVoidTy(ctxt);
         Type *t = _julia_struct_to_llvm(ctx, ctxt, jt, isboxed);
         assert(t != NULL);
+        if (i8_bool && is_bool_type(jt))
+            t = getInt8Ty(ctxt);
         return t;
     }
     if (isboxed) *isboxed = true;
@@ -905,23 +915,23 @@ static Type *julia_type_to_llvm(jl_codectx_t &ctx, jl_value_t *jt, bool *isboxed
 extern "C" JL_DLLEXPORT_CODEGEN
 Type *jl_type_to_llvm_impl(jl_value_t *jt, LLVMContextRef ctxt, bool *isboxed) JL_CANSAFEPOINT
 {
-    return _julia_type_to_llvm(NULL, *unwrap(ctxt), jt, isboxed, false);
+    return _julia_type_to_llvm(NULL, *unwrap(ctxt), jt, isboxed, false, /*i8_bool*/true);
 }
 
 
 extern "C" JL_DLLEXPORT_CODEGEN
 Type *jl_struct_to_llvm_impl(jl_value_t *jt, LLVMContextRef ctxt, bool *isboxed) JL_CANSAFEPOINT
 {
-    return _julia_type_to_llvm(NULL, *unwrap(ctxt), jt, isboxed, true);
+    return _julia_type_to_llvm(NULL, *unwrap(ctxt), jt, isboxed, true, /*i8_bool*/true);
 }
 
 
 // converts a julia bitstype into the equivalent LLVM bitstype
-static Type *bitstype_to_llvm(jl_value_t *bt, LLVMContext &ctxt, bool llvmcall = false)
+static Type *bitstype_to_llvm(jl_value_t *bt, LLVMContext &ctxt)
 {
     assert(jl_is_primitivetype(bt));
     if (bt == (jl_value_t*)jl_bool_type)
-        return llvmcall ? getInt1Ty(ctxt) : getInt8Ty(ctxt);
+        return getInt1Ty(ctxt);
     if (bt == (jl_value_t*)jl_int32_type)
         return getInt32Ty(ctxt);
     if (bt == (jl_value_t*)jl_int64_type)
@@ -1008,7 +1018,7 @@ static Type *_julia_struct_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, 
         return JuliaType::get_prjlvalue_ty(ctxt);
     }
     if (jl_is_primitivetype(jt))
-        return bitstype_to_llvm(jt, ctxt, llvmcall);
+        return bitstype_to_llvm(jt, ctxt);
     jl_datatype_t *jst = (jl_datatype_t*)jt;
     if (jl_is_structtype(jt) && !(jst->layout && jl_is_layout_opaque(jst->layout)) && !jl_is_array_type(jst) && !jl_is_genericmemory_type(jst)) {
         if (jl_is_genericmemoryref_type(jst)) {
@@ -1088,6 +1098,10 @@ static Type *_julia_struct_to_llvm(jl_codegen_output_t *ctx, LLVMContext &ctxt, 
                 bool isptr;
                 lty = _julia_struct_to_llvm(ctx, ctxt, ty, &isptr, llvmcall);
                 assert(lty && !isptr);
+                // Keep a `Bool` as its byte in memory, so that copying a struct doesn't have to
+                // mask each of them, and since LLVM would pack the elements of a vector of `i1`.
+                if (!llvmcall && !jl_is_vecelement_type(jt) && is_bool_type(ty))
+                    lty = getInt8Ty(ctxt);
             }
             if (lasttype != NULL && lasttype != lty)
                 isarray = false;
@@ -2642,15 +2656,6 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
         if (first_ptr)
             null_pointer_check(ctx, first_ptr, nullcheck);
     }
-    if (jltype == (jl_value_t*)jl_bool_type) { // "freeze" undef memory to a valid value
-        // NOTE: if we zero-initialize arrays, this optimization should become valid
-        //load->setMetadata(LLVMContext::MD_range, MDNode::get(ctx.builder.getContext(), {
-        //    ConstantAsMetadata::get(ConstantInt::get(T_int8, 0)),
-        //    ConstantAsMetadata::get(ConstantInt::get(T_int8, 2)) }));
-        if (intcast)
-            instr = ctx.builder.CreateAlignedLoad(intcast->getAllocatedType(), intcast, Align(alignment));
-        instr = ctx.builder.CreateTrunc(instr, getInt1Ty(ctx.builder.getContext()));
-    }
     if (instr)
         return mark_julia_type(ctx, instr, isboxed, jltype);
     else
@@ -2744,7 +2749,6 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                 return rhs;
             case StoreKind::Replace: {
                 Value *Success = emit_f_is(ctx, cmpop, ghostValue(ctx, jltype));
-                Success = ctx.builder.CreateZExt(Success, getInt8Ty(ctx.builder.getContext()));
                 const jl_cgval_t argv[2] = {ghostValue(ctx, jltype), mark_julia_type(ctx, Success, false, jl_bool_type)};
                 jl_datatype_t *rettyp = jl_apply_cmpswap_type(jltype);
                 return emit_new_struct(ctx, (jl_value_t*)rettyp, 2, argv);
@@ -2887,7 +2891,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         store_ai.decorateInst(store);
         instr = store;
     }
-    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && realelty == elty && !intcast && elty->isIntegerTy() && !jl_type_hasptr(jltype) &&
+    else if (op == StoreKind::Modify && modifyop && !needlock && Order != AtomicOrdering::NotAtomic && !isboxed && !intcast && realelty->isIntegerTy() && !jl_type_hasptr(jltype) &&
              (cmpop.isghost || cmpop.constant)) {
         // emit this only if we have a possibility of optimizing it
         // (cmpop is used inside the helper function, so it cannot refer to a value of this function)
@@ -2900,15 +2904,15 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             rhs = jl_cgval_t(emit_unbox(ctx, julia_type_to_llvm(ctx, rhs.typ), rhs), rhs.typ, NULL);
         }
         bool gcstack_arg = JL_FEAT_TEST(ctx,gcstack_arg);
-        Function *op = emit_modifyhelper(ctx, cmpop, *modifyop, jltype, elty, rhs, fname, gcstack_arg);
+        Function *op = emit_modifyhelper(ctx, cmpop, *modifyop, jltype, realelty, rhs, fname, gcstack_arg);
         std::string intr_name = "julia.atomicmodify.i";
-        intr_name += utostr(cast<IntegerType>(elty)->getBitWidth());
+        intr_name += utostr(cast<IntegerType>(realelty)->getBitWidth());
         intr_name += ".p";
         intr_name += utostr(ptr->getType()->getPointerAddressSpace());
         FunctionCallee intr = jl_Module->getOrInsertFunction(intr_name,
-                FunctionType::get(StructType::get(elty, elty), {ptr->getType(), ctx.builder.getPtrTy(), ctx.builder.getInt8Ty(), ctx.builder.getInt8Ty()}, true),
-                AttributeList::get(elty->getContext(),
-                  Attributes(elty->getContext(), {Attribute::NoMerge}), // prevent llvm from merging calls to different functions
+                FunctionType::get(StructType::get(realelty, realelty), {ptr->getType(), ctx.builder.getPtrTy(), ctx.builder.getInt8Ty(), ctx.builder.getInt8Ty()}, true),
+                AttributeList::get(realelty->getContext(),
+                  Attributes(realelty->getContext(), {Attribute::NoMerge}), // prevent llvm from merging calls to different functions
                   AttributeSet(), {}));
         SmallVector<Value*,0> Args = {ptr, op, ctx.builder.getInt8((unsigned)Order), ctx.builder.getInt8(SyncScope::System)};
         if (rhs.V)
@@ -2948,6 +2952,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
             else if (!isboxed) {
                 assert(jl_is_concrete_type(jltype));
                 needloop = ((jl_datatype_t*)jltype)->layout->flags.haspadding ||
+                          ((jl_datatype_t*)jltype)->layout->flags.unused_bits ||
                           !((jl_datatype_t*)jltype)->layout->flags.isbitsegal;
                 Value *SameType = emit_isa(ctx, cmpop, jltype, Twine()).first;
                 if (SameType != ConstantInt::getTrue(ctx.builder.getContext())) {
@@ -3231,7 +3236,6 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
         }
         // For union, oldval is already set from load_union()
         if (op == StoreKind::Replace) {
-            Success = ctx.builder.CreateZExt(Success, getInt8Ty(ctx.builder.getContext()));
             const jl_cgval_t argv[2] = {oldval, mark_julia_type(ctx, Success, false, jl_bool_type)};
             jl_datatype_t *rettyp = jl_apply_cmpswap_type(jltype);
             oldval = emit_new_struct(ctx, (jl_value_t*)rettyp, 2, argv);
@@ -3370,6 +3374,7 @@ static bool emit_getfield_unknownidx(jl_codectx_t &ctx,
                 if (sizeof(void*) != sizeof(int))
                     idx = ctx.builder.CreateTrunc(idx, getInt32Ty(ctx.builder.getContext())); // llvm3.3 requires this, harmless elsewhere
                 Value *fld = ctx.builder.CreateExtractElement(strct.V, idx);
+                fld = trunc_struct_helper(ctx, fld, julia_type_to_llvm(ctx, jft));
                 *ret = mark_julia_type(ctx, fld, isboxed, jft);
                 return true;
             }
@@ -3400,6 +3405,8 @@ static bool emit_getfield_unknownidx(jl_codectx_t &ctx,
             }
             setName(ctx.emission_context, fld, "getfield");
             jl_value_t *jft = issame ? jl_svecref(types, 0) : (jl_value_t*)jl_any_type;
+            if (!isboxed)
+                fld = trunc_struct_helper(ctx, fld, julia_type_to_llvm(ctx, jft));
             if (isboxed && maybe_null)
                 null_pointer_check(ctx, fld, nullptr);
             *ret = mark_julia_type(ctx, fld, isboxed, jft);
@@ -3449,8 +3456,7 @@ static bool emit_getfield_unknownidx(jl_codectx_t &ctx,
             assert(jl_is_concrete_type(jft));
             idx = idx0();
             Value *ptr = data_pointer(ctx, strct);
-            if (!stt->name->mutabl && !(maybe_null && (jft == (jl_value_t*)jl_bool_type ||
-                                                 ((jl_datatype_t*)jft)->layout->npointers))) {
+            if (!stt->name->mutabl && !(maybe_null && ((jl_datatype_t*)jft)->layout->npointers)) {
                 // just compute the pointer and let user load it when necessary
                 Type *fty = julia_type_to_llvm(ctx, jft); //TODO: move this to a int8 GEP
                 Value *addr = ctx.builder.CreateInBoundsGEP(fty, ptr, idx);
@@ -3628,14 +3634,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             Value *tindex = emit_load_tindex(ctx, ptindex, union_max, strct.aliasinfo);
             return mark_julia_slot(fsz > 0 ? addr : nullptr, jfty, tindex, ai, std::move(roots));
         }
-        if (jfty == (jl_value_t*)jl_bool_type) {
-            unsigned align = jl_field_align(jt, idx);
-            return typed_load(ctx, addr, NULL, jfty, ai, nullptr, false,
-                    AtomicOrdering::NotAtomic, maybe_null, align, nullcheck);
-        }
-        else {
-            return mark_julia_slot(addr, jfty, nullptr, ai, std::move(roots));
-        }
+        return mark_julia_slot(addr, jfty, nullptr, ai, std::move(roots));
     }
     else if (strct.ispointer()) {
         if (idx == 1 && jl_is_genericmemory_type(jt) && jt->layout) {
@@ -3664,7 +3663,7 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             size_t fsz = 0, al = 0;
             union_max = jl_islayout_inline(jfty, &fsz, &al);
         }
-        if (jl_field_isconst(jt, idx) && !isatomic && jfty != (jl_value_t*)jl_bool_type && !maybe_null) {
+        if (jl_field_isconst(jt, idx) && !isatomic && !maybe_null) {
             // just compute the pointer and let user load it when necessary
             // TODO: insert maybe_null handling here?
             Value *tindex = ptindex ? emit_load_tindex(ctx, ptindex, union_max, strct.aliasinfo) : nullptr;
@@ -3745,6 +3744,8 @@ static jl_cgval_t emit_getfield_knownidx(jl_codectx_t &ctx, const jl_cgval_t &st
             if (first_ptr)
                 null_pointer_check(ctx, first_ptr, nullcheck);
         }
+        if (!jl_field_isptr(jt, idx))
+            fldv = trunc_struct_helper(ctx, fldv, julia_type_to_llvm(ctx, jfty)); // a `Bool`
         return mark_julia_type(ctx, fldv, jl_field_isptr(jt, idx), jfty);
     }
 }
@@ -3898,8 +3899,6 @@ static jl_value_t *static_constant_instance(const llvm::DataLayout &DL, Constant
         return NULL;
 
     if (ConstantInt *cint = dyn_cast<ConstantInt>(constant)) {
-        if (jst == jl_bool_type)
-            return cint->isZero() ? jl_false : jl_true;
         // `jl_new_bits` reads all of `sizeof`, which can exceed the words of the APInt
         const APInt &val = cint->getValue();
         size_t nb = jl_datatype_size(jst);
@@ -4007,7 +4006,7 @@ static Value *_boxed_special(jl_codectx_t &ctx, const jl_cgval_t &vinfo, Type *t
         return ctx.builder.CreateFreeze(as_value(ctx, t, vinfo));
     };
     if (jt == (jl_value_t*)jl_bool_type)
-        return track_pjlvalue(ctx, julia_bool(ctx, ctx.builder.CreateTrunc(frozen_value(), getInt1Ty(ctx.builder.getContext()))));
+        return track_pjlvalue(ctx, julia_bool(ctx, frozen_value()));
 
     if (ctx.linfo && jl_is_method(ctx.linfo->def.method) && vinfo.V && vinfo.inline_roots.empty() && !vinfo.ispointer()) { // don't bother codegen pre-boxing for toplevel
         if (Constant *c = dyn_cast<Constant>(vinfo.V)) {
@@ -4856,7 +4855,7 @@ static jl_cgval_t emit_new_struct(jl_codectx_t &ctx, jl_value_t *ty, size_t narg
                     if (jl_is_vecelement_type(ty))
                         strct = fval;  // VecElement type comes unwrapped in LLVM.
                     else if (lt->isVectorTy())
-                        strct = ctx.builder.CreateInsertElement(strct, fval, ConstantInt::get(getInt32Ty(ctx.builder.getContext()), llvm_idx));
+                        strct = ctx.builder.CreateInsertElement(strct, zext_struct_helper(ctx, fval, lt->getScalarType()), ConstantInt::get(getInt32Ty(ctx.builder.getContext()), llvm_idx));
                     else if (lt->isAggregateType())
                         strct = ctx.builder.CreateInsertValue(strct, fval, ArrayRef<unsigned>(llvm_idx));
                     else

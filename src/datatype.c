@@ -1372,6 +1372,12 @@ JL_DLLEXPORT jl_value_t *jl_atomic_swap_bits(jl_value_t *dt, char *dst, const jl
     return v;
 }
 
+// Whether `jl_egal__bits` has to mask out some of the bits of a `dt`
+STATIC_INLINE int egal_requires_mask(jl_datatype_t *dt) JL_NOTSAFEPOINT
+{
+    return dt->layout->flags.haspadding || dt->layout->flags.unused_bits || !dt->layout->flags.isbitsegal;
+}
+
 JL_DLLEXPORT int jl_atomic_bool_cmpswap_bits(char *dst, const jl_value_t *expected, const jl_value_t *src, int nb)
 {
     // dst must have the required alignment for an atomic of the given size
@@ -1426,7 +1432,7 @@ JL_DLLEXPORT int jl_atomic_cmpswap_bits(jl_datatype_t *dt, jl_value_t *y /* NEW 
     int success;
     // Whether `expected` can have bits that are not part of the value. The cmpswap compares those
     // too, so retry it if only they differ, and MSAN should not report that they are undefined.
-    int undefbits = dt->layout->flags.haspadding || !dt->layout->flags.isbitsegal;
+    int undefbits = egal_requires_mask(dt);
     jl_datatype_t *et = (jl_datatype_t*)jl_typeof(expected);
     if (nb == 0) {
         success = (dt == et);
@@ -2220,7 +2226,7 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
         else {
             char *px = lock(p, parent, needlock, isatomic);
             int success = memcmp(px, (char*)r, fsz) == 0;
-            if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
+            if (!success && egal_requires_mask((jl_datatype_t*)rty))
                 success = jl_egal__bits((jl_value_t*)px, r, (jl_datatype_t*)rty);
             // `op` may have moved the union to another arm; then retry without writing
             if (success && isunion)
@@ -2338,7 +2344,7 @@ inline jl_value_t *replace_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value
         success = (rty == jl_typeof(expected));
         if (success) {
             success = memcmp((char*)r, (char*)expected, rsz) == 0;
-            if (!success && (!((jl_datatype_t*)rty)->layout->flags.isbitsegal || ((jl_datatype_t*)rty)->layout->flags.haspadding))
+            if (!success && egal_requires_mask((jl_datatype_t*)rty))
                 success = jl_egal__bits(r, expected, (jl_datatype_t*)rty);
         }
         *((uint8_t*)r + fsz) = success ? 1 : 0;

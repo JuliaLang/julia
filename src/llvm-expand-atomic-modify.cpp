@@ -42,6 +42,8 @@ using namespace llvm;
 //   oldval = atomicrmw op ptr, val ordering syncscope
 //   newval = op oldval, val
 // Or to an equivalent RMWCmpXchgLoop if `op` isn't valid for atomicrmw
+//
+// If iN has padding in memory (e.g. `i1` or `i24`), the load ignores it and the store zeros it.
 
 
 // from AtomicExpandImpl, with modification of failure order and added Attributes
@@ -206,10 +208,18 @@ static bool canReorderWithRMW(Instruction &Target, bool verifyop)
   return !(mayRead && Target.mayWriteToMemory());
 }
 
+// The type used to load and store a `Ty`
+static Type *getMemoryType(Type *Ty, const DataLayout &DL)
+{
+  if (!Ty->isIntegerTy())
+    return Ty;
+  return Type::getIntNTy(Ty->getContext(), DL.getTypeAllocSizeInBits(Ty));
+}
+
 static std::variant<AtomicRMWInst::BinOp,bool> patternMatchAtomicRMWOp(Value *Old, Use **ValOp, Value *RetVal)
 {
   bool verifyop = RetVal == nullptr;
-  assert(verifyop ? isa<Argument>(Old) : isa<AtomicRMWInst>(Old));
+  assert(verifyop ? isa<Argument>(Old) : isa<AtomicRMWInst>(Old) || isa<TruncInst>(Old));
   Function *Op = verifyop ? cast<Argument>(Old)->getParent() : nullptr;
   if (verifyop && (Op->isDeclaration() || Op->isInterposable() || Op->isIntrinsic()))
     return false;
@@ -244,6 +254,11 @@ static std::variant<AtomicRMWInst::BinOp,bool> patternMatchAtomicRMWOp(Value *Ol
   if (Old->use_empty()) {
     if (ValOp) *ValOp = nullptr;
     return AtomicRMWInst::Xchg;
+  }
+  if (isa<BinaryOperator>(RetVal) || isa<IntrinsicInst>(RetVal)) {
+    const DataLayout &DL = cast<Instruction>(RetVal)->getModule()->getDataLayout();
+    if (getMemoryType(Old->getType(), DL) != Old->getType())
+      return false; // the operation could change the padding
   }
   if (auto BinOp = dyn_cast<BinaryOperator>(RetVal)) {
     if ((BinOp->getOperand(0) == Old || (BinOp->isCommutative() && BinOp->getOperand(1) == Old)) && canReorderWithRMW(*BinOp, verifyop)) {
@@ -338,7 +353,10 @@ static void expandAtomicModifyToCmpXchg(CallInst &Modify,
   unsigned user_arg_start = Modify.getFunctionType()->getNumParams();
   Type *Ty = Modify.getFunctionType()->getReturnType()->getStructElementType(0);
 
-  ReplacementIRBuilder Builder(&Modify, Modify.getModule()->getDataLayout());
+  const DataLayout &DL = Modify.getModule()->getDataLayout();
+  Type *MemTy = getMemoryType(Ty, DL);
+
+  ReplacementIRBuilder Builder(&Modify, DL);
 
   auto CreateModifyOp = [&]() {
     SmallVector<Value*> Args(1 + Modify.arg_size() - user_arg_start);
@@ -360,10 +378,18 @@ static void expandAtomicModifyToCmpXchg(CallInst &Modify,
   auto BinOp = patternMatchAtomicRMWOp(Op->getArg(0), nullptr, nullptr);
   if (BinOp != decltype(BinOp)(false)) {
     Builder.SetInsertPoint(ModifyOp);
-    AtomicRMWInst *RMW = Builder.CreateAtomicRMW(AtomicRMWInst::Xchg, Ptr, UndefValue::get(Ty), Alignment, Ordering, SSID); // Undef used as placeholder
+    AtomicRMWInst *RMW = Builder.CreateAtomicRMW(AtomicRMWInst::Xchg, Ptr, UndefValue::get(MemTy), Alignment, Ordering, SSID); // Undef used as placeholder
     RMW->copyMetadata(Modify);
+    Instruction *Loaded = RMW;
+    if (MemTy != Ty)
+      Loaded = cast<Instruction>(Builder.CreateTrunc(RMW, Ty));
+    auto moveRMWBefore = [&](Instruction *I) JL_NOTSAFEPOINT {
+      RMW->moveBeforePreserving(I->getIterator());
+      if (Loaded != RMW)
+        Loaded->moveBeforePreserving(I->getIterator());
+    };
     Builder.SetInsertPoint(&Modify);
-    LoadedOp->set(RMW);
+    LoadedOp->set(Loaded);
     for (int attempts = 0; ; ) {
       FreezeInst *TrackReturn = Builder.Insert(new FreezeInst(ModifyOp)); // Create a temporary TrackingVH so we can recover the NewVal after inlining
       InlineFunctionInfo IFI;
@@ -379,12 +405,12 @@ static void expandAtomicModifyToCmpXchg(CallInst &Modify,
       // NewVal might have been folded away by inlining so redo patternMatchAtomicRMWOp here
       // tracing from RMW to NewVal, in case instsimplify folded something
       Use *ValOp;
-      BinOp = patternMatchAtomicRMWOp(RMW, &ValOp, NewVal);
+      BinOp = patternMatchAtomicRMWOp(Loaded, &ValOp, NewVal);
       if (BinOp == decltype(BinOp)(true)) {
         ModifyOp = cast<CallInst>(ValOp->getUser());
         LoadedOp = ValOp;
-        assert(LoadedOp->get() == RMW);
-        RMW->moveBeforePreserving(ModifyOp->getIterator()); // NewValInst is a user of RMW, and RMW has no other dependants (per patternMatchAtomicRMWOp)
+        assert(LoadedOp->get() == Loaded);
+        moveRMWBefore(ModifyOp); // NewValInst is a user of RMW, and RMW has no other dependants (per patternMatchAtomicRMWOp)
         BinOp = false;
         if (++attempts > 3)
           break;
@@ -412,27 +438,34 @@ static void expandAtomicModifyToCmpXchg(CallInst &Modify,
         assert(isa<UndefValue>(RMW->getOperand(1))); // RMW was previously being used as the placeholder for Val
         Value *Val;
         if (ValOp != nullptr) {
-          RMW->moveBeforePreserving(cast<Instruction>(ValOp->getUser())->getIterator()); // ValOp is a user of RMW, and RMW has no other dependants (per patternMatchAtomicRMWOp)
+          moveRMWBefore(cast<Instruction>(ValOp->getUser())); // ValOp is a user of RMW, and RMW has no other dependants (per patternMatchAtomicRMWOp)
           Val = ValOp->get();
         } else if (RMWOp == AtomicRMWInst::Xchg) {
           // The op ignored the loaded value, so NewVal is computed by the
           // inlined op body which may be after RMW: move RMW down to the
           // original call site, which NewVal is known to dominate.
-          RMW->moveBeforePreserving(Modify.getIterator());
+          moveRMWBefore(&Modify);
           Val = NewVal;
+          if (MemTy != Ty) {
+            Builder.SetInsertPoint(RMW);
+            Val = Builder.CreateZExt(NewVal, MemTy);
+            Builder.SetInsertPoint(&Modify);
+          }
         } else {
           // convert to an atomic fence of the form: atomicrmw or %ptr, 0
           assert(RMWOp == AtomicRMWInst::Or);
-          Val = ConstantInt::getNullValue(Ty);
+          Val = ConstantInt::getNullValue(MemTy);
         }
         RMW->setOperation(RMWOp);
         RMW->setOperand(1, Val);
-        OldVal = RMW;
+        OldVal = Loaded;
         break;
       }
     }
     if (BinOp == decltype(BinOp)(false)) {
       LoadedOp->set(UndefValue::get(Ty));
+      if (Loaded != RMW)
+        Loaded->eraseFromParent();
       RMW->eraseFromParent();
     }
   }
@@ -441,13 +474,17 @@ static void expandAtomicModifyToCmpXchg(CallInst &Modify,
     // FIXME: If FP exceptions are observable, we should force them off for the
     // loop for the FP atomics.
     std::tie(OldVal, NewVal) = insertRMWCmpXchgLoop(
-      Builder, Ty,  Ptr, *Alignment, Ordering, SSID, Modify,
+      Builder, MemTy, Ptr, *Alignment, Ordering, SSID, Modify,
       [&](IRBuilderBase &Builder, Value *Loaded) JL_NOTSAFEPOINT {
-        LoadedOp->set(Loaded);
+        LoadedOp->set(MemTy == Ty ? Loaded : Builder.CreateTrunc(Loaded, Ty));
         ModifyOp->moveBeforePreserving(*Builder.GetInsertBlock(), Builder.GetInsertPoint());
-        return ModifyOp;
+        return MemTy == Ty ? ModifyOp : Builder.CreateZExt(ModifyOp, MemTy);
       },
       CreateWeakCmpXchg);
+    if (MemTy != Ty) {
+      OldVal = Builder.CreateTrunc(OldVal, Ty);
+      NewVal = ModifyOp;
+    }
   }
 
   for (auto user : make_early_inc_range(Modify.users())) {

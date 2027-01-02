@@ -193,9 +193,6 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
     while (jl_is_vecelement_type((jl_value_t*)bt) && !jl_is_uniontype(jl_tparam0(bt)))
         bt = (jl_datatype_t*)jl_tparam0(bt);
 
-    if (bt == jl_bool_type)
-        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), (*(const uint8_t*)ptr) ? 1 : 0);
-
     if (type_is_ghost(lt))
         return PoisonValue::get(lt);
 
@@ -296,6 +293,8 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
         }
         else {
             Constant *val = julia_const_to_llvm(ctx, ov, (jl_datatype_t*)ft);
+            if (!jl_is_vecelement_type((jl_value_t*)bt) && is_bool_type(ft)) // an `i8` in a struct
+                val = ConstantInt::get(getInt8Ty(ctx.builder.getContext()), cast<ConstantInt>(val)->getZExtValue());
             fields.push_back(val);
         }
     }
@@ -312,10 +311,6 @@ static Constant *julia_const_to_llvm(jl_codectx_t &ctx, const void *ptr, jl_data
 
 static Constant *julia_const_to_llvm(jl_codectx_t &ctx, jl_value_t *e)
 {
-    if (e == jl_true)
-        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 1);
-    if (e == jl_false)
-        return ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0);
     jl_value_t *bt = jl_typeof(e);
     if (!jl_is_pointerfree(bt))
         return NULL;
@@ -506,25 +501,7 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         return emit_unboxed_coercion(ctx, to, unboxed);
     }
 
-    // bools stored as int8, so an extra Trunc is needed to get an int1
     Value *p = x.constant ? literal_pointer_val(ctx, x.constant) : x.V;
-
-    if (x.typ == (jl_value_t*)jl_bool_type || to->isIntegerTy(1)) {
-        assert(p && x.inline_roots.empty()); // clang-sa doesn't know that x.ispointer() implied these are true
-        jl_aliasinfo_t ai = x.aliasinfo;
-        Instruction *unbox_load = ai.decorateInst(ctx.builder.CreateLoad(getInt8Ty(ctx.builder.getContext()), p));
-        setName(ctx.emission_context, unbox_load, p->getName() + ".unbox");
-        if (x.typ == (jl_value_t*)jl_bool_type)
-            unbox_load->setMetadata(LLVMContext::MD_range, MDNode::get(ctx.builder.getContext(), {
-                ConstantAsMetadata::get(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 0)),
-                ConstantAsMetadata::get(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), 2)) }));
-        Value *unboxed;
-        if (to->isIntegerTy(1))
-            unboxed = ctx.builder.CreateTrunc(unbox_load, to);
-        else
-            unboxed = unbox_load; // `to` must be Int8Ty
-        return unboxed;
-    }
 
     Align alignment = align ? *align :
         jl_is_concrete_type(x.typ) ? Align(julia_alignment(x.typ)) :
@@ -547,6 +524,10 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
     Instruction *load = ctx.builder.CreateAlignedLoad(zext_struct_type(ctx, to), p, alignment);
     setName(ctx.emission_context, load, p->getName() + ".unbox");
     ai.decorateInst(load);
+    if (x.typ == (jl_value_t*)jl_bool_type && x.isboxed) // `jl_true` or `jl_false`
+        load->setMetadata(LLVMContext::MD_range, MDNode::get(ctx.builder.getContext(), {
+            ConstantAsMetadata::get(ConstantInt::get(load->getType(), 0)),
+            ConstantAsMetadata::get(ConstantInt::get(load->getType(), 2)) }));
     return trunc_struct_helper(ctx, load, to);
 }
 
@@ -623,7 +604,7 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
     if (!bt)
         return emit_runtime_call(ctx, bitcast, argv, 2);
 
-    Type *llvmt = bitstype_to_llvm((jl_value_t*)bt, ctx.builder.getContext(), true);
+    Type *llvmt = bitstype_to_llvm((jl_value_t*)bt, ctx.builder.getContext());
     uint32_t nb = jl_datatype_size(bt);
     uint32_t nbits = jl_datatype_nbits(bt);
 
@@ -665,13 +646,12 @@ static jl_cgval_t generic_bitcast(jl_codectx_t &ctx, ArrayRef<jl_cgval_t> argv) 
         // the dynamic checks above ensure only primitive types reach here
         if (isboxed)
             vxt = llvmt;
-        auto register_type = vxt->isIntegerTy(1) ? getInt8Ty(ctx.builder.getContext()) : vxt;
         jl_aliasinfo_t ai = v.aliasinfo;
         vx = ai.decorateInst(ctx.builder.CreateLoad(
-            zext_struct_type(ctx, register_type),
+            zext_struct_type(ctx, vxt),
             maybe_decay_tracked(ctx, v.V)));
         setName(ctx.emission_context, vx, "bitcast");
-        vx = trunc_struct_helper(ctx, vx, register_type);
+        vx = trunc_struct_helper(ctx, vx, vxt);
     }
 
     vxt = vx->getType();
@@ -794,8 +774,8 @@ static jl_cgval_t generic_cast(
     if (!jlto || !jl_is_primitivetype(v.typ))
         return emit_runtime_call(ctx, f, argv, 2);
     uint32_t nb = jl_datatype_size(jlto);
-    Type *to = bitstype_to_llvm((jl_value_t*)jlto, ctx.builder.getContext(), true);
-    Type *vt = bitstype_to_llvm(v.typ, ctx.builder.getContext(), true);
+    Type *to = bitstype_to_llvm((jl_value_t*)jlto, ctx.builder.getContext());
+    Type *vt = bitstype_to_llvm(v.typ, ctx.builder.getContext());
 
     // fptrunc and fpext depend on the specific floating point
     // format to work correctly, and so do not pun their argument types.
@@ -1576,7 +1556,7 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         const jl_cgval_t &x = argv[0];
         if (!jl_is_primitivetype(x.typ))
             return emit_runtime_call(ctx, f, argv, nargs);
-        Type *xt = INTT(bitstype_to_llvm(x.typ, ctx.builder.getContext(), true), DL);
+        Type *xt = INTT(bitstype_to_llvm(x.typ, ctx.builder.getContext()), DL);
         Value *from = emit_unbox(ctx, xt, x);
         Value *ans = ctx.builder.CreateNot(from);
         return mark_julia_type(ctx, ans, false, x.typ);
@@ -1630,7 +1610,7 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
             emit_error(ctx, "bswap_int: argument bitsize must be a multiple of 16");
             return jl_cgval_t();
         }
-        Type *xtyp = bitstype_to_llvm(xinfo.typ, ctx.builder.getContext(), true);
+        Type *xtyp = bitstype_to_llvm(xinfo.typ, ctx.builder.getContext());
         if (float_func()[f]) {
             if (!xtyp->isFloatingPointTy())
                 return emit_runtime_call(ctx, f, argv, nargs);
@@ -1646,7 +1626,7 @@ static jl_cgval_t emit_intrinsic(jl_codectx_t &ctx, intrinsic f, jl_value_t **ar
         if (f == shl_int || f == lshr_int || f == ashr_int) {
             if (!jl_is_primitivetype(argv[1].typ))
                 return emit_runtime_call(ctx, f, argv, nargs);
-            argt[1] = INTT(bitstype_to_llvm(argv[1].typ, ctx.builder.getContext(), true), DL);
+            argt[1] = INTT(bitstype_to_llvm(argv[1].typ, ctx.builder.getContext()), DL);
         }
         else {
             for (size_t i = 1; i < nargs; ++i) {

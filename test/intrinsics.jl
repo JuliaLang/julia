@@ -1294,3 +1294,107 @@ primitive type UnusedBits24 24 end # the padding is a whole byte
         @test (unsafe_load(p, 1), unsafe_load(p, 2)) === (0x00123456, 0x00123456)
     end
 end
+
+# Memory and C can hold a byte other than 0 or 1 for a `Bool`. Loads take the lowest bit, and
+# stores and `ccall` arguments are always 0 or 1.
+mutable struct BoolField; x::Bool; end
+mutable struct BoolUnionField; x::Union{Bool,Nothing}; end
+@testset "Bool with other bits set: $(repr(b))" for b in (0x02, 0x03, 0xfe, 0xff)
+    setbyte!(r) = (GC.@preserve r unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)), b); r)
+    getbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    uses(x) = (UInt8(x), Int(x), x ? 1 : 2, !x, x === true, Core.bitcast(UInt8, x))
+    @noinline load_field(r) = (x = r.x; x isa Bool ? uses(x) : nothing)
+    @noinline load_index(t, i) = uses(t[i])
+    @noinline copy_field!(to, from) = (x = from.x; x isa Bool && (to.x = x); to)
+    byte = @cfunction(identity, UInt8, (UInt8,))
+    @noinline from_c(b) = uses(ccall(byte, Bool, (UInt8,), b))
+    @noinline to_c(r) = (x = r.x; x isa Bool ? ccall(byte, UInt8, (Bool,), x) : nothing)
+
+    expected = uses(isodd(b))
+    @test load_field(setbyte!(BoolField(false))) === expected
+    @test load_field(setbyte!(BoolUnionField(false))) === expected
+    @test load_index(reinterpret(NTuple{2,Bool}, [b, 0x00])[1], 1) === expected
+    @test from_c(b) === expected
+    @test to_c(setbyte!(BoolUnionField(false))) === b & 0x01
+    @test getbyte(copy_field!(BoolField(iseven(b)), setbyte!(BoolUnionField(false)))) === b & 0x01
+    vec = Ref(VecElement(false))
+    GC.@preserve vec unsafe_store!(Ptr{UInt8}(pointer_from_objref(vec)), b)
+    @noinline same(r, x) = r[] === x
+    @test same(vec, VecElement(isodd(b)))
+    @test !same(vec, VecElement(iseven(b)))
+end
+
+# `Bool` should work like any other type with one bit, except where this says otherwise
+struct OneBitPadded{T}; a::T; b::Int; end
+struct OneBitPacked{T}; a::T; b::UInt8; end
+@testset "Bool compared to another type with one bit" begin
+    OneBit = @eval module $(gensym())
+        primitive type Bool 1 end
+    end
+    seq = :sequentially_consistent
+    # a `T` whose first byte is `b`
+    function dirty(T, b)
+        r = Ref{T}()
+        GC.@preserve r begin
+            p = Ptr{UInt8}(pointer_from_objref(r))
+            Libc.memset(p, 0, sizeof(T))
+            unsafe_store!(p, b)
+        end
+        return r
+    end
+    firstbyte(r) = GC.@preserve r unsafe_load(Ptr{UInt8}(pointer_from_objref(r)))
+    bits(x) = Core.Intrinsics.zext_int(UInt8, x)
+    outcome(f, args...) = try Base.invokelatest(f, args...) catch err; typeof(err) end
+    egal, replace!, id = Any[===, Core.Intrinsics.atomic_pointerreplace, objectid] # calls of these use the runtime
+    @noinline compiled_egal(r, x) = r[] === x
+    @noinline load(r) = bits(r[])
+    @noinline copy!(to, from) = (to[] = from[]; to)
+    byte = @cfunction(identity, UInt8, (UInt8,))
+    to_c = Dict(T => @eval(r -> ccall($byte, UInt8, ($T,), r[])) for T in (Bool, OneBit.Bool))
+    argtype(T) = String(match(r"\(i\d+", sprint(io -> code_llvm(io, identity, (T,); debuginfo=:none, raw=true))).match)
+    same = [
+        :bitsize => T -> Core.bitsizeof(T),
+        :register => argtype,
+        :load => T -> load(dirty(T, 0xfe)),
+        :copy => T -> firstbyte(copy!(dirty(T, 0x00), dirty(T, 0x03))),
+        :to_c => T -> to_c[T](dirty(T, 0x03)),
+        :compiled_egal => T -> compiled_egal(dirty(T, 0x03), dirty(T, 0x01)[]),
+        (Symbol(name, :_, W) => (T -> f(dirty(W{T}, 0x03), dirty(W{T}, 0x01)))
+            for (name, f) in (:compiled_egal => (a, b) -> compiled_egal(a, b[]),)
+            for W in (OneBitPadded, OneBitPacked))...,
+        :egal => T -> egal(dirty(OneBitPadded{T}, 0x03)[], dirty(OneBitPadded{T}, 0x01)[]),
+        :objectid => T -> id(dirty(OneBitPadded{T}, 0x03)[]) == id(dirty(OneBitPadded{T}, 0x01)[]),
+        :replace => T -> begin
+            r, x = dirty(T, 0x03), dirty(T, 0x01)[]
+            res = GC.@preserve r replace!(Ptr{T}(pointer_from_objref(r)), x, x, seq, seq)
+            (res.success, firstbyte(Ref(res)), firstbyte(r))
+        end,
+    ]
+    @testset "$name" for (name, f) in same
+        @test f(Bool) === f(OneBit.Bool)
+    end
+    # TODO: the runtime uses the memory of a struct as a whole if it has no other padding
+    broken = [
+        :egal => T -> egal(dirty(OneBitPacked{T}, 0x03)[], dirty(OneBitPacked{T}, 0x01)[]),
+        :objectid => T -> id(dirty(OneBitPacked{T}, 0x03)[]) == id(dirty(OneBitPacked{T}, 0x01)[]),
+    ]
+    @testset "$name" for (name, f) in broken
+        @test f(OneBit.Bool)
+        @test_broken f(Bool)
+    end
+    different = [
+        :sorting => T -> begin
+            f, t = (Val{dirty(T, b)[]} for b in 0x00:0x01)
+            Union{f,t}.a === Union{t,f}.a === f
+        end,
+        :haspadding => T -> Base.datatype_haspadding(T),
+        :haspadding_struct => T -> Base.datatype_haspadding(OneBitPacked{T}),
+        :vector => T -> Base.datatype_alignment(NTuple{4,VecElement{T}}),
+        :bitcast => T -> outcome(Core.bitcast, UInt8, dirty(T, 0x01)[]),
+        :reinterpret => T -> outcome(reinterpret, UInt16, (dirty(T, 0x01)[], dirty(T, 0x01)[])),
+        :llvmcall => T -> outcome(@eval(x -> $bits(Base.llvmcall("ret i8 %0", $T, Tuple{$T}, x))), dirty(T, 0x01)[]),
+    ]
+    @testset "$name" for (name, f) in different
+        @test f(Bool) !== f(OneBit.Bool)
+    end
+end

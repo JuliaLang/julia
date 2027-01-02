@@ -12,7 +12,7 @@ include(joinpath("..", "testhelpers", "llvmpasses.jl"))
 # CHECK-LABEL: @julia_query_avx2
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_avx2() = Base.@cpu_supports x86_64 avx2
 emit(query_avx2)
 
@@ -20,7 +20,7 @@ emit(query_avx2)
 # CHECK-LABEL: @julia_query_multi
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_multi() = Base.@cpu_supports x86_64 avx2 fma bmi2
 emit(query_multi)
 
@@ -28,7 +28,7 @@ emit(query_multi)
 # CHECK-LABEL: @julia_query_sse42
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_sse42() = Base.@cpu_supports x86_64 "sse4.2"
 emit(query_sse42)
 
@@ -36,7 +36,7 @@ emit(query_sse42)
 # CHECK-LABEL: @julia_query_haswell
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_haswell() = Base.@cpu_supports x86_64 haswell
 emit(query_haswell)
 
@@ -44,7 +44,7 @@ emit(query_haswell)
 # CHECK-LABEL: @julia_query_v3
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_v3() = Base.@cpu_supports x86_64 "x86-64-v3"
 emit(query_v3)
 
@@ -52,7 +52,7 @@ emit(query_v3)
 # CHECK-LABEL: @julia_query_mixed
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 {{[01]}}
+# CHECK: ret i1 {{(true|false)}}
 query_mixed() = Base.@cpu_supports x86_64 avx2 haswell
 emit(query_mixed)
 
@@ -60,7 +60,7 @@ emit(query_mixed)
 # CHECK-LABEL: @julia_query_crossarch
 # CHECK-NOT: julia.cpu.supports
 # CHECK-NOT: jl_cpu_supports
-# CHECK: ret i8 0
+# CHECK: ret i1 false
 query_crossarch() = Base.@cpu_supports aarch64 neon
 emit(query_crossarch)
 

@@ -4651,7 +4651,16 @@ void jl_init_types(void) JL_GC_DISABLED
     jl_bool_type = NULL;
     jl_bool_type = jl_new_primitivetype((jl_value_t*)jl_symbol("Bool"), core,
                                         jl_any_type, jl_emptysvec, 1);
-    // Unlike in other types, the unused bits have to be zero, so they are not padding
+    // A `Bool` is an `i1` in registers and a whole byte in memory, like any odd-bit integer: stores
+    // zero the unused bits, and loads ignore them. But in memory they are not marked as padding,
+    // so the byte should always be 0 or 1. Other bits set in it can still be observed by:
+    //  - `===` and `objectid` of a struct with no other padding, and an atomic replace of one, since
+    //    those use the memory as a whole (TODO: ignore the bits without making these slower)
+    //  - copies of a struct, including those passed to C (TODO)
+    //  - `reinterpret` of a struct or an array, which is allowed, unlike for other odd-bit types
+    // So that these copies stay cheap, a `Bool` in a struct or a vector is an `i8` in its LLVM type.
+    // A `Bool` is also an `i8` in the signature of `llvmcall`, for compatibility, and its box is
+    // always `jl_true` or `jl_false`.
     static const jl_datatype_layout_t bool_layout = {1, 0, 0, -1, 1, { .isbitsegal=1, .unused_bits=7 }};
     jl_bool_type->layout = &bool_layout;
     XX(bool);

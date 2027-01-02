@@ -1697,3 +1697,49 @@ mutable struct UnusedBitsPlain{T}; x::T; end
         end
     end
 end
+
+# A `Bool` in memory can have more than its lowest bit set. That must not make an atomic operation
+# fail or, in the runtime, retry forever. (Except for a struct with no other padding.)
+mutable struct AtomicBits{T}; @atomic x::T; end
+mutable struct PlainBits{T}; x::T; end
+struct UnionBool; a::Union{Bool,Nothing}; b::UInt8; end
+@testset "Bool with other bits set: $(repr(b))" for b in (0x02, 0x03, 0xff)
+    seq = :sequentially_consistent
+    v = isodd(b)
+    function setbyte!(r)
+        GC.@preserve r unsafe_store!(Ptr{UInt8}(pointer_from_objref(r)) + fieldoffset(typeof(r), 1), b)
+        return r
+    end
+    @noinline replace_atomic(r, x, y) = replacefield!(r, :x, x, y, :sequentially_consistent, :sequentially_consistent)
+    @noinline replace_plain(r, x, y) = replacefield!(r, :x, x, y)
+    @noinline modify_atomic(r) = modifyfield!(r, :x, xor, true, :sequentially_consistent)
+    @noinline modify_plain(r) = modifyfield!(r, :x, xor, true)
+    replace!, modify! = Any[replacefield!, modifyfield!] # calls of these use the runtime
+    for (T, x, y) in ((Bool, v, !v),
+                      (UnionBool, UnionBool(v, 0x05), UnionBool(!v, 0x05)),
+                      (Tuple{Bool,Int}, (v, 7), (!v, 7)),
+                      (Tuple{Bool,Int,Int,Int}, (v, 7, 8, 9), (!v, 7, 8, 9))) # needs a lock
+        atomic() = setbyte!(AtomicBits{T}(x))
+        plain() = setbyte!(PlainBits{T}(x))
+        for (replace, r) in ((replace_atomic, atomic()), (replace_plain, plain()),
+                             ((r, x, y) -> replace!(r, :x, x, y, seq, seq), atomic()),
+                             ((r, x, y) -> replace!(r, :x, x, y), plain()))
+            @test !replace(r, y, x).success
+            @test replace(r, x, y).success
+            @test (r isa AtomicBits ? (@atomic r.x) : r.x) === y
+        end
+    end
+    @test modify_atomic(setbyte!(AtomicBits{Bool}(v))) === (v => !v)
+    @test modify_plain(setbyte!(PlainBits{Bool}(v))) === (v => !v)
+    @test modify!(setbyte!(AtomicBits{Bool}(v)), :x, xor, true, seq) === (v => !v)
+    @test modify!(setbyte!(PlainBits{Bool}(v)), :x, xor, true) === (v => !v)
+    ref = Ref(v)
+    GC.@preserve ref begin
+        p = Base.unsafe_convert(Ptr{Bool}, ref)
+        pointermodify, pointerreplace = Any[Core.Intrinsics.atomic_pointermodify, Core.Intrinsics.atomic_pointerreplace]
+        unsafe_store!(Ptr{UInt8}(p), b)
+        @test pointermodify(p, xor, true, seq) === (v => !v)
+        unsafe_store!(Ptr{UInt8}(p), b)
+        @test pointerreplace(p, v, !v, seq, seq) === (old=v, success=true)
+    end
+end
