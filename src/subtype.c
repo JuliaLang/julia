@@ -687,6 +687,30 @@ static int obviously_egal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     return !jl_is_type(a) && jl_egal(a,b);
 }
 
+// Whether the type-names show that a component of the union `a` is not a subtype of `b`: no
+// component of `b` has its type-name, or one above it. The names above a component are known even
+// while its supertype is computed, which may be what this comparison is made for
+static int has_unrelated_component(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    a = jl_unwrap_unionall(a);
+    if (jl_is_uniontype(a))
+        return has_unrelated_component(((jl_uniontype_t*)a)->a, b) ||
+               has_unrelated_component(((jl_uniontype_t*)a)->b, b);
+    b = jl_unwrap_unionall(b);
+    if (jl_is_uniontype(b))
+        return has_unrelated_component(a, ((jl_uniontype_t*)b)->a) &&
+               has_unrelated_component(a, ((jl_uniontype_t*)b)->b);
+    if (!jl_is_datatype(a) || !jl_is_datatype(b))
+        return 0;
+    jl_datatype_t *ad = (jl_datatype_t*)a;
+    while (ad != NULL && ad->name != ((jl_datatype_t*)b)->name) {
+        if (ad == jl_any_type)
+            return 1;
+        ad = jl_typename_super(ad->name);
+    }
+    return 0;
+}
+
 static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
 {
     if (a == b)
@@ -740,6 +764,9 @@ static int obviously_unequal(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
     else if (a == jl_bottom_type && jl_is_datatype(b)) {
         return 1;
     }
+    if ((jl_is_uniontype(a) || jl_is_uniontype(b)) &&
+            (has_unrelated_component(a, b) || has_unrelated_component(b, a)))
+        return 1;
     // `Type{X}` is invariant in `X`: its instances are the types `== X`, so
     // `Type{X} == Type{Y}` only if `X == Y`. `Type{Union{}}` was normalized to
     // `TypeofBottom` above: compare that as `Type{Union{}}`.
@@ -3210,6 +3237,23 @@ static int typeeq_is_dangling_key(jl_value_t *t, jl_stenv_t *e, typeeq_varctx_t 
     return jl_has_free_typevars(t) && !typeeq_vars_bound_in_env(t, e, wenv);
 }
 
+// Whether `a` and `b` have different type-names at the same place in invariant parameters, so that
+// they stay different whatever stands for their free typevars
+static int names_differ(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    if (!jl_is_datatype(a) || !jl_is_datatype(b))
+        return 0;
+    if (((jl_datatype_t*)a)->name != ((jl_datatype_t*)b)->name)
+        return 1;
+    if (jl_is_tuple_type(a))
+        return 0;
+    for (size_t i = 0; i < jl_nparams(a); i++) {
+        if (names_differ(jl_tparam(a, i), jl_tparam(b, i)))
+            return 1;
+    }
+    return 0;
+}
+
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (jl_is_uniontype(x)) {
@@ -3535,12 +3579,13 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                 // and every supertype is abstract, so a concrete `yd` is not one
                 if (!yd->name->abstract)
                     return 0;
-                // a lazy supertype bears the type-names declared for the wrapper:
-                // a chain that reaches `Any` without `yd->name` needs nothing more
+                // a lazy supertype bears the type-names declared for the wrapper: a chain that
+                // reaches `Any` without `yd->name`, or where it has other type-names in its
+                // parameters than `yd`, needs nothing more
                 jl_datatype_t *nsuper = jl_typename_super(xd->name);
                 while (nsuper != NULL && nsuper != jl_any_type && nsuper->name != yd->name)
                     nsuper = jl_typename_super(nsuper->name);
-                if (nsuper == jl_any_type)
+                if (nsuper == jl_any_type || (nsuper != NULL && names_differ((jl_value_t*)nsuper, y)))
                     return 0;
                 assert(xd->parameters && jl_is_typename(xd->name));
                 jl_errorf("circular type parameter constraint in definition of %s", jl_symbol_name(xd->name->name));
