@@ -1079,7 +1079,7 @@ end
 # only the egality type `TypeEgal{Int}` is a ghost that codegen can elide (#61323)
 @test !occursin("jl_f_tuple", get_llvm(f34459, Tuple{Ptr{Int}, Core.TypeEgal{Int}}, true, false, false))
 
-# splatting varargs next to other arguments costs the same however many arguments are splatted
+# splatting varargs next to other arguments does not allocate
 const splat_count = Ref(0)
 @noinline splat_set(args...) = (splat_count[] = length(args); nothing)
 splat_lead(V...) = splat_set(0, V...)
@@ -1090,7 +1090,62 @@ splat_req(x, V...) = splat_set(x, V..., x)
 splat_call(f, xs) = f(xs...)
 splat_allocs(f, xs) = (splat_call(f, xs); @allocated splat_call(f, xs))
 @testset "splat varargs next to other arguments: $f" for f in (splat_lead, splat_trail, splat_middle, splat_twice, splat_req)
-    @test splat_allocs(f, fill([1], 10)) == splat_allocs(f, fill([1], 200))
+    @test splat_allocs(f, fill([1], 200)) == 0
+end
+splat_tuple(t) = splat_set(t...)
+let t = ntuple(i -> [i], 40)
+    splat_tuple(t)
+    @test @allocated(splat_tuple(t)) == 0
+end
+# union-typed elements box across blocks before storing into the svec
+const splat_union_ref = Ref{Union{Int, Float64}}(1)
+splat_union_lead(V...) = splat_set(splat_union_ref[], V...)
+@test splat_allocs(splat_union_lead, fill([1], 200)) == 0
+
+# splatting boxed Array and Memory directly through jl_apply_generic_spans
+@noinline splat_collect(args...) = (args...,)
+splat_vec_lead(xs) = splat_set(0, xs...)
+splat_vec_va(xs, V...) = splat_set(xs..., V...)
+splat_vec_collect(xs) = splat_collect(xs...)
+splat_svec(xs) = Core.svec(xs...)
+@testset "splat boxed Array and Memory spans" begin
+    am = Core.AtomicMemory{Any}(undef, 3)
+    for i in 1:3; @atomic am[i] = i; end
+    for xs in (Any[1, "a", [2]], ["a", "b", "c"], Memory{Any}([1, "a", [2]]), Memory{String}(["a", "b", "c"]),
+               am, fill!(Array{Any, 0}(undef), :ok), reshape(Any[1, 2], 1, 1, 2, 1, 1))
+        splat_vec_lead(xs)
+        @test @allocated(splat_vec_lead(xs)) == 0
+    end
+    let xs = Any[1, "a", [2]]
+        splat_vec_va(xs, 1, 2)
+        @test @allocated(splat_vec_va(xs, 1, 2)) == 0
+    end
+    # Core.svec(v...) uses jl_apply_generic_spans with a single allocation
+    let v = Vector{Any}(collect(1:3000))
+        @test occursin("jl_apply_generic_spans", get_llvm(splat_svec, Tuple{Vector{Any}}, true, false, false))
+        @test collect(splat_svec(v)) == v
+        @test @allocated(splat_svec(v)) < 2 * sizeof(Int) * length(v)
+    end
+    # zero-dim overflow, #undef, and 1-span callee mutation under GC
+    if Sys.WORD_SIZE == 64
+        @test splat_vec_collect(Array{Any, 3}(undef, 1 << 40, 1 << 40, 0)) === ()
+    end
+    for n in (3, 3000)
+        v = Vector{Any}(undef, n); for i in 1:(n - 1); v[i] = i; end
+        @test_throws UndefRefError splat_vec_collect(v)
+        @test_throws UndefRefError splat_svec(v)
+    end
+    @noinline function splat_mutate_self(box, xs...)
+        box[2] = "overwritten"
+        GC.gc()
+        return xs[1]
+    end
+    for c in (Any[nothing, [1, 2, 3]], Memory{Any}([nothing, [4, 5, 6]]))
+        c[1] = c
+        expected = copy(c[2])
+        f_mut(x) = splat_mutate_self(x...)
+        @test f_mut(c) == expected
+    end
 end
 
 # issue #48394: incorrectly-inferred getproperty shouldn't introduce invalid cgval_t

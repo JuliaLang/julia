@@ -4929,6 +4929,83 @@ static jl_llvm_functions_t
 
 static void emit_hasnofield_error_ifnot(jl_codectx_t &ctx, Value *ok, jl_datatype_t *type, jl_cgval_t name) JL_CANSAFEPOINT;
 
+namespace {
+struct ApplySpan {
+    Value *data;
+    Value *len;
+    Value *root;
+    bool is_mutable;
+};
+} // namespace
+
+static bool is_va_arg(jl_codectx_t &ctx, const jl_cgval_t &arg) JL_NOTSAFEPOINT
+{
+    if (ctx.vaSlot > 0 && ctx.argArray)
+        if (LoadInst *load = dyn_cast_or_null<LoadInst>(arg.V))
+            return load->getPointerOperand() == ctx.slots[ctx.vaSlot].boxroot;
+    return false;
+}
+
+static bool is_apply_span_arg(jl_codectx_t &ctx, const jl_cgval_t &arg) JL_NOTSAFEPOINT
+{
+    if (is_va_arg(ctx, arg) || arg.typ == (jl_value_t*)jl_simplevector_type)
+        return true;
+    if (!jl_is_concrete_type(arg.typ))
+        return false;
+    jl_datatype_t *dt = (jl_datatype_t*)arg.typ;
+    if (!dt->layout)
+        return false;
+    if (jl_is_genericmemory_type(arg.typ)) {
+        jl_value_t *addrspace = jl_tparam2(dt);
+        return dt->layout->flags.arrayelem_isboxed &&
+               jl_is_addrspacecore(addrspace) && jl_unbox_uint8(addrspace) == 0;
+    }
+    if (jl_is_array_type(arg.typ) && jl_is_long(jl_tparam1(dt)) && jl_unbox_long(jl_tparam1(dt)) >= 0) {
+        jl_datatype_t *refty = (jl_datatype_t*)jl_field_type_concrete(dt, 0);
+        jl_datatype_t *memty = (jl_datatype_t*)jl_field_type_concrete(refty, 1);
+        return memty->layout && memty->layout->flags.arrayelem_isboxed;
+    }
+    return false;
+}
+
+static ApplySpan emit_apply_span(jl_codectx_t &ctx, const jl_cgval_t &arg) JL_CANSAFEPOINT
+{
+    if (is_va_arg(ctx, arg)) {
+        return {emit_ptrgep(ctx, ctx.argArray, ctx.nReqArgs * sizeof(jl_value_t*)),
+                emit_n_varargs(ctx), nullptr, false};
+    }
+    if (arg.typ == (jl_value_t*)jl_simplevector_type) {
+        Value *svec_val = boxed(ctx, arg);
+        Value *data = emit_ptrgep(ctx, emit_pointer_from_objref(ctx, svec_val), ctx.types().sizeof_ptr);
+        Value *len = ctx.builder.CreateAlignedLoad(ctx.types().T_size, decay_derived(ctx, svec_val), Align(ctx.types().sizeof_ptr));
+        return {data, len, svec_val, false};
+    }
+    jl_datatype_t *dt = (jl_datatype_t*)arg.typ;
+    if (jl_is_genericmemory_type(arg.typ)) {
+        Value *mem_val = boxed(ctx, arg);
+        return {emit_genericmemoryptr(ctx, mem_val, dt->layout, 0),
+                emit_genericmemorylen(ctx, mem_val, arg.typ), mem_val, true};
+    }
+    jl_datatype_t *memty = (jl_datatype_t*)jl_field_type_concrete(
+        (jl_datatype_t*)jl_field_type_concrete(dt, 0), 1);
+    jl_cgval_t ref = emit_getfield_knownidx(ctx, arg, 0, dt, jl_memory_order_notatomic);
+    Value *ref_fca = emit_memoryref_FCA(ctx, ref, memty->layout);
+    Value *data = CreateSimplifiedExtractValue(ctx, ref_fca, 0);
+    Value *mem = CreateSimplifiedExtractValue(ctx, ref_fca, 1);
+    ssize_t ndims = jl_unbox_long(jl_tparam1(dt));
+    Value *len = ConstantInt::get(ctx.types().T_size, 1);
+    if (ndims > 0) {
+        jl_cgval_t sz_val = emit_getfield_knownidx(ctx, arg, 1, dt, jl_memory_order_notatomic);
+        jl_datatype_t *sz_dt = (jl_datatype_t*)sz_val.typ;
+        for (ssize_t d = 0; d < ndims; d++) {
+            Value *dim = emit_unbox(ctx, ctx.types().T_size,
+                emit_getfield_knownidx(ctx, sz_val, d, sz_dt, jl_memory_order_notatomic));
+            len = d == 0 ? dim : ctx.builder.CreateMul(len, dim);
+        }
+    }
+    return {data, len, mem, true};
+}
+
 static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                               ArrayRef<jl_cgval_t> argv, size_t nargs, jl_value_t *rt,
                               jl_expr_t *ex, bool is_promotable) JL_CANSAFEPOINT
@@ -4999,57 +5076,50 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
     }
 
     else if (f == BUILTIN(_apply_iterate) && nargs >= 3) {
-        auto is_va = [&](const jl_cgval_t &arg) {
-            if (ctx.vaSlot > 0 && ctx.argArray)
-                if (LoadInst *load = dyn_cast_or_null<LoadInst>(arg.V))
-                    return load->getPointerOperand() == ctx.slots[ctx.vaSlot].boxroot;
-            return false;
-        };
         bool all_spans = true;
-        for (size_t i = 3; i <= nargs; i++)
-            all_spans &= is_va(argv[i]) || argv[i].typ == (jl_value_t*)jl_simplevector_type;
+        for (size_t i = 3; i <= nargs && all_spans; i++)
+            all_spans = is_apply_span_arg(ctx, argv[i]);
         if (all_spans) {
-            size_t nspans = nargs - 2;
-            SmallVector<Value*, 4> data(nspans), lens(nspans), roots;
-            for (size_t i = 0; i < nspans; i++) {
-                const jl_cgval_t &arg = argv[i + 3];
-                if (is_va(arg)) {
-                    data[i] = emit_ptrgep(ctx, ctx.argArray, ctx.nReqArgs * sizeof(jl_value_t*));
-                    lens[i] = emit_n_varargs(ctx);
-                }
-                else {
-                    Value *svec_val = boxed(ctx, arg);
-                    data[i] = emit_ptrgep(ctx, emit_pointer_from_objref(ctx, svec_val), ctx.types().sizeof_ptr);
-                    lens[i] = ctx.builder.CreateAlignedLoad(ctx.types().T_size, decay_derived(ctx, svec_val), Align(ctx.types().sizeof_ptr));
-                    roots.push_back(svec_val);
-                }
-            }
             Value *theF = boxed(ctx, argv[2]);
+            size_t nspans = nargs - 2;
+            SmallVector<ApplySpan, 4> spans;
+            SmallVector<Value*, 4> roots;
+            for (size_t i = 0; i < nspans; i++) {
+                ApplySpan span = emit_apply_span(ctx, argv[i + 3]);
+                if (span.root)
+                    roots.push_back(span.root);
+                spans.push_back(span);
+            }
             SmallVector<OperandBundleDef, 1> bundles;
             if (!roots.empty())
                 bundles.emplace_back("jl_roots", roots);
-            Value *r;
-            if (nspans == 1) {
-                Value *len = lens[0];
+            LLVMContext &C = ctx.builder.getContext();
+            auto mark_span = [&C](CallInst *call, unsigned argno, bool is_mutable) {
+                AttrBuilder attrs(C, Attributes(C, {Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}));
+                if (!is_mutable)
+                    attrs.addAttribute(Attribute::NoAlias);
+                call->addParamAttrs(argno, attrs);
+            };
+            CallInst *call;
+            if (nspans == 1 && !spans[0].is_mutable) {
+                Value *len = spans[0].len;
 #ifdef _P64
-                len = ctx.builder.CreateTrunc(len, getInt32Ty(ctx.builder.getContext()));
+                len = ctx.builder.CreateTrunc(len, getInt32Ty(C));
 #endif
-                r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, data[0], len }, bundles);
+                call = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, spans[0].data, len }, bundles);
+                mark_span(call, 1, false);
             }
             else {
                 SmallVector<Value*, 8> args{theF, ConstantInt::get(ctx.types().T_size, nspans)};
-                for (size_t i = 0; i < nspans; i++) {
-                    args.push_back(data[i]);
-                    args.push_back(lens[i]);
+                for (const ApplySpan &span : spans) {
+                    args.push_back(span.data);
+                    args.push_back(span.len);
                 }
-                CallInst *call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
-                LLVMContext &C = ctx.builder.getContext();
+                call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
                 for (size_t i = 0; i < nspans; i++)
-                    call->setAttributes(call->getAttributes().addParamAttributes(C, 2 + 2 * i,
-                        AttrBuilder(C, Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}))));
-                r = call;
+                    mark_span(call, 2 + 2 * i, spans[i].is_mutable);
             }
-            *ret = mark_julia_type(ctx, r, true, jl_any_type);
+            *ret = mark_julia_type(ctx, call, true, jl_any_type);
             return true;
         }
     }

@@ -1059,7 +1059,7 @@ JL_CALLABLE(jl_f__apply_iterate)
     return result;
 }
 
-// Every span must be a rooted argument buffer, as for an ordinary call.
+// Every span must be rooted for the duration of the call.
 JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ...)
 {
     va_list ap;
@@ -1073,13 +1073,14 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ..
         }
     }
     va_end(ap);
-    int onstack = n < jl_page_size / sizeof(jl_value_t*);
+    int is_svec = F == BUILTIN(svec);
+    int onstack = !is_svec && n < jl_page_size / sizeof(jl_value_t*);
     jl_value_t **roots;
     JL_GC_PUSHARGS(roots, onstack ? n : 1);
+    jl_svec_t *arg_heap = NULL;
     jl_value_t **newargs = roots;
     if (!onstack) {
-        jl_svec_t *arg_heap = jl_alloc_svec_uninit(n);
-        roots[0] = (jl_value_t*)arg_heap;
+        arg_heap = jl_alloc_svec_uninit(n);
         newargs = jl_svec_data(arg_heap);
     }
     size_t k = 0;
@@ -1087,11 +1088,23 @@ JL_DLLEXPORT jl_value_t *jl_apply_generic_spans(jl_value_t *F, size_t nspans, ..
     for (size_t i = 0; i < nspans; i++) {
         jl_value_t **data = va_arg(ap, jl_value_t**);
         size_t len = va_arg(ap, size_t);
-        for (size_t j = 0; j < len; j++)
-            newargs[k++] = jl_atomic_load_relaxed((_Atomic(jl_value_t*)*)data + j);
+        for (size_t j = 0; j < len; j++) {
+            jl_value_t *arg = jl_atomic_load_relaxed((_Atomic(jl_value_t*)*)data + j);
+            if (__unlikely(arg == NULL)) {
+                va_end(ap);
+                jl_throw(jl_undefref_exception);
+            }
+            if (arg_heap)
+                jl_gc_write_fresh(arg_heap, newargs[k], jl_value_t, arg);
+            else
+                newargs[k] = arg;
+            k++;
+        }
     }
     va_end(ap);
-    jl_value_t *result = jl_apply_generic(F, newargs, n);
+    if (!onstack)
+        roots[0] = (jl_value_t*)arg_heap;
+    jl_value_t *result = is_svec ? (jl_value_t*)arg_heap : jl_apply_generic(F, newargs, n);
     JL_GC_POP();
     return result;
 }
