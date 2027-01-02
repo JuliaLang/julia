@@ -1613,6 +1613,7 @@ mightalias(A::AbstractArray, B::AbstractArray) = !isbits(A) && !isbits(B) && !is
 mightalias(x, y) = false
 
 function _isdisjoint(as::Tuple, bs::Tuple)
+    @_terminates_locally_meta
     for a in as, b in bs
         a == b && return false
     end
