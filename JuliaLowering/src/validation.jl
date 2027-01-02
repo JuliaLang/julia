@@ -230,7 +230,11 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
         @fail(st, "`comparison` expects n>=3 args and odd n") :
         # TODO: can we restrict xs[2:2:end] to identifier or .identifier?
         allv(vst1, vcx, xs[2:2:end]) &
-        allv(vst1, vcx, xs[1:2:end])
+        # The outer operands are arguments of one call each.  An inner operand is
+        # evaluated once and used in two calls, so it must be a single value.
+        vst1_call_arg(vcx, xs[1]) &
+        allv(vst1, vcx, xs[3:2:end-2]) &
+        vst1_call_arg(vcx, xs[end])
     [:<: xs...] -> allv(vst1_call_arg, vcx, xs)
     [:>: xs...] -> allv(vst1_call_arg, vcx, xs)
     [:--> xs...] -> allv(vst1_call_arg, vcx, xs)

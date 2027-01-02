@@ -162,6 +162,13 @@ end
 @test vst1_ok(Expr(:-->, Expr(:..., Expr(:tuple, 1, 2, 3))))
 @test vst1_ok(Expr(:-->, Expr(:kw, :foo, 1)))
 
+let splat = Expr(:..., :x), kw = Expr(:kw, :foo, 1)
+    @test vst1_ok(Expr(:comparison, splat, :<, 2, :<, splat))
+    @test vst1_ok(Expr(:comparison, kw, :<, 2, :<, kw))
+    @test !vst1_ok(Expr(:comparison, 1, :<, splat, :<, 3))
+    @test !vst1_ok(Expr(:comparison, 1, splat, 2, :<, 3))
+end
+
 @test vst1_ok(Expr(:const, :a, 1))
 
 # vst1_dot_getproperty_rhs allows usually-invalid forms
