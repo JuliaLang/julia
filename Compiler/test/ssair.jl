@@ -913,6 +913,20 @@ let code = Any[
     @test fully_eliminated(ir)
 end
 
+# A φ-node that uses a node attached after it
+let ir = make_ircode(Any[
+        nothing,
+        PhiNode(Int32[1, 2], Any[0, 0]),
+        GotoIfNot(Argument(1), 2),
+        ReturnNode(SSAValue(2)),
+    ])
+    call = Expr(:call, +, SSAValue(2), 1)
+    ir[SSAValue(2)][:stmt].values[2] =
+        insert_node!(ir, SSAValue(2), NewInstruction(call, Int), #=attach_after=#true)
+    ir = Compiler.compact!(ir)
+    @test ir.stmts.stmt[2:3] == [PhiNode(Int32[1, 2], Any[0, SSAValue(3)]), call]
+end
+
 # insert_node! with new instruction with flag computed
 let ir = Base.code_ircode((Int,Int); optimize_until="CC: INLINING") do a, b
         a^b
