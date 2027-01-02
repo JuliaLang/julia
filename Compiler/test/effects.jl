@@ -2207,3 +2207,9 @@ function condition_changes_type(k)
     end
 end
 @test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))
+
+module GetBindingTypeEffectsMod end
+@testset "Core.get_binding_type effects" begin
+    @test !Compiler.is_consistent(Base.infer_effects((m::Module, s::Symbol) -> Core.get_binding_type(m, s), (Module, Symbol)))
+    @test !Compiler.is_consistent(Base.infer_effects(() -> Core.get_binding_type(GetBindingTypeEffectsMod, :undeclared), ()))
+end
