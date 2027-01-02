@@ -1228,14 +1228,15 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
 
     for (i = 0; i < n; i++) {
         jl_frame_t frame = frames[i];
+        const char *file_name = frame.file_name ? frame.file_name : "(unknown file)";
         if (!frame.func_name) {
-            jl_safe_fprintf(s, "unknown function (ip: %p) at %s\n", (void*)ip, frame.file_name ? frame.file_name : "(unknown file)");
+            jl_safe_fprintf(s, "unknown function (ip: %p) at %s\n", (void*)ip, file_name);
         }
         else {
             int col = frame.fromC ? frame.pc : 0;
             int pc = frame.fromC ? 0 : frame.pc;
             jl_safe_fprint_codeloc(
-                s, frame.func_name, frame.file_name, frame.line, col, pc, frame.inlined);
+                s, frame.func_name, file_name, frame.line, col, pc, frame.inlined);
             free(frame.func_name);
         }
         free(frame.file_name);
