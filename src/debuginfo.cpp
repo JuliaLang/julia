@@ -870,32 +870,25 @@ static void get_function_name_and_base(llvm::object::SectionRef Section, std::ma
         uintptr_t addr = 0;
         StringRef nameref{};
         {
-            std::shared_lock<std::shared_mutex> read_lock(getJITDebugRegistry().symbol_mutex);
+            std::lock_guard<std::mutex> lock(getJITDebugRegistry().symbol_mutex);
             if (symbolmap->empty()) {
-                read_lock.unlock();
-                {
-                    // symbol map hasn't been generated yet, so fill it in now
-                    std::unique_lock<std::shared_mutex> write_lock(getJITDebugRegistry().symbol_mutex);
-                    if (symbolmap->empty()) {
-                        for (auto sym : Section.getObject()->symbols()) {
-                            if (!Section.containsSymbol(sym))
-                                continue;
+                // symbol map hasn't been generated yet, so fill it in now
+                for (auto sym : Section.getObject()->symbols()) {
+                    if (!Section.containsSymbol(sym))
+                        continue;
 
-                            auto maybe_addr = sym.getAddress();
-                            if (!maybe_addr)
-                                continue;
-                            size_t addr = maybe_addr.get();
+                    auto maybe_addr = sym.getAddress();
+                    if (!maybe_addr)
+                        continue;
+                    size_t addr = maybe_addr.get();
 
-                            auto maybe_nameref = sym.getName();
-                            StringRef nameref{};
-                            if (maybe_nameref)
-                                nameref = maybe_nameref.get();
+                    auto maybe_nameref = sym.getName();
+                    StringRef nameref{};
+                    if (maybe_nameref)
+                        nameref = maybe_nameref.get();
 
-                            symbolmap->emplace(addr, nameref);
-                        }
-                    }
+                    symbolmap->emplace(addr, nameref);
                 }
-                read_lock.lock();
             }
             auto fit = symbolmap->lower_bound(pointer + slide);
             if (fit != symbolmap->end()) {
