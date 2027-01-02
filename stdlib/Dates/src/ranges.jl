@@ -16,6 +16,8 @@ function guess(a::T, b::T, c) where {T<:Timestamp}
 end
 guess(a::Date, b::Date, c) = Int64(div(value(b - a), days(c)))
 len(a::Time, b::Time, c) = Int64(div(value(b - a), tons(c)))
+# tons(c) can overflow, so divide by the unit of `c` and by its count in turn
+len(a::Time, b::Time, c::FixedTimePeriod) = div(div(value(b - a), tons(oneunit(c))), value(c))
 function len(a, b, c)
     lo, hi, st = min(a, b), max(a, b), abs(c)
     i = guess(a, b, c)
