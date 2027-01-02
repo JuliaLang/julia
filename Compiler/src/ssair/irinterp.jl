@@ -188,7 +188,7 @@ function reprocess_instruction!(interp::AbstractInterpreter, inst::Instruction, 
             reverse!(irsv.tasks)
             while true
                 if length(irsv.callstack) > irsv.frameid
-                    typeinf(interp, irsv.callstack[irsv.frameid + 1])
+                    typeinf(interp, irsv.callstack[irsv.frameid + 1]::InferenceState{typeof(interp)})
                 elseif !doworkloop(interp, irsv)
                     break
                 end
