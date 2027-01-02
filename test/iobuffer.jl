@@ -1135,3 +1135,62 @@ end
         @test read(IOBuffer([b]), Bool) === read!(IOBuffer([b]), [false])[1] === isodd(b)
     end
 end
+
+@testset "printing floats in place" begin
+    @testset for (x, p, s, c) in Any[
+            # value, print, show, compact show; the first three are the longest of their type
+            (-1.2345678901234568e-300, "-1.2345678901234568e-300", "-1.2345678901234568e-300", "-1.23457e-300"),
+            (-0.000100000034f0, "-0.000100000034", "-0.000100000034f0", "-0.0001"),
+            (Float16(-0.00010014), "-0.00010014", "Float16(-0.00010014)", "-0.00010014"),
+            (123.456, "123.456", "123.456", "123.456"),
+            (1.5f10, "1.5e10", "1.5f10", "1.5f10"),
+            (Float16(1.5), "1.5", "Float16(1.5)", "1.5"),
+            (NaN32, "NaN", "NaN32", "NaN"),
+            (-Inf, "-Inf", "-Inf", "-Inf"),
+            (-0.0, "-0.0", "-0.0", "-0.0"),
+        ]
+        print_show(io, x) = (print(io, x); show(io, x); show(IOContext(io, :compact => true), x))
+        io = IOBuffer()
+        print_show(io, x)
+        @test String(take!(io)) == p * s * c
+        print_show(io, x) # the buffer was taken
+        @test String(take!(io)) == p * s * c
+        foreach(_ -> print(io, x, ','), 1:1000) # growth
+        @test String(take!(io)) == (p * ',')^1000
+        for n in (1, 5, 10, 30) # some have room for the text, but not for the longest one of the type
+            io = IOBuffer(; maxsize=n)
+            print(io, x)
+            print(io, x)
+            @test String(take!(io)) == first(p^2, n)
+        end
+        io = IOBuffer(; append=true)
+        write(io, "ab")
+        seekstart(io)
+        print(io, x)
+        @test String(take!(io)) == "ab" * p
+        io = IOBuffer()
+        write(io, 'a'^40)
+        seek(io, 2)
+        show(io, x) # overwriting must not touch what follows
+        @test String(take!(io)) == "aa" * s * 'a'^(38 - length(s))
+        io = PipeBuffer()
+        print(io, x)
+        show(io, x)
+        @test read(io, String) == p * s
+        for n in (length(p), 40)
+            data = fill(0xff, n)
+            io = IOBuffer(data; write=true, truncate=true)
+            print(io, x)
+            # the text is in `data` if it fits, and nothing is written past it
+            @test data == [codeunits(p); fill(0xff, n - length(p))]
+        end
+        io = IOBuffer()
+        closewrite(io) # there is room, but it must not be used
+        @test_throws ArgumentError print(io, x)
+        @test string("x = ", x, ", ", x) == "x = $p, $p"
+        io = IOBuffer(; sizehint=100)
+        print_show(io, x) # compile
+        truncate(io, 0)
+        @test (@allocated print_show(io, x)) == 0
+    end
+end

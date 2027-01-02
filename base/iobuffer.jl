@@ -941,9 +941,10 @@ end
 
 # Make room for `n` bytes at the end of `io`, to be filled in place and then passed to
 # `commit_reserved!`. Returns the index into `io.data` of the first of them, or 0 if `io`
-# is not positioned at its end or `maxsize` denies the room.
-function reserve_end!(io::IOBuffer, n::Int)
-    ensureroom(io, n % UInt)
+# is not positioned at its end or `maxsize` denies the room. When `n` is only an upper bound,
+# use `grow=false` to get 0 instead of moving the data, which may not be necessary.
+function reserve_end!(io::IOBuffer, n::Int; grow::Bool=true)
+    (grow || io.reinit || !io.writable) && ensureroom(io, n % UInt)
     ptr = io.append ? io.size + 1 : io.ptr
     start_offset = ptr - 1
     room = min(length(io.data) - start_offset, io.maxsize - (start_offset - get_offset(io)))
