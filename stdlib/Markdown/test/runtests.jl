@@ -271,6 +271,10 @@ end
     @test md"Foo [bar]" == MD(Paragraph("Foo [bar]"))
     @test md"Foo [bar](baz)" != MD(Paragraph("Foo [bar](baz)"))
     @test md"Foo \[bar](baz)" == MD(Paragraph("Foo [bar](baz)"))
+
+    # Soft line breaks in link text and image alt text (#65866).
+    @test html(Markdown.parse("[a\nb](u)")) == "<p><a href=\"u\">a\nb</a></p>\n"
+    @test html(Markdown.parse("![a\nb](u)")) == "<p><img src=\"u\" alt=\"a b\" /></p>\n"
 end
 
 @testset "Basic plain (markdown) output" begin
