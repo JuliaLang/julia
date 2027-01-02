@@ -98,3 +98,24 @@ let
     ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[nat_ci], Any[src])
     @test invoke(abinative, nat_ci, 5) == 15
 end
+
+# Invoking a native-owned ABIOverride that needs static parameters at run time
+# must dispatch through the CodeInstance rather than its underlying MethodInstance.
+@noinline abisp(@nospecialize(x::Vector{T}), y::Int) where {T} = length(x) + y
+@noinline abisp_src(@nospecialize(x::Vector{T})) where {T} = length(x) + 10
+@noinline abisp_caller(x::Vector) = abisp_src(x)
+let
+    mi = only(Base.method_instances(abisp, (Vector, Int), Base.get_world_counter()))
+    src = only(code_typed(abisp_src, (Vector,)))[1]
+    global nat_sp_ci = Core.CodeInstance(Core.ABIOverride(Tuple{typeof(abisp), Vector}, mi),
+        nothing, src.rettype, Any, nothing, nothing, Int32(0),
+        src.min_world, typemax(UInt), UInt32(0), nothing, src.debuginfo, src.edges)
+    ccall(:jl_add_codeinsts_to_jit, Cvoid, (Any, Any), Any[nat_sp_ci], Any[src])
+    ir, _ = only(Base.code_ircode(abisp_caller, (Vector,)))
+    idx = findfirst(s -> isexpr(s, (:invoke, :call)), ir.stmts.stmt)
+    @assert idx !== nothing
+    ir.stmts.stmt[idx] = Expr(:invoke, nat_sp_ci, abisp, Core.Argument(2))
+    ir.argtypes[1] = Tuple{}
+    oc = Core.OpaqueClosure(ir)
+    @test oc([1, 2, 3]) == 13
+end
