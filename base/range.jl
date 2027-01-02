@@ -1618,7 +1618,25 @@ issubset(r::AbstractUnitRange{<:Integer}, s::AbstractUnitRange{<:Integer}) =
 
 ## linear operations on ranges ##
 
--(r::OrdinalRange) = range(-first(r), step=negate(step(r)), length=length(r))
+-(r::OrdinalRange) = check_negated_step(range(-first(r), step=negate(step(r)), length=length(r)), r, -)
+
+# `s` should be `f.(r)`, and was made with the step `negate(step(r))`. For a step of `typemin`,
+# this overflows to `typemin` again.
+function check_negated_step(s::AbstractRange, r::OrdinalRange, f)
+    @inline
+    return r isa AbstractUnitRange || step(s) != step(r) ? s : check_typemin_step(s, r, f)
+end
+function check_typemin_step(s::AbstractRange, r::OrdinalRange, f)
+    @noinline
+    if isempty(r)
+        return isempty(s) ? s : oftype(s, zero(first(s)):step(s):oneunit(first(s)))
+    end
+    # The wrong step does not matter for a single element, or if the elements wrap around as well
+    n = length(r)
+    n == length(s) && (n == 1 || unsafe_getindex(s, 2) == f(first(r) + step(r))) && return s
+    throw(OverflowError(LazyString("negating the step of the range ", r, " overflows")))
+end
+
 -(r::StepRangeLen{T,R,S,L}) where {T,R,S,L} =
     StepRangeLen{T,R,S,L}(-r.ref, -r.step, r.len, r.offset)
 function -(r::LinRange)
