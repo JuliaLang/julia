@@ -1672,6 +1672,54 @@ let obj = AtomicRootObj(42)
 end
 @test atomic_root_check(atomic_root_box)
 
+# LLVM sees the operands of an atomic operation on an immutable with GC pointers as integers.
+# The objects have to stay rooted until the operation, also if LLVM loads the integer earlier
+struct AtomicRootPair
+    x::Int
+    obj::AtomicRootObj
+end
+mutable struct AtomicRootField{T}
+    @atomic x::T
+end
+const atomic_root_weakref = Ref{WeakRef}()
+# the result has the only reference to the object
+@noinline function atomic_root_operand(::Type{T}, args...) where {T}
+    obj = AtomicRootObj(1)
+    atomic_root_weakref[] = WeakRef(obj)
+    return Ref{Any}(Some(T(args..., obj)))
+end
+@noinline atomic_root_take!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline function atomic_root_freed(a::AtomicRootField{T}, other::T) where {T}
+    @atomic a.x = other
+    GC.gc()
+    return atomic_root_weakref[].value === nothing
+end
+atomic_root_boxed(x) = (Base.inferencebarrier(Ref{Any}(x))::Base.RefValue{Any})[]
+@noinline function freed_before_replace(a::AtomicRootField{T}, r, other::T) where {T}
+    x = atomic_root_boxed((atomic_root_take!(r)::Some{T}).value)
+    x isa T || return missing
+    freed = atomic_root_freed(a, other)
+    @atomicreplace a.x x => other
+    return freed
+end
+@noinline function freed_before_store(a::AtomicRootField{T}, r, other::T) where {T}
+    x = atomic_root_boxed((atomic_root_take!(r)::Some{T}).value)
+    x isa T || return missing
+    freed = false
+    for i in 1:2
+        @atomic :unordered a.x = x
+        freed |= atomic_root_freed(a, other) & (i == 1)
+    end
+    return freed
+end
+@testset "operands of atomic operations stay rooted" begin
+    for (T, args) in ((AtomicRootWrap, ()), (AtomicRootPair, (1,)))
+        other = T(args..., AtomicRootObj(0))
+        @test !freed_before_replace(AtomicRootField{T}(other), atomic_root_operand(T, args...), other)
+        @test !freed_before_store(AtomicRootField{T}(other), atomic_root_operand(T, args...), other)
+    end
+end
+
 # Test atomic Float16 operations at all optimization levels (GlobalISel miscompile on AArch64)
 # See https://github.com/JuliaLang/julia/pull/54140#issuecomment-2855794363
 for opt in 0:3

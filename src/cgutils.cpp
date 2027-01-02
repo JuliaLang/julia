@@ -2885,6 +2885,17 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
     unsigned nb = 0;
     bool tracked_pointers = false;
     Value *r = nullptr;
+    // An atomic operation on an immutable with references has an integer as its operand. If that
+    // is loaded from the memory of `x`, LLVM may use the integer of an earlier load instead, from
+    // before a safepoint, and late-gc-lowering doesn't know that it has references to root. So
+    // load the references as tracked pointers. `emit_unbox` and `emit_unbox_store` store them in
+    // the stack slot from which the integer is loaded, and they are rooted from there on.
+    auto with_inline_roots = [&](const jl_cgval_t &x) JL_CANSAFEPOINT {
+        if (!intcast_eltyp || !tracked_pointers || x.isghost || x.constant || !x.inline_roots.empty() || !x.ispointer())
+            return x;
+        auto [val, roots, x_ai] = split_value(ctx, x, Align(julia_alignment(x.typ)), /*copy_required*/false);
+        return mark_julia_slot(val, x.typ, NULL, x_ai, std::move(roots));
+    };
     if (!is_union) {
         if (isboxed)
             alignment = sizeof(void*);
@@ -2959,12 +2970,12 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                 r = boxed(ctx, rhs);
             }
             else if (intcast) {
-                emit_unbox_store(ctx, rhs, intcast, ctx.alias().stack, MaybeAlign(), intcast->getAlign());
+                emit_unbox_store(ctx, with_inline_roots(rhs), intcast, ctx.alias().stack, MaybeAlign(), intcast->getAlign());
                 r = ctx.builder.CreateLoad(realelty, intcast);
             }
             else if (aliasscope || Order != AtomicOrdering::NotAtomic || (tracked_pointers && rhs.inline_roots.empty())
                      || (realelty != elty && elty->isIntegerTy())) {
-                r = emit_unbox(ctx, realelty, rhs);
+                r = emit_unbox(ctx, realelty, with_inline_roots(rhs));
             }
             // If r is unset, the value is stored by emit_unbox_store instead,
             // which performs the storage widening itself.
@@ -3151,7 +3162,7 @@ static jl_cgval_t typed_store(jl_codectx_t &ctx,
                 }
                 cmpop = update_julia_type(ctx, cmpop, jltype);
                 if (intcast) {
-                    emit_unbox_store(ctx, cmpop, intcast, ctx.alias().stack, MaybeAlign(), intcast->getAlign());
+                    emit_unbox_store(ctx, with_inline_roots(cmpop), intcast, ctx.alias().stack, MaybeAlign(), intcast->getAlign());
                     Compare = ctx.builder.CreateLoad(realelty, intcast);
                 }
                 else {
