@@ -351,7 +351,8 @@ rational type whose numerator/denominator type is the result of promotion of its
 type with the other integer type. The second rule applies the same logic to two different types
 of rational numbers, resulting in a rational of the promotion of their respective numerator/denominator
 types. The third and final rule dictates that promoting a rational with a float results in the
-same type as promoting the numerator/denominator type with the float.
+same type as promoting the numerator/denominator type with the float. (The actual rule returns
+`AbstractFloat` where this would give a wider type, as for the abstract numerator/denominator type `Integer`.)
 
 This small handful of promotion rules, together with the type's constructors and the default
 `convert` method for numbers, are sufficient to make rational numbers interoperate completely

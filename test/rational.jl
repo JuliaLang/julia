@@ -1001,3 +1001,40 @@ end
         @test which(rationalize, (Type{Union{}}, typeof(x))).sig == Tuple{typeof(rationalize), Type{Union{}}, Vararg}
     end
 end
+
+@testset "abstract component type with floating-point numbers (#58923)" begin
+    for T in (Integer, Signed, Union{Int,BigInt})
+        q = Rational{T}(4//3)
+        @test q isa Rational{T}
+        @test q * 5.2 === 5.2 * q === 4/3 * 5.2
+        @test q + 5.2 === 5.2 + q === 4/3 + 5.2
+        @test q - 5.2 === -(5.2 - q) === 4/3 - 5.2
+        @test q / 5.2 === 4/3 / 5.2
+        @test 5.2 / q === 5.2 / (4/3)
+        @test q ^ 2.0 === (4/3)^2.0
+        @test q * pi === 4/3 * pi
+        @test q ≈ 4/3
+        @test max(q, 5.2) === 5.2
+        @test muladd(q, 5.2, 1.0) === muladd(4/3, 5.2, 1.0)
+        @test [q, q] .* 5.2 == [4/3 * 5.2, 4/3 * 5.2]
+        @test sum([q, 5.2]) === 4/3 + 5.2
+        @test Complex(q, q) * (1.0 + 2.0im) === Complex(4/3, 4/3) * (1.0 + 2.0im)
+        @test Complex(q, q) ^ (1.5 + 1.0im) === Complex(4/3, 4/3) ^ (1.5 + 1.0im)
+        @test Complex(q, q) ^ 2.0 === Complex(4/3, 4/3) ^ 2.0
+        for S in (Float16, Float32, Float64, AbstractFloat)
+            @test promote_type(Rational{T}, S) === AbstractFloat
+            @test q * S(5) ≈ 20/3
+        end
+        # the precision of the components counts, as for concrete component types
+        @test promote_type(Rational{T}, BigFloat) === BigFloat
+        @test q * big(5.2) == (4//3) * big(5.2)
+    end
+    q = Rational{Integer}(big(4)//3)
+    @test (q * 5.2)::BigFloat == (big(4)//3) * 5.2
+    @test log(q, 1.0 + 2.0im)::Complex{BigFloat} ≈ log(4/3, 1.0 + 2.0im)
+    @test promote_type(Rational{Int}, AbstractFloat) === AbstractFloat
+    # concrete types are unaffected
+    @test promote_type(Rational{Int}, Float32) === Float32
+    @test promote_type(Rational{BigInt}, Float32) === BigFloat
+    @test @inferred(promote(4//3, 5.2)) === (4/3, 5.2)
+end

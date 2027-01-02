@@ -797,7 +797,7 @@ end
 function _cpow(z::Union{T,Complex{T}}, p::Union{T,Complex{T}}) where T
     z = float(z)
     p = float(p)
-    Tf = float(T)
+    Tf = promote_type(typeof(real(z)), typeof(real(p))) # `float(T)` may be `AbstractFloat`
     if isreal(p)
         pᵣ = real(p)
         if isinteger(pᵣ) && abs(pᵣ) < typemax(Int32)
@@ -1008,9 +1008,9 @@ function cosh(z::Complex)
     cos(Complex(zi,-zr))
 end
 
-function tanh(z::Complex{T}) where T
+function tanh(z::Complex)
     z = float(z)
-    Tf = float(T)
+    Tf = typeof(real(z)) # `float(T)` may be `AbstractFloat`
     Ω = prevfloat(typemax(Tf))
     ξ, η = reim(z)
     if isnan(ξ) && η==0 return Complex(ξ, η) end
@@ -1056,9 +1056,9 @@ function acosh(z::Complex)
     Complex(ξ, η)
 end
 
-function atanh(z::Complex{T}) where T
+function atanh(z::Complex)
     z = float(z)
-    Tf = float(T)
+    Tf = typeof(real(z)) # `float(T)` may be `AbstractFloat`
     x, y = reim(z)
     ax = abs(x)
     ay = abs(y)
@@ -1141,6 +1141,8 @@ end
 
 
 float(z::Complex{<:AbstractFloat}) = z
+# the components may have two different types, or a type that is known only at run time
+float(z::Complex{AbstractFloat}) = Complex(real(z), imag(z))
 float(z::Complex) = Complex(float(real(z)), float(imag(z)))
 
 big(::Type{Complex{T}}) where {T<:Real} = Complex{big(T)}
