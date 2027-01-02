@@ -81,6 +81,11 @@ function showerror(io::IO, ex::TypeError)
         print(io, "non-boolean (", typeof(ex.got), ") used in boolean context")
     elseif ex.func === :var"dict key"
         print(io, "$(limitrepr(ex.got)) is not a valid key for type $(ex.expected)")
+    elseif ex.func === :Type && ex.context == "parameter" && ex.expected === Type && !isvarargtype(ex.got)
+        # `T{x}` with an `x` that `jl_valid_type_param` rejects
+        print(io, "values of type ", typeof(ex.got), " are not valid as type parameters. ",
+              "Valid type parameters are types, isbits values, symbols, modules, ",
+              "and tuples of isbits values, symbols, or modules")
     else
         if isvarargtype(ex.got)
             targs = (ex.got,)
