@@ -1177,6 +1177,25 @@ function test_intersection()
         end
     end
     @testintersect(Tuple{Any,Core.TypeEgal{Vector{X} where Int<:X<:Real}}, sig, Bottom)
+
+    # A variable is also pinned if its bounds are equal but not egal (issue #63928).
+    M = Array{S,2} where S
+    U = Union{Tuple{Int},Tuple{String}}
+    sig = Tuple{Type{Vector{T}},Vector{T}} where T
+    @test M == Matrix && M !== Matrix
+    for (A, B) in ((Matrix, M), (M, Matrix), (Tuple{Union{Int,String}}, U), (U, Tuple{Union{Int,String}}))
+        for V in (Vector{X} where X<:B, Vector{X} where X>:B)
+            I, E = intersection_env(Tuple{Type{Vector{A}},V}, sig)
+            @test I === Tuple{Type{Vector{A}},Vector{A}}
+            @test E[1] == A
+            @testintersect(Tuple{Type{Vector{A}},V}, sig, Tuple{Type{Vector{A}},Vector{A}})
+        end
+    end
+    @testintersect(Tuple{Type{Vector{Matrix}},Vector{X} where X<:Vector}, sig, Bottom)
+    # here only the value of `T` pins `S`
+    I, E = intersection_env(Tuple{Type{Matrix},Vector{X} where X<:M}, Tuple{Type{T},Vector{S}} where {T,S>:T})
+    @test I === Tuple{Type{Matrix},Vector{Matrix}}
+    @test E[2] == Matrix
 end
 
 let

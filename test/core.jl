@@ -9534,6 +9534,15 @@ caller_unbound_sparam(a, v) = op_unbound_sparam(a, v[1])
 @test caller_unbound_sparam(Float32, Union{Int,Float64}[1]) === Float32
 @test op_unbound_sparam(Int8, 1.0) === Float64
 
+# issue #63928: the bounds of `V` end up as two spellings of `Matrix`, and a call with
+# `Vector{Matrix}` must not run a MethodInstance inferred for that type with `T` undetermined
+g63928(::Vector{T}) where {T} = T
+f63928(::Type{T}, x::Vector{T}) where {T} = g63928(x)
+caller63928(r) = f63928(Matrix, r[]::(Vector{V} where V<:(Array{S,2} where S)))
+code_typed(caller63928, (Ref{Any},))
+@test g63928(Matrix[]) === Matrix
+@test caller63928(Ref{Any}(Matrix[])) === Matrix
+
 # issue #64751: both methods are partial matches with the same compilation signature;
 # recording the varargs one must leave dispatch to the tuple one alone
 f64751(::DataType, ::Tuple) = :tuple

@@ -5553,6 +5553,18 @@ static void break_circular_bounds(jl_ivarbinding_t *ib, size_t ind, jl_ivarbindi
     state[ind] = 2;
 }
 
+// Do the bounds of a variable leave it only one value (up to `==`)? They may be the same type
+// in two spellings, such as `Matrix` and `Array{S,2} where S`.
+static int bounds_pin_var(jl_value_t *lb, jl_value_t *ub) JL_CANSAFEPOINT
+{
+    if (obviously_egal(lb, ub))
+        return 1;
+    return lb != jl_bottom_type && ub != (jl_value_t*)jl_any_type &&
+        jl_is_type(lb) && jl_is_type(ub) &&
+        !jl_has_free_typevars(lb) && !jl_has_free_typevars(ub) &&
+        jl_types_equal(lb, ub);
+}
+
 // Caller might not have rooted `res`
 static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbinding_t *vb, jl_unionall_t *u, jl_stenv_t *e) JL_CANSAFEPOINT
 {
@@ -5567,9 +5579,10 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     if (jl_is_long(vb->ub) && jl_is_typevar(vb->lb)) {
         varval = vb->ub;
     }
-    else if (obviously_egal(vb->lb, vb->ub)) {
-        // given x<:T<:x, substitute x for T
-        varval = vb->ub;
+    else if (bounds_pin_var(vb->lb, vb->ub)) {
+        // given x<:T<:x, substitute x for T. If `T` stayed, static parameters could be
+        // undetermined for a signature that is equal to the one with `x` (#63928).
+        varval = vb->lb;
     }
     // TODO: `vb.occurs_cov == 1`, we could also substitute Tuple{<:X} => Tuple{X},
     // but it may change some ambiguity errors so we don't need to do it yet.
@@ -5844,12 +5857,13 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             }
             if (!wrapped) {
                 // newvar and varval also need bounds substitution.
+                int is_lb = varval == vb->lb;
                 if (jl_has_typevar(vb->lb, ivar))
                     vb->lb = jl_substitute_var(vb->lb, ivar, nivar);
                 if (jl_has_typevar(vb->ub, ivar))
                     vb->ub = jl_substitute_var(vb->ub, ivar, nivar);
                 if (varval)
-                    varval = vb->ub;
+                    varval = is_lb ? vb->lb : vb->ub;
             }
             set_ivar_slot(btemp1, btemp1->var, (jl_value_t*)nivar);
         }
@@ -5896,7 +5910,7 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
             // limited. in that case we might get an invalid instantiation here.
             res = jl_substitute_var_nothrow(res, vb->var, varval, 2);
             // simplify chains of UnionAlls where bounds become equal
-            while (res != NULL && jl_is_unionall(res) && obviously_egal(((jl_unionall_t*)res)->var->lb,
+            while (res != NULL && jl_is_unionall(res) && bounds_pin_var(((jl_unionall_t*)res)->var->lb,
                                                          ((jl_unionall_t*)res)->var->ub)) {
                 jl_unionall_t * ures = (jl_unionall_t *)res;
                 res = jl_substitute_var_nothrow(ures->body, ures->var, ures->var->lb, 2);
