@@ -378,6 +378,11 @@ pow_fast(x::Float16, y::Int32) = @llvmcall llvm.powi(x::Float16, y::Int32)::Floa
 pow_fast(x::Float32, y::Int32) = @llvmcall llvm.powi(x::Float32, y::Int32)::Float32
 pow_fast(x::Float64, y::Int32) = @llvmcall llvm.powi(x::Float64, y::Int32)::Float64
 pow_fast(x::FloatTypes, ::Val{p}) where {p} = pow_fast(x, p) # inlines already via llvm.powi
+# Expand x^2 and x^3 here: `llvm.powi` and `literal_pow` have no fast-math flags
+pow_fast(x::FloatTypes, ::Val{2}) = mul_fast(x, x)
+pow_fast(x::FloatTypes, ::Val{3}) = mul_fast(mul_fast(x, x), x)
+pow_fast(x::ComplexTypes, ::Val{2}) = mul_fast(x, x)
+pow_fast(x::ComplexTypes, ::Val{3}) = mul_fast(mul_fast(x, x), x)
 @inline pow_fast(x, v::Val) = Base.literal_pow(^, x, v)
 
 sqrt_fast(x::FloatTypes) = sqrt_llvm_fast(x)
