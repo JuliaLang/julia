@@ -628,6 +628,9 @@ static int lookup_pointer(
             assert((frame0->pc == 0 || frame0->pc == (int)info.Column) && "conflicting pcs");
             frame0->pc = info.Column;
         }
+        else if (n_frames == 1) {
+            frame->shared_frames = info.Discriminator;
+        }
         std::string file_name(info.FileName);
 
         if (file_name == "<invalid>")

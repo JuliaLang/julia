@@ -412,9 +412,9 @@ void LineNumberAnnotatedWriter::emitInstructionAnnot(
         do {
             DIvec.emplace_back();
             DILineInfo &DI = DIvec.back();
-            DIScope *scope = NewInstrLoc->getScope();
-            if (scope)
-                DI.FunctionName = scope->getName().str();
+            // lexical scopes have no name of their own
+            if (DILocalScope *scope = NewInstrLoc->getScope())
+                DI.FunctionName = scope->getSubprogram()->getName().str();
             DI.FileName = NewInstrLoc->getFilename().str();
             DI.Line = NewInstrLoc->getLine();
             NewInstrLoc = NewInstrLoc->getInlinedAt();

@@ -2098,7 +2098,27 @@ typedef struct {
     jl_code_instance_t *ci;
     int fromC;
     int inlined;
+    // If LLVM merged this code from several statements, the inlined frames that these have in
+    // common (see `jl_encode_shared_frames`), or 0 if unavailable.
+    // Carried in the DWARF discriminator by codegen (see `nest_in_frame_scopes` in codegen.cpp).
+    uint32_t shared_frames;
 } jl_frame_t;
+
+typedef enum {
+    JL_SHARED_FUNCTIONS,      // only the functions of the frames, some lines may differ
+    JL_SHARED_INNERMOST_LINE, // also the line in the innermost of the frames
+    JL_SHARED_ALL_LINES,      // also the lines in all of the frames
+} jl_shared_lines_t;
+
+#define JL_SHARED_FRAMES_MAX_DEPTH ((1 << 7) - 1)
+#define JL_SHARED_FRAMES_MAX_PC ((1 << 23) - 1)
+
+// What merged statements have in common: the outermost `depth` inlined frames of statement
+// `pc`, as far as `lines` says. Decoded by `add_shared_frames` in stackwalk.c.
+STATIC_INLINE uint32_t jl_encode_shared_frames(uint32_t pc, uint32_t depth, jl_shared_lines_t lines) JL_NOTSAFEPOINT
+{
+    return pc << 9 | depth << 2 | lines;
+}
 
 #ifdef _OS_WINDOWS_
 #include <dbghelp.h>
@@ -2930,6 +2950,8 @@ JL_DLLEXPORT uint32_t jl_crc32c(uint32_t crc, const char *buf, size_t len);
 // -- exports from codegen -- //
 
 #define IR_FLAG_INBOUNDS 0x01
+// This statement is proven :nothrow (sync with Compiler/src/optimize.jl)
+#define IR_FLAG_NOTHROW (1 << 5)
 // This statement is proven :reset_safe (sync with Compiler/src/optimize.jl)
 #define IR_FLAG_RESET_SAFE (1 << 14)
 

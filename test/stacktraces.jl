@@ -358,6 +358,106 @@ let st = try
     end
 end
 
+# LLVM merges the two calls of `f_merged_check` in these functions into one.
+const f_merged_check_fails = Ref(true)
+@noinline f_merged_check(a) = f_merged_check_fails[] ? error("stop") : nothing
+@inline f_merged_middle(a) = (f_merged_check(a); nothing)
+f_merged_middle_line = (@__LINE__) - 1
+@inline function f_merged_inner1(b, x, d, a)
+    if b
+        d[x] = 1
+        f_merged_check(a)
+    elseif x < 5
+        d[x] = 2
+        f_merged_check(a)
+    end
+    return nothing
+end; f_merged_inner1_lines = (@__LINE__) .- (6, 3)
+@inline function f_merged_inner2(b, x, d, a)
+    if b
+        d[x] = 1
+        f_merged_middle(a)
+    elseif x < 5
+        d[x] = 2
+        f_merged_middle(a)
+    end
+    return nothing
+end; f_merged_inner2_lines = (@__LINE__) .- (6, 3)
+@inline f_merged_inner3(b, x, d, a) =
+    b ? (d[x] = 1; f_merged_middle(a)) : (d[x] = 2; f_merged_middle(a))
+f_merged_inner3_line = (@__LINE__) - 1
+function f_merged_outer1(b, x, d)
+    a = Any[x]
+    f_merged_inner1(b, x, d, a)
+    return a
+end; f_merged_outer1_line = (@__LINE__) - 2
+function f_merged_outer2(b, x, d)
+    a = Any[x]
+    f_merged_inner2(b, x, d, a)
+    return a
+end; f_merged_outer2_line = (@__LINE__) - 2
+function f_merged_outer3(b, x, d)
+    a = Any[x]
+    f_merged_inner3(b, x, d, a)
+    return a
+end; f_merged_outer3_line = (@__LINE__) - 2
+# The same function inlined twice, with different calls: LLVM merges those of each line.
+@noinline f_merged_pass(a) = f_merged_check_fails[] || error("stop")
+@inline function f_merged_inner4(b, x, d, a, pass)
+    if b
+        d[x] = 1
+        pass ? f_merged_pass(a) : f_merged_check(a)
+    elseif x < 5
+        d[x] = 2
+        pass ? f_merged_pass(a) : f_merged_check(a)
+    end
+    return nothing
+end; f_merged_inner4_lines = (@__LINE__) .- (6, 3)
+function f_merged_outer4(b, x, d)
+    a = Any[x]
+    f_merged_inner4(b, x, d, a, true)
+    f_merged_inner4(b, x, d, a, false)
+    return a
+end; f_merged_outer4_line = (@__LINE__) - 2
+@testset "inlined frames of merged calls" begin
+    # assert builds have inline scopes in their debug info, so turn them off to test what
+    # release builds do
+    T = Base.CodegenParams
+    inline_scopes = Ptr{Cint}(cglobal(:jl_default_cgparams, T)) +
+        fieldoffset(T, Base.fieldindex(T, :debug_info_inline_scopes))
+    old = unsafe_load(inline_scopes)
+    unsafe_store!(inline_scopes, 0)
+    try
+        # the line is 0 if the merged calls are on different lines
+        for (f, frames) in (
+                (f_merged_outer1, [:f_merged_inner1 => (0, f_merged_inner1_lines...),
+                                   :f_merged_outer1 => f_merged_outer1_line]),
+                (f_merged_outer2, [:f_merged_middle => f_merged_middle_line,
+                                   :f_merged_inner2 => (0, f_merged_inner2_lines...),
+                                   :f_merged_outer2 => f_merged_outer2_line]),
+                (f_merged_outer3, [:f_merged_middle => f_merged_middle_line,
+                                   :f_merged_inner3 => f_merged_inner3_line,
+                                   :f_merged_outer3 => f_merged_outer3_line]),
+                (f_merged_outer4, [:f_merged_inner4 => (0, f_merged_inner4_lines...),
+                                   :f_merged_outer4 => f_merged_outer4_line]))
+            st = try
+                Base.inferencebarrier(f)(true, 1, Dict{Any,Any}())
+            catch
+                stacktrace(catch_backtrace())
+            end
+            i = findfirst(sf -> sf.func === :f_merged_check, st)
+            st = st[i+1:i+length(frames)]
+            @test [sf.func for sf in st] == first.(frames)
+            for (sf, (_, lines)) in zip(st, frames)
+                @test sf.line in lines
+            end
+            @test all(sf -> sf.inlined, st[1:end-1]) && !st[end].inlined
+        end
+    finally
+        unsafe_store!(inline_scopes, old)
+    end
+end
+
 global f_parent2_line::Int, f_inner2_line::Int, f_innermost2_line::Int
 function f_parent2(a)
     x = identity(a)

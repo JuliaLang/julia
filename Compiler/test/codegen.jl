@@ -35,6 +35,8 @@ strip_debug_calls(ir) = replace(ir, r"call void @llvm\.dbg\.declare.*\n" => "", 
 # when Julia's internal codegen parameters disable them for image generation.
 @inline inner_scope(x) = x + 1
 outer_scope(x) = inner_scope(x)
+@inline inner_error_scope(x) = x == 0 ? error("stop") : x
+outer_error_scope(x) = inner_error_scope(x)
 @testset "Inline debug scopes" begin
     @test Base.CodegenParams().debug_info_inline_scopes == 1
     for scopes in (false, true)
@@ -42,6 +44,9 @@ outer_scope(x) = inner_scope(x)
         ir = sprint(io -> code_llvm(io, outer_scope, (Int,); raw=true,
                                    dump_module=true, optimize=false, params))
         @test occursin("inlinedAt:", ir) == scopes
+        ir = sprint(io -> code_llvm(io, outer_error_scope, (Int,); debuginfo=:source, params))
+        @test occursin("within `outer_error_scope`", ir)
+        @test !occursin("within ``", ir)
     end
 
     # the JIT's own code keeps them only in assert builds or for a debugger
