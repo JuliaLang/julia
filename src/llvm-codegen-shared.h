@@ -332,7 +332,8 @@ static inline llvm::Value *get_current_signal_page_from_ptls(llvm::IRBuilder<> &
     LoadInst *ptls_load = builder.CreateAlignedLoad(
             T_ptr, psafepoint, Align(sizeof(void *)), "safepoint");
     ptls_load->setOrdering(AtomicOrdering::Monotonic);
-    tbaa_decorate(tbaa, ptls_load);
+    // Another thread can redirect this pointer, so it gets no TBAA tag.
+    (void)tbaa;
     return ptls_load;
 }
 
@@ -345,8 +346,10 @@ static inline void emit_signal_fence(llvm::IRBuilder<> &builder)
 static inline void emit_gc_safepoint(llvm::IRBuilder<> &builder, llvm::Type *T_size, llvm::Value *ptls, llvm::MDNode *tbaa, bool final = false)
 {
     using namespace llvm;
-    llvm::Value *signal_page = get_current_signal_page_from_ptls(builder, ptls, tbaa);
+    // Match jl_gc_safepoint_: publish gc_state before reading the poll
+    // address. Individual suspension pairs this with jl_membarrier().
     emit_signal_fence(builder);
+    llvm::Value *signal_page = get_current_signal_page_from_ptls(builder, ptls, tbaa);
     Module *M = builder.GetInsertBlock()->getModule();
     LLVMContext &C = builder.getContext();
     // inline jlsafepoint_func->realize(M)

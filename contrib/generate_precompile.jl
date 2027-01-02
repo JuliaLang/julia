@@ -44,6 +44,20 @@ precompile(Tuple{typeof(Core.kwcall), NamedTuple{(:short,), Tuple{Bool}}, typeof
 precompile(Tuple{typeof(Base.unsafe_write), Base.TTY, Ptr{UInt8}, UInt})
 precompile(Tuple{typeof(Base.unsafe_write), Base.GenericIOBuffer{Memory{UInt8}}, Ptr{UInt8}, UInt})
 
+# code cache, so that using it compiles nothing
+precompile(Tuple{typeof(Base.CodeCache.start), Bool})
+precompile(Tuple{typeof(Base.CodeCache.load_ready), Base.CodeCache.Session})
+precompile(Tuple{typeof(Base.CodeCache.load_ready), Base.CodeCache.Session, Vector{UInt128}})
+precompile(Tuple{typeof(Base.CodeCache.load_in_background)})
+precompile(Tuple{typeof(Base.CodeCache.on_load)})
+precompile(Tuple{typeof(Base.CodeCache.save), Int32})
+precompile(Tuple{typeof(Base.CodeCache.save_session), Base.CodeCache.Session, Vector{Any}, UInt64})
+precompile(Tuple{typeof(Base.CodeCache.save_when_idle)})
+precompile(Tuple{typeof(Base.CodeCache.save_so_far), Base.CodeCache.Session})
+precompile(Tuple{typeof(Base.CodeCache.load_for), Core.MethodInstance, Bool})
+precompile(Tuple{typeof(Base.CodeCache.same_result), Base.CodeCache.Session, Base.Compiler.InferenceRun})
+precompile(Tuple{typeof(Base.CodeCache.note_results), Base.CodeCache.Session})
+
 # loading.jl - without these each precompile worker would precompile these because they're hit before pkgimages are loaded
 precompile(Base.__require, (Module, Symbol))
 precompile(Base.__require, (Base.PkgId,))

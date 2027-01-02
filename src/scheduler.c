@@ -662,7 +662,7 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                 JULIA_DEBUG_SLEEPWAKE( ptls->sleep_enter = cycleclock() );
                 int8_t gc_state = jl_gc_safe_enter(ptls);
                 jl_atomic_store_relaxed(&ptls->sleep_parked, 1);
-                jl_safepoint_take_sleep_lock(ptls); // This puts the thread in GC_SAFE and takes the sleep lock
+                uv_mutex_lock(&ptls->sleep_lock);
                 while (may_sleep(ptls)) {
                     if (ptls->tid == 0) {
                         if (jl_atomic_load_relaxed(&jl_exit_thread0_pending)) {

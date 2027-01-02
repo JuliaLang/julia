@@ -742,6 +742,11 @@ struct PossiblyAmbiguous
     PossiblyAmbiguous() = new()
 end
 
+struct TooManyMatches
+    limit::Int
+    TooManyMatches(limit::Int) = new(limit)
+end
+
 eval(Core, quote
     GotoNode(label::Int) = $(Expr(:new, :GotoNode, :label))
     NewvarNode(slot::SlotNumber) = $(Expr(:new, :NewvarNode, :slot))

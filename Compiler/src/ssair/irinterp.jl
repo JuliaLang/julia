@@ -34,8 +34,10 @@ function concrete_eval_invoke(interp::AbstractInterpreter, ci::CodeInstance, arg
         value = try
             Core._call_in_world_total(world, invoke, callee, target, args...)
         catch
+            note_run(frame_instance(parent), invoke, Core.svec(callee, method, args...), Core.svec(), ci)
             return Pair{Any,Tuple{Bool,Bool}}(Bottom, (false, is_noub(effects)))
         end
+        note_run(frame_instance(parent), invoke, Core.svec(callee, method, args...), Core.svec(value), ci)
         return Pair{Any,Tuple{Bool,Bool}}(Const(value), (true, true))
     else
         mi = get_ci_mi(ci)

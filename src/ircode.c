@@ -130,19 +130,31 @@ static void tagged_root(rle_reference *rr, jl_ircode_state *s, int i)
         s->relocatability = 0;
 }
 
+// An image that a live session saves doesn't depend on every image the session loaded, so its
+// code can't use the roots that those gave a method.
+static int can_share_root(jl_method_t *m, int i, jl_module_t *live) JL_NOTSAFEPOINT
+{
+    if (!live)
+        return 1;
+    rle_reference rr;
+    get_root_reference(&rr, m, i);
+    return rr.key == 0 || rr.key == live->build_id.lo;
+}
+
 static void literal_val_id(rle_reference *rr, jl_ircode_state *s, jl_value_t *v) JL_CANSAFEPOINT
 {
     jl_array_t *rs = s->method->roots;
     int i, l = jl_array_nrows(rs);
+    jl_module_t *live = jl_atomic_load_relaxed(&jl_live_image_module); // another thread may clear it
     if (jl_is_symbol(v) || jl_is_concrete_type(v)) { // TODO: or more generally, any ptr-egal value
         for (i = 0; i < l; i++) {
-            if (jl_array_ptr_ref(rs, i) == v)
+            if (jl_array_ptr_ref(rs, i) == v && can_share_root(s->method, i, live))
                 return tagged_root(rr, s, i);
         }
     }
     else {
         for (i = 0; i < l; i++) {
-            if (jl_egal(jl_array_ptr_ref(rs, i), v))
+            if (jl_egal(jl_array_ptr_ref(rs, i), v) && can_share_root(s->method, i, live))
                 return tagged_root(rr, s, i);
         }
     }
@@ -152,7 +164,11 @@ static void literal_val_id(rle_reference *rr, jl_ircode_state *s, jl_value_t *v)
             return;
         }
     }
-    jl_add_method_root(s->method, jl_precompile_toplevel_module, v);
+    jl_module_t *owner = jl_precompile_toplevel_module;
+    // a root that another session can't find makes the IR impossible to save
+    if (live && jl_live_image_can_save(v, NULL))
+        owner = live;
+    jl_add_method_root(s->method, owner, v);
     return tagged_root(rr, s, jl_array_nrows(rs) - 1);
 }
 
@@ -512,6 +528,9 @@ static void jl_encode_value_(jl_ircode_state *s, jl_value_t *v, int as_literal)
         write_uint8(s->s, TAG_GENERAL);
         jl_datatype_t *t = (jl_datatype_t*)jl_typeof(v);
         jl_encode_value(s, t);
+        // a generated function may use an address that only this session has
+        if (jl_saving_live_image() && jl_has_address(v))
+            s->relocatability = 0;
 
         char *data = (char*)jl_data_ptr(v);
         size_t i, j, np = t->layout->npointers;

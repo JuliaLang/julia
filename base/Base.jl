@@ -326,6 +326,7 @@ using .BinaryPlatforms.CPUID: @cpu_supports
 # misc useful functions & macros
 include("timing.jl")
 include("client.jl")
+include("codecache.jl")
 include("asyncmap.jl")
 
 # deprecated functions
