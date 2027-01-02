@@ -3661,3 +3661,15 @@ end
     @test repr(Core.EvalInto(Base.Iterators)) == "Core.EvalInto(Base.Iterators)"
     @test repr(Base.IncludeInto(Base.Iterators)) == "Base.IncludeInto(Base.Iterators)"
 end
+
+# packages (e.g. BlockArrays) extend `print_matrix_row`
+struct RuledMatrix <: AbstractMatrix{Int} end
+Base.size(::RuledMatrix) = (3, 2)
+Base.getindex(::RuledMatrix, i::Int, j::Int) = 10i + j
+function Base.print_matrix_row(io::IO, X::RuledMatrix, A::Vector, i::Integer, cols::AbstractVector,
+                               sep::AbstractString, idxlast::Integer=last(axes(X, 2)))
+    @invoke Base.print_matrix_row(io::IO, X::AbstractVecOrMat, A::Vector, i::Integer, cols::AbstractVector,
+                                  sep::AbstractString, idxlast::Integer)
+    i == 1 && print(io, "\n ------")
+end
+@test sprint(Base.print_matrix, RuledMatrix()) == " 11  12\n ------\n 21  22\n 31  32"

@@ -1631,33 +1631,31 @@ function show_mi(io::IO, mi::Core.MethodInstance, from_stackframe::Bool=false)
     end
 end
 
+# returns `nothing` if `x` is a circular reference
+@noinline @nospecializeinfer function _enter_shown(io::IO, @nospecialize(x))
+    show_circular(io, x) && return nothing
+    return IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, x))
+end
+
+@noinline _print_delim(io::IO, delim) = (print(io, delim); print(io, ' '))
+
 function show_delim_array(io::IO, itr::Union{AbstractArray,SimpleVector}, op, delim, cl,
                           delim_one, i1=first(LinearIndices(itr)), l=last(LinearIndices(itr)))
-    print(io, op)
-    if !show_circular(io, itr)
-        recur_io = IOContext(io, :SHOWN_SET => itr)
-        first = true
-        i = i1
-        if l >= i1
-            while true
-                if !isassigned(itr, i)
-                    print(io, undef_ref_str)
-                else
-                    x = itr[i]
-                    show(recur_io, x)
-                end
-                if i == l
-                    delim_one && first && print(io, delim)
-                    break
-                end
-                i += 1
-                first = false
-                print(io, delim)
-                print(io, ' ')
+    @noinline print(io, op)
+    recur_io = _enter_shown(io, itr)
+    if recur_io !== nothing
+        for i in i1:l
+            i == i1 || _print_delim(io, delim)
+            if isassigned(itr, i)
+                show(recur_io, itr[i])
+            else
+                @noinline print(io, undef_ref_str)
             end
         end
+        delim_one && i1 == l && @noinline print(io, delim)
     end
-    print(io, cl)
+    @noinline print(io, cl)
+    return nothing
 end
 
 function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int))
@@ -3244,8 +3242,12 @@ function dump(arg; maxdepth=DUMP_DEFAULT_MAXDEPTH)
 end
 
 nocolor(io::IO) = IOContext(io, :color => false)
-alignment_from_show(io::IO, x::Any) =
-    textwidth(sprint(show, x, context=nocolor(io), sizehint=0))
+function alignment_from_show(io::IO, x::Any)
+    ctx = _nocolor_cell_context(io)
+    show(ctx, x)
+    return @noinline textwidth(_take_cell!(ctx))
+end
+@noinline _nocolor_cell_context(io::IO) = IOContext(IOBuffer(sizehint=0), ImmutableDict{Symbol,Any}(ioproperties(io), :color, false))
 alignment_from_show(io::IO, x::AbstractString) =
     textwidth(sprint(show, MIME"text/plain"(), x, context=nocolor(io), sizehint=0))
 
@@ -3272,19 +3274,19 @@ function alignment(io::IO, x::Real)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*?)((?:(?:[\.eE]|(?<=\d)[fF]).*)?)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 function alignment(io::IO, x::Complex)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*[^ef][\+\-])(.*)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 function alignment(io::IO, x::Rational)
     s = sprint(show, x, context=nocolor(io), sizehint=0)
     m = match(r"^(.*?/)(/.*)$", s)
     m === nothing ? (textwidth(s), 0) :
-                    (textwidth(m.captures[1]), textwidth(m.captures[2]))
+                    (textwidth(m.captures[1]::AbstractString), textwidth(m.captures[2]::AbstractString))
 end
 
 function alignment(io::IO, x::Pair)

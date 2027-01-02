@@ -278,6 +278,47 @@ end
     println(Core.stdout, "sigint: ", y)
 end
 
+# Test array printing (one per call, since `print` with many argument types does not trim)
+function _test_print_arrays()
+    A = [1 2; 3 4]
+    v = [1, 2, 3]
+    println(Core.stdout, "print matrix: ", A)
+    println(Core.stdout, "print matrix: ", [1.5 2.5])
+    println(Core.stdout, "print matrix: ", ["a" "b"])
+    println(Core.stdout, "print matrix: ", Float32[1 2])
+    println(Core.stdout, "print matrix: ", view(A, 1:2, 2:2))
+    println(Core.stdout, "print matrix: ", transpose(A))
+    println(Core.stdout, "print matrix: ", zeros(Int, 0, 2))
+    println(Core.stdout, "print vector: ", v)
+    println(Core.stdout, "print vector: ", ["a", "b"])
+    println(Core.stdout, "print vector: ", Float32[1, 2])
+    println(Core.stdout, "print vector: ", view(v, 1:2))
+    println(Core.stdout, "print nested: ", [[1, 2], [3]])
+    println(Core.stdout, "print nested: ", [[1 2], [3 4]])
+    println(Core.stdout, "interpolate arrays: $(A) $(v)")
+end
+
+# Test `text/plain` display of arrays
+function _test_display_arrays()
+    mime = MIME"text/plain"()
+    show(Core.stdout, mime, [1, 20, 3])
+    println(Core.stdout)
+    show(Core.stdout, mime, [1.5 2.25; 10.0 3.0])
+    println(Core.stdout)
+    show(Core.stdout, mime, ["a" "b"])
+    println(Core.stdout)
+    io = IOContext(Core.stdout, :limit => true, :displaysize => (9, 24))
+    show(io, mime, [i * j for i in 1:20, j in 1:20])
+    println(Core.stdout)
+end
+
+# Test `summary`, which is often used in error messages
+function _test_summary()
+    v = [1, 2, 3]
+    println(Core.stdout, "summary: ", summary(v), ", ", summary([1 2; 3 4]))
+    println(Core.stdout, "summary wrappers: ", summary(view(v, 1:2)), ", ", summary(reshape(view(v, 1:2), 1, 2)))
+end
+
 function @main(args::Vector{String})::Cint
     println(Core.stdout, str())
     println(Core.stdout, PROGRAM_FILE)
@@ -341,6 +382,9 @@ function @main(args::Vector{String})::Cint
     _test_mpfr()
     _test_regex()
     _test_sigint(length(args))
+    _test_print_arrays()
+    _test_display_arrays()
+    _test_summary()
 
     Base.donotdelete(reshape([1,2,3],:,1,1))
 
