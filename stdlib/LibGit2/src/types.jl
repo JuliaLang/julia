@@ -979,8 +979,8 @@ end
     LibGit2.ConfigEntry
 
 Matches the [`git_config_entry`](https://libgit2.org/libgit2/#HEAD/type/git_config_entry) struct,
-followed by the field `owner`: the `GitConfigIter` that frees the memory of the strings, or `nothing`.
-The strings are valid until `owner` is closed or advanced to the next entry.
+followed by the field `owner`: the `GitConfigIter` that holds the memory of the strings, or `nothing`.
+The strings of an entry from a `GitConfigIter` are valid as long as the entry or its `owner` exists.
 """
 struct ConfigEntry{O}
     name::Cstring
@@ -1124,14 +1124,17 @@ for (typ, owntyp, sup, cname) in Tuple{Symbol,Any,Symbol,Symbol}[
     (:GitTreeEntry,      :GitTree,                :AbstractGitObject, :git_tree_entry),
     ]
 
+    # A `GitConfigIter` also holds copies of the strings in the entries that it has returned
+    fields, inits = typ === :GitConfigIter ? ([:(strings::Vector{String})], [:(String[])]) : ([], [])
     if owntyp === nothing
         @eval mutable struct $typ <: $sup
             ptr::Ptr{Cvoid}
+            $(fields...)
             function $typ(ptr::Ptr{Cvoid}, fin::Bool=true)
                 # fin=false should only be used when the pointer should not be free'd
                 # e.g. from within callback functions which are passed a pointer
                 @assert ptr != C_NULL
-                obj = new(ptr)
+                obj = new(ptr, $(inits...))
                 if fin
                     Threads.atomic_add!(REFCOUNT, 1)
                     finalizer(Base.close, obj)
@@ -1143,9 +1146,10 @@ for (typ, owntyp, sup, cname) in Tuple{Symbol,Any,Symbol,Symbol}[
         @eval mutable struct $typ <: $sup
             owner::$owntyp
             ptr::Ptr{Cvoid}
+            $(fields...)
             function $typ(owner::$owntyp, ptr::Ptr{Cvoid}, fin::Bool=true)
                 @assert ptr != C_NULL
-                obj = new(owner, ptr)
+                obj = new(owner, ptr, $(inits...))
                 if fin
                     Threads.atomic_add!(REFCOUNT, 1)
                     finalizer(Base.close, obj)
