@@ -744,10 +744,14 @@ function InferenceState(result::InferenceResult, cache_mode::UInt8, interp::Abst
     # prepare an InferenceState object for inferring lambda
     world = get_inference_world(interp)
     mi = result.linfo
+    validation_world = get_world_counter()
     src = retrieve_code_info(mi, world)
     src === nothing && return nothing
     maybe_validate_code(mi, src, "lowered")
-    return InferenceState(result, src, cache_mode, interp)
+    frame = InferenceState(result, src, cache_mode, interp)
+    # a generator may not know about a method that was defined while it ran
+    update_valid_age!(frame, world, WorldRange(1, validation_world))
+    return frame
 end
 InferenceState(result::InferenceResult, src::CodeInfo, cache_mode::UInt8, interp::I) where {I<:AbstractInterpreter} =
     InferenceState{I}(result, src, cache_mode, interp)
