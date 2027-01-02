@@ -329,6 +329,17 @@ function showerror(io::IO, ex::MethodError)
     nothing
 end
 
+# Macro expansion passes arguments to a macro that are not written in the macro call:
+# `__source__` and `__module__`, or only `__context__` for a macro that works on `Syntax`.
+# If `f` is a macro, return how many of those `types` starts with, else 0.
+function num_implicit_macro_args(@nospecialize(f), types)
+    f isa Function && startswith(string(nameof(f)::Symbol), '@') || return 0
+    n = length(types)
+    n >= 1 && types[1] === MacroContext && return 1
+    n >= 2 && types[1] === LineNumberNode && types[2] === Module && return 2
+    return 0
+end
+
 function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
     # ex.args is a tuple type if it was thrown from `invoke` and is
     # a tuple of the arguments otherwise.
@@ -365,6 +376,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         Experimental.show_error_hints(io, ex, san_arg_types_param, kwargs)
         return nothing
     end
+    n_implicit = is_arg_types ? 0 : num_implicit_macro_args(f, arg_types_param)
     if f === Base.convert && length(arg_types_param) == 2 && !is_arg_types
         f_is_function = true
         show_convert_error(io, ex, arg_types_param)
@@ -374,6 +386,12 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         println(io, "objects of type ", ft, " are not callable.")
         print(io, "In case you did not try calling it explicitly, check if a ", ft,
             " has been passed as an argument to a method that expects a callable instead.")
+    elseif n_implicit > 0
+        f_is_function = true
+        print(io, "no method matching ")
+        show_sym(io, nameof(f); allow_macroname=true)
+        show_tuple_as_call(io, :var"", Tuple{arg_types_param[n_implicit+1:end]...};
+                           hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
     else
         if ft <: Function && isempty(ft.parameters) && _isself(ft)
             f_is_function = true
@@ -814,6 +832,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     # These functions are special cased to only show if first argument is matched.
     special = f === convert || f === getindex || f === setindex!
     f isa Core.Builtin && return # `methods` isn't very useful for a builtin
+    n_implicit = is_arg_types ? 0 : num_implicit_macro_args(f, arg_types_param)
     funcs = Tuple{Any,Vector{Any}}[(f, arg_types_param)]
 
     # An incorrect call method produces a MethodError for convert.
@@ -853,14 +872,24 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             if !use_other_constructors && !isa(func, rewrap_unionall(s1, method.sig))
                 # function itself doesn't match
                 continue
+            end
+            print(iob, "  ")
+            call_types = arg_types_param
+            right_matches = 0
+            sig = sig0.parameters[2:end]
+            n_sig_implicit = n_implicit == 0 ? 0 : num_implicit_macro_args(func, sig)
+            # Expansion that passes `__context__` has also tried `__source__` and `__module__`,
+            # but not the other way around
+            if n_sig_implicit > 0 && (n_sig_implicit == n_implicit || n_implicit == 1)
+                show_sym(iob, nameof(func); allow_macroname=true)
+                call_types = call_types[n_implicit+1:end]
+                right_matches = n_implicit
+                sig = sig[n_sig_implicit+1:end]
             else
-                print(iob, "  ")
                 show_signature_function(iob, s1)
             end
             print(iob, "(")
-            t_i = copy(arg_types_param)
-            right_matches = 0
-            sig = sig0.parameters[2:end]
+            t_i = copy(call_types)
             use_color = get(io, :color, false)::Bool
             for i = 1 : min(length(t_i), length(sig))
                 i > 1 && show_separator(iob, use_color)
@@ -913,7 +942,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             if length(t_i) > length(sig) && !isempty(sig) && Base.isvarargtype(sig[end])
                 # It ensures that methods like f(a::AbstractString...) gets the correct
                 # number of right_matches
-                for t in arg_types_param[length(sig):end]
+                for t in call_types[length(sig):end]
                     if t <: rewrap_unionall(unwrapva(unwrap_unionall(sig[end])), method.sig)
                         right_matches += 1
                     end
