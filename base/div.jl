@@ -89,6 +89,12 @@ without any intermediate rounding.
 - if `r == RoundNearest`, then the result is exact, and in the interval
   ``[-|y| / 2, |y| / 2]``. See also [`RoundNearest`](@ref).
 
+- if `r == RoundNearestTiesAway` or `r == RoundNearestTiesUp`, then the result is exact, and in
+  the interval ``[-|y| / 2, |y| / 2]``. It differs from the result for `RoundNearest` only if
+  `x / y` is halfway between two integers: the result then has the opposite sign of `x` for
+  `RoundNearestTiesAway`, and the opposite sign of `y` for `RoundNearestTiesUp`. See also
+  [`RoundNearestTiesAway`](@ref), [`RoundNearestTiesUp`](@ref).
+
 - if `r == RoundToZero` (default), then the result is exact, and in the interval
   ``[0, |y|)`` if `x` is positive, or ``(-|y|, 0]`` otherwise. See also [`RoundToZero`](@ref).
 
@@ -106,6 +112,9 @@ without any intermediate rounding.
 
 !!! compat "Julia 1.9"
     `RoundFromZero` requires at least Julia 1.9.
+
+!!! compat "Julia 1.14"
+    `RoundNearestTiesAway` and `RoundNearestTiesUp` require at least Julia 1.14.
 
 # Examples:
 ```jldoctest
@@ -133,6 +142,12 @@ function rem(x, y, r::Union{typeof(RoundNearest),
     x - y * div(x, y, r)
 end
 rem(x::Integer, y::Integer, r::RoundingMode{:Nearest}) = divrem(x, y, r)[2]
+# Promote like `div`. The generic formula is inexact if `x` or `y` is a float, and can wrap
+# around for an unsigned rational and an integer.
+function rem(x::Real, y::Real, r::RoundingMode{:Nearest})
+    typeof(x) === typeof(y) && return x - y * div(x, y, r)
+    rem(promote(x, y)..., r)
+end
 function rem(x::Integer, y::Integer, rnd::Union{typeof(RoundNearestTiesAway),
                                                 typeof(RoundNearestTiesUp)})
     divrem(x, y, rnd)[2]

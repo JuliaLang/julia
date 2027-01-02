@@ -2851,6 +2851,31 @@ end
     end
 end
 
+# arguments of different types are promoted, so that the result is exact
+@testset "rem with RoundNearest for mixed types" begin
+    for (x, y, r) in ((12, 4.3, rem(12.0, 4.3, RoundNearest)), (1e16, 7, -3.0), (1f20, 3.0, -1.0),
+                      (1e20, 3, 1.0), (1e20, 3//1, 1.0), (3, Inf, 3.0), (3//1, -Inf, 3.0),
+                      (Int64(10)^17, π, rem(1e17, Float64(π), RoundNearest)))
+        @test rem(x, y, RoundNearest) === r
+        @test divrem(x, y, RoundNearest) === (div(x, y, RoundNearest), r)
+    end
+    @test isequal(rem(-0.0, 3, RoundNearest), -0.0)
+    @test isnan(rem(3, 0.0, RoundNearest))
+    @test rem(big(1e20), 3, RoundNearest)::BigFloat == 1
+    for x in -20:20, k in (-7, -3, 2, 43)
+        y = k/10
+        exact = rem(big(x)//1, Rational{BigInt}(y), RoundNearest)
+        @test rem(x, y, RoundNearest) == rem(Int8(x), y, RoundNearest) == exact
+        @test rem(x//1, y, RoundNearest) == exact
+    end
+    # rationals and integers
+    @test rem(5//1, 2, RoundNearest) === rem(5, 2//1, RoundNearest) === 1//1
+    @test rem(0x05//0x01, -2, RoundNearest) === 1//1
+    @test rem(0x05//0x01, 3, RoundNearest) === -1//1
+    @test rem(0x05//0x01, 0x0002, RoundNearest) === 0x0001//0x0001
+    @test_throws OverflowError rem(0xff//0x01, 0x02, RoundNearest) # the remainder is -1
+end
+
 @testset "divrem rounded" begin
     #rounded Floats
     for T in (Float16, Float32, Float64, BigFloat)
