@@ -600,6 +600,17 @@ tests = [
         "x .y"   =>  "(. x (error-t) y)"
         "x.?"    =>  "(. x ?)"
         "x.in"   =>  "(. x in)"
+        # Whitespace between the dot and an operator name
+        "A. *"       =>  "(. A *)"
+        "A. *(x)"    =>  "(call (. A *) x)"
+        "A. ==(x)"   =>  "(call (. A ==) x)"
+        "A. .*(x)"   =>  "(call (. A (. *)) x)"
+        "A.#=c=#*"   =>  "(. A *)"
+        "A.\n*(x)"   =>  "(call (. A *) x)"
+        "(A.\n*(x))" =>  "(parens (call (. A *) x))"
+        "[A. * x]"   =>  "(hcat (. A *) x)"
+        "@A. * x"    =>  "(macrocall (macro_name (. A *)) x)"
+        "A . *"      =>  "(. A (error-t) *)"
         # Adjoint
         "f'"  => "(call-post f ')"
         "f'ᵀ" => "(call-post f 'ᵀ)"
