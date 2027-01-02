@@ -588,9 +588,11 @@ static void jl_get_genericmemory_layout(jl_datatype_t *st) JL_CANSAFEPOINT
             }
         }
         if (needlock) {
-            assert(al <= JL_SMALL_BYTE_ALIGNMENT);
+            // the element follows the lock, so it is only aligned to the size of the lock
             size_t lock_offset = LLT_ALIGN(sizeof(jl_mutex_t), JL_SMALL_BYTE_ALIGNMENT);
             elsz += lock_offset;
+            if (al > lock_offset)
+                al = lock_offset;
             if (al < sizeof(void*)) {
               al = sizeof(void*);
               elsz = LLT_ALIGN(elsz, al);

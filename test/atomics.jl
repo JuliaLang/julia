@@ -572,6 +572,9 @@ end
     _test_atomic_get_set_swap_modify(Union{Nothing,Int}, 123_1, nothing, 10)
     _test_atomic_get_set_swap_modify(Union{Nothing,Int}, 123_1, 234_5, 10)
     _test_atomic_get_set_swap_modify(Vector{BigInt}, BigInt[1, 2, 3], BigInt[1, 2], [2, 4])
+    # The alignment of this vector is larger than the size of the lock before each element
+    simd(k) = ntuple(i -> VecElement(Float32(i + k)), 8)
+    _test_atomic_get_set_swap_modify(typeof(simd(0)), simd(0), simd(1), simd(2))
 
     _test_atomic_setonce_replace(Float64, rand(), 42)
     _test_atomic_setonce_replace(PadIntA, 123_1, 123_2)
