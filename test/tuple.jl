@@ -458,6 +458,15 @@ Base.:!(::NonBoolEq) = NonBoolEq()
     @test_throws TypeError [x] == [x]
     @test ((1, x) == (2, x)) === false
 
+    # Inference must not consider a method that always throws when the length of
+    # one tuple is unknown and the other one is shorter (issue #60470)
+    let V = Tuple{Vararg{Int}}
+        for f in (Base._eq, Base._eq_missing), T in (Tuple{V, Tuple{}}, Tuple{Tuple{}, V})
+            @test Union{} ∉ Base.return_types(f, T)
+        end
+        @test Base.infer_return_type(==, Tuple{V, V}) === Bool
+    end
+
     # Test Any32 methods
     t = ntuple(identity, 32)
     @test isequal((t...,1,2,3), (t...,1,2,3))

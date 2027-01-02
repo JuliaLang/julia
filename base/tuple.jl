@@ -610,7 +610,7 @@ end
 ==(t1::Tuple, t2::Tuple) = (length(t1) == length(t2)) && _eq(t1, t2)
 _eq(t1::Tuple{}, t2::Tuple{}) = true
 _eq_missing(t1::Tuple{}, t2::Tuple{}) = missing
-function _eq(t1::Tuple, t2::Tuple)
+function _eq(t1::Tuple{Any,Vararg{Any}}, t2::Tuple{Any,Vararg{Any}})
     eq = t1[1] == t2[1]
     if eq === false
         return false
@@ -621,7 +621,7 @@ function _eq(t1::Tuple, t2::Tuple)
         return _eq(tail(t1), tail(t2))
     end
 end
-function _eq_missing(t1::Tuple, t2::Tuple)
+function _eq_missing(t1::Tuple{Any,Vararg{Any}}, t2::Tuple{Any,Vararg{Any}})
     eq = t1[1] == t2[1]
     if eq === false
         return false
