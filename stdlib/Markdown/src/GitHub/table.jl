@@ -121,7 +121,7 @@ function plain(io::IO, md::Table)
 end
 
 function rst(io::IO, md::Table)
-    cells = mapmap(rstinline, md.rows)
+    cells = mapmap(x -> sprint(rstinline, x; context=io), md.rows)
     padcells!(cells, md.align, len = length, min = 3)
     single = ["-"^length(c) for c in cells[1]]
     double = ["="^length(c) for c in cells[1]]

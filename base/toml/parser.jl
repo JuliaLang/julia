@@ -1141,7 +1141,7 @@ function parse_int(l::Parser, contains_underscore, base=nothing)::Err{Int64}
     return v
 end
 
-for (name, T1, T2, n1, n2) in (("integer", Int64,  Int128,  17,  33),
+for (name, T1, T2, n1, n2) in (("integer", Int64,  Int128,  20,  40),
                                ("hex", UInt64, UInt128, 18,  34),
                                ("oct", UInt64, UInt128, 24,  45),
                                ("bin", UInt64, UInt128, 66, 130),

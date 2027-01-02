@@ -150,6 +150,12 @@ end
     @test Printf.@sprintf("%g", 123456.7) == "123457"
     @test Printf.@sprintf("%g", 1234567.8) == "1.23457e+06"
 
+    # rounding to the precision can change the exponent
+    @test Printf.@sprintf("%.3g", 999.4) == "999"
+    @test Printf.@sprintf("%.3g", 999.5) == "1e+03"
+    @test Printf.@sprintf("%g", 999999.5) == "1e+06"
+    @test Printf.@sprintf("%g", 9.999999e-5) == "0.0001"
+
     # %g regression gh #41631
     for (val, res) in ((Inf, "Inf"),
                        (-Inf, "-Inf"),
