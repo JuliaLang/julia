@@ -2065,14 +2065,12 @@ end
 
 # compute (and cache) an inferred AST and return type
 function typeinf_ext(interp::AbstractInterpreter, mi::MethodInstance, source_mode::UInt8)
-    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
     valid_worlds = WorldRange(get_inference_world(interp)::UInt)
+    # a cache hit is not compile time, so look before starting the timer
     let code = find_typeinf_cached_ci(interp, mi, valid_worlds, source_mode)
-        if code !== nothing
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
-            return code
-        end
+        code === nothing || return code
     end
+    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
     def = mi.def
     ci = engine_reserve(interp, mi)
     # check cache again if it is still new after reserving in the engine
@@ -2155,15 +2153,12 @@ function typeinf_ext(interp::AbstractInterpreter, result::InferenceResult,
     @assert !isdefined(result, :ci) "`result` has already been inferred"
     @assert root_owner !== nothing && root_owner !== cache_owner(interp) "`root_owner` must be dedicated to the root"
     mi = result.linfo
-    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
     valid_worlds = WorldRange(get_inference_world(interp)::UInt)
     cache = InternalCodeCache(root_owner, valid_worlds)
     let code = find_cached_ci(interp, cache, mi, valid_worlds, source_mode)
-        if code !== nothing
-            ccall(:jl_typeinf_timing_end, Cvoid, (UInt64, Cint), start_time, 0)
-            return code
-        end
+        code === nothing || return code
     end
+    start_time = ccall(:jl_typeinf_timing_begin, UInt64, ())
     ci = engine_reserve(mi, root_owner)
     # `result` refers to `ci` once inference starts, so make sure the reservation is
     # released even if it fails
