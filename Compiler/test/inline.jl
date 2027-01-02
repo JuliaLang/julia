@@ -2886,6 +2886,27 @@ let src = code_typed1((Int,); interp=MaxInlineThreshold()) do x
     @test count(isinvoke(:tuple_return_inline), src.code) == 0
 end
 
+# Inline a callee that starts with a loop into code that only the optimizer finds to be dead,
+# because the callee before it never returns
+@noinline more() = rand(Bool) || error()
+@inline function loop_forever()
+    r = Ref(true)
+    while r[]
+        more()
+    end
+end
+@inline start_with_loop() = while more() end
+function start_with_loop_dead(c::Bool)
+    if c
+        loop_forever()
+        start_with_loop()
+    end
+    return c
+end
+let ir = only(Base.code_ircode(start_with_loop_dead, (Bool,)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
 # a one-argument `typeassert` call, which always throws
 one_arg_typeassert(x, c) = c ? Core.typeassert(x) : 1
 @test only(code_typed(one_arg_typeassert, (Int, Bool)))[2] === Int

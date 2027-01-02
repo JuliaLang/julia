@@ -150,7 +150,9 @@ function cfg_inline_item!(ir::IRCode, idx::Int, todo::InliningTodo, state::CFGIn
         l = length(state.new_cfg_blocks)
         bb_rename_range = (1+l:length(inlinee_cfg.blocks)+l)
         push!(state.new_cfg_blocks[end].succs, length(state.new_cfg_blocks)+1)
-        append!(state.new_cfg_blocks, inlinee_cfg.blocks)
+        # Copy the blocks, because `ir_inline_item!` checks the predecessors of the first one again,
+        # and the new CFG can lose edges before that. The case below doesn't add that block.
+        append!(state.new_cfg_blocks, (copy(bb) for bb in inlinee_cfg.blocks))
     else
         # Merge the last block that was already there with the first block we're adding
         l = length(state.new_cfg_blocks)
