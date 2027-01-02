@@ -1083,12 +1083,9 @@ JL_DLLEXPORT jl_datatype_t *jl_new_datatype(
     return t;
 }
 
-JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *module,
-                                                 jl_datatype_t *super,
-                                                 jl_svec_t *parameters, size_t nbits)
+// Make the new type `bt`, whose parameters are set, a primitive type
+static void jl_set_primitivetype(jl_datatype_t *bt, size_t nbits) JL_NOTSAFEPOINT
 {
-    jl_datatype_t *bt = jl_new_datatype((jl_sym_t*)name, module, super, parameters,
-                                        jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
     uint32_t nbytes = (nbits + 7) / 8;
     uint32_t alignm = next_power_of_two(nbytes);
 # if defined(_CPU_X86_) && !defined(_OS_WINDOWS_)
@@ -1111,7 +1108,7 @@ JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *
     bt->isprimitivetype = 1;
     bt->ismutationfree = 1;
     bt->isidentityfree = 1;
-    bt->isbitstype = (parameters == jl_emptysvec);
+    bt->isbitstype = (bt->parameters == jl_emptysvec);
     // Round the value bytes up to a multiple of the alignment, so that `Core.sizeof`
     // is the allocation size; the trailing bytes are padding. Up to 64 bits this is
     // how C lays out `_BitInt(N)`.
@@ -1119,7 +1116,27 @@ JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *
     uint8_t unused_bits = (uint8_t)(size * 8 - nbits);
     bt->layout = jl_get_layout(size, 0, 0, alignm, unused_bits != 0, 1, 0, unused_bits, NULL, NULL);
     bt->instance = NULL;
+}
+
+JL_DLLEXPORT jl_datatype_t *jl_new_primitivetype(jl_value_t *name, jl_module_t *module,
+                                                 jl_datatype_t *super,
+                                                 jl_svec_t *parameters, size_t nbits)
+{
+    jl_datatype_t *bt = jl_new_datatype((jl_sym_t*)name, module, super, parameters,
+                                        jl_emptysvec, jl_emptysvec, jl_emptysvec, 0, 0, 0);
+    jl_set_primitivetype(bt, nbits);
     return bt;
+}
+
+// The number of bits in the definition of the primitive type `name`
+size_t jl_check_primitivetype_nbits(jl_value_t *vnb, jl_sym_t *name)
+{
+    if (!jl_is_long(vnb))
+        jl_errorf("invalid declaration of primitive type %s", jl_symbol_name(name));
+    ssize_t nb = jl_unbox_long(vnb);
+    if (nb < 1 || nb >= (1 << 23))
+        jl_errorf("invalid number of bits in primitive type %s", jl_symbol_name(name));
+    return nb;
 }
 
 JL_DLLEXPORT jl_datatype_t * jl_new_foreign_type(jl_sym_t *name,
@@ -3120,10 +3137,15 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
 
             // Read struct info fields:
             // 0: parameters, 1: fieldnames, 2: fieldattrs, 3: mutabl, 4: min_initialized, 5: super, 6: fieldtypes
+            // An abstract or primitive type, which can only be defined alone, has no fields, and also
+            // 7: the symbol `abstract` or `primitive`, 8: the number of bits of a primitive type
             jl_svec_t *fieldnames = (jl_svec_t*)jl_svecref(info, 1);
             int mutabl = jl_unbox_bool(jl_svecref(info, 3));
             int min_initialized = (int)jl_unbox_long(jl_svecref(info, 4));
-            int abstract = 0;  // typegroup structs are not abstract
+            jl_value_t *kind = jl_svec_len(info) > 7 ? jl_svecref(info, 7) : NULL;
+            if (kind != NULL && n != 1)
+                jl_error("typegroup only supports struct definitions");
+            int abstract = kind == (jl_value_t*)jl_symbol("abstract");
 
             // Root tv, info, fieldnames across allocations
             JL_GC_PUSH3(&tv, &info, &fieldnames);
@@ -3185,6 +3207,8 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
             }
 
             jl_gc_write(datatypes[i], datatypes[i]->parameters, jl_svec_t, params);
+            if (jl_svec_len(info) > 8)
+                jl_set_primitivetype(datatypes[i], jl_check_primitivetype_nbits(jl_svecref(info, 8), tv->name));
 
             // Create wrapper UnionAll chain
             if (datatypes[i]->name->wrapper == NULL) {
@@ -3254,7 +3278,7 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
         jl_typecache_region_fieldtypes(&dcache);
 
         // Note: circular supertype chain checking is not needed here because
-        // typegroup only supports struct definitions (not abstract types), so
+        // a typegroup of several types only supports struct definitions, so
         // types within the group can never be valid supertypes of each other.
         // Self-subtyping is already caught by the check above.
 
@@ -3301,7 +3325,7 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
             jl_svec_t *info = (jl_svec_t*)jl_svecref(struct_infos, i);
             int mutabl = jl_unbox_bool(jl_svecref(info, 3));
             jl_datatype_t *dt = unwrap_to_datatype(results[i]);
-            if (!mutabl && dt->types != NULL) {
+            if (!mutabl && !dt->name->abstract && dt->types != NULL) {
                 size_t nf = jl_svec_len(dt->types);
                 int mayinlinealloc = 1;
                 if (n == 1) {
@@ -3373,11 +3397,13 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
 
         // Step 6: Compute layouts
         dcache.complete = 1;
-        jl_decide_shared_layouts(results, n);
+        if (jl_is_structtype(unwrap_to_datatype(results[0]))) // others are defined alone
+            jl_decide_shared_layouts(results, n);
         for (size_t i = 0; i < n; i++) {
             jl_datatype_t *dt = unwrap_to_datatype(results[i]);
             JL_GC_PUSH1(&dt);
-            if (dt->types != NULL && dt->layout == NULL) { // else a field of another member needed it
+            // a field of another member may have needed it already, and a primitive type has one
+            if (dt->types != NULL && dt->layout == NULL && jl_is_structtype(dt)) {
                 jl_compute_field_offsets(dt);
             }
             jl_finish_inner_types(dt);

@@ -2709,15 +2709,7 @@ JL_CALLABLE(jl_f__primitivetype)
     JL_TYPECHK(_primitivetype, module, args[0]);
     JL_TYPECHK(_primitivetype, symbol, args[1]);
     JL_TYPECHK(_primitivetype, simplevector, args[2]);
-    jl_sym_t *name = (jl_sym_t*)args[1];
-    jl_value_t *vnb = args[3];
-    if (!jl_is_long(vnb))
-        jl_errorf("invalid declaration of primitive type %s",
-                  jl_symbol_name((jl_sym_t*)name));
-    ssize_t nb = jl_unbox_long(vnb);
-    if (nb < 1 || nb >= (1 << 23))
-        jl_errorf("invalid number of bits in primitive type %s",
-                  jl_symbol_name((jl_sym_t*)name));
+    size_t nb = jl_check_primitivetype_nbits(args[3], (jl_sym_t*)args[1]);
     jl_datatype_t *dt = jl_new_primitivetype(args[1], (jl_module_t*)args[0], NULL, (jl_svec_t*)args[2], nb);
     return dt->name->wrapper;
 }
