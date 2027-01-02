@@ -1825,6 +1825,7 @@ STATIC_INLINE int jl_symbol_order(uintptr_t h, const char *str, size_t len, jl_s
 }
 JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT;
 
+extern char *jl_startup_cpumask;
 extern JL_DLLEXPORT const int jl_tls_elf_support;
 void jl_init_threading(void) JL_NOTSAFEPOINT;
 void jl_start_threads(void) JL_CANSAFEPOINT;

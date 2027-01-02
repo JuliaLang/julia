@@ -636,6 +636,34 @@ end
     end
 end
 
+@testset "JULIA_EXCLUSIVE does not pin subprocesses to the CPU of a thread (#42338)" begin
+    if AFFINITY_SUPPORTED
+        allowed_cpus = findall(uv_thread_getaffinity())
+        if length(allowed_cpus) ≥ 3
+            script = joinpath(@__DIR__, "print_process_affinity.jl")
+            code = """
+                script = $(repr(script))
+                include(script)
+                # the main task of this command runs on an interactive thread, which is not pinned
+                cmd = `\$(Base.julia_cmd()) --startup-file=no --threads=1,1 \$script`
+                cpus = Vector{String}(undef, 4)
+                Threads.@threads :static for i in 1:2
+                    cpus[i] = readchomp(cmd)
+                    cpus[i + 2] = join(findall(uv_thread_getaffinity()), ",")
+                end
+                join(stdout, cpus, " ")
+                """
+            cpus = allowed_cpus[2:3]
+            all_cpus = join(cpus, ",")
+            for threads in ("2,0", "2,1")
+                cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$threads -e $code`
+                cmd = setcpuaffinity(addenv(cmd, "JULIA_EXCLUSIVE" => "1"), cpus)
+                @test read(cmd, String) == "$all_cpus $all_cpus $(cpus[1]) $(cpus[2])"
+            end
+        end
+    end
+end
+
 # issue #34769
 function idle_callback(handle)
     idle = Base.@handle_as handle UvTestIdle

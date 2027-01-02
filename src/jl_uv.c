@@ -540,7 +540,8 @@ JL_DLLEXPORT void jl_uv_disassociate_julia_struct(uv_handle_t *handle)
           See also `enum uv_process_flags` in the libuv documentation.
  * @param env An array of C strings for setting environment variables. The array should be null-terminated.
  * @param cwd A C string representing the current working directory for the process.
- * @param cpumask A C string representing the CPU affinity mask for the process.
+ * @param cpumask A C string representing the CPU affinity mask for the process, or NULL for the default: the mask
+          that this process was started with if JULIA_EXCLUSIVE pinned its threads, else that of the calling thread.
           See also the `cpumask` field of the `uv_process_options_t` structure in the libuv documentation.
  * @param cpumask_size The size of the cpumask.
  * @param uid The user ID for the process (only used if UV_PROCESS_SETUID flag is set).
@@ -579,7 +580,20 @@ JL_DLLEXPORT int jl_spawn(char *name, char **argv,
     }
     opts.exit_cb = cb;
     jl_iolock_begin();
+    // The child inherits the CPU affinity mask of this thread. If JULIA_EXCLUSIVE pinned our
+    // threads, that mask depends on where the current task happens to run, so go back to the
+    // one that this process was started with while we spawn. Setting `opts.cpumask` would also
+    // work, but makes libuv use `fork`, which is much slower than `posix_spawn`.
+    char *threadmask = NULL;
+    uv_thread_t self = uv_thread_self();
+    if (cpumask == NULL && jl_startup_cpumask != NULL) {
+        threadmask = (char*)alloca(uv_cpumask_size());
+        if (uv_thread_setaffinity(&self, jl_startup_cpumask, threadmask, uv_cpumask_size()) != 0)
+            threadmask = NULL; // let the child inherit what there is
+    }
     int r = uv_spawn(loop, proc, &opts);
+    if (threadmask != NULL)
+        uv_thread_setaffinity(&self, threadmask, NULL, uv_cpumask_size());
     jl_iolock_end();
     return r;
 }
