@@ -1431,6 +1431,116 @@ end
 # issue #6364
 @test length((1:64)*(pi/5)) == 64
 
+# an irrational for which only the documented methods are defined
+struct Tau65013 <: AbstractIrrational end
+Base.Float64(::Tau65013) = 2 * Float64(pi)
+Base.Float32(::Tau65013) = 2 * Float32(pi)
+Base.BigFloat(::Tau65013) = 2 * BigFloat(pi)
+
+@testset "irrationals in ranges (#65013)" begin
+    TP = Base.TwicePrecision
+    constants = (π, ℯ, MathConstants.γ, MathConstants.φ, MathConstants.catalan, Tau65013())
+
+    @testset "TwicePrecision{$T}($x)" for x in constants, T in (Float16, Float32, Float64)
+        tp = TP{T}(x)
+        @test tp.hi === T(x)
+        @test tp.lo === T(setprecision(() -> big(x) - T(x), 256))
+        # the precision of `BigFloat` does not matter
+        @test setprecision(() -> TP{T}(x), 20) === tp
+    end
+    let tp = TP{BigFloat}(π)
+        @test tp.hi == big(π)
+        @test setprecision(() -> abs(big(tp) - big(π)) < 1e-150, 600)
+    end
+
+    # check that every element is correctly rounded, where `f(k)` is the exact value of `r[k+1]`
+    function test_exact(f, r, T=Float64)
+        @test r isa (T === Float64 ? StepRangeLen{T,TP{T},TP{T}} : StepRangeLen{T,Float64,Float64})
+        @test collect(r) == T[f(k) for k in 0:length(r)-1]
+    end
+
+    @testset "$x" for x in constants
+        bx = big(x)
+        ints = (0:1000, Base.OneTo(1000), -500:500, -501:3:600, 400:-7:-400, 0x05:0xff,
+                0x05:0x03:0xff, Int8(-128):Int8(127), Int8(100):Int8(-3):Int8(-100))
+        floats = (0.0:1000.0, -500.0:500.0, 400.0:-7.0:-400.0)
+        for r in (ints..., floats...)
+            a, s = big(first(r)), big(step(r))
+            for y in (x * r, r * x, x .* r, r .* x)
+                test_exact(k -> (a + k*s) * bx, y)
+                @test count(iszero, y) == count(iszero, r)
+            end
+            for y in (r / x, r ./ x, x \ r, x .\ r)
+                test_exact(k -> (a + k*s) / bx, y)
+                @test count(iszero, y) == count(iszero, r)
+            end
+            test_exact(k -> a + k*s + bx, r .+ x)
+            test_exact(k -> a + k*s + bx, x .+ r)
+            test_exact(k -> a + k*s - bx, r .- x)
+            test_exact(k -> bx - (a + k*s), x .- r)
+        end
+        for s in (0.5, -0.5, 0.1, -0.1, 1, -1)
+            test_exact(k -> bx + k*big(s), range(x; step=s, length=1000))
+            test_exact(k -> bx - (999-k)*big(s), range(; stop=x, step=s, length=1000))
+        end
+        for a in (0, 0.0, 1, -7.5, 1000)
+            test_exact(k -> a + k*bx, range(a; step=x, length=1000))
+            test_exact(k -> a - (999-k)*bx, range(; stop=a, step=x, length=1000))
+        end
+        test_exact(k -> bx + k, range(x; length=1000))
+        test_exact(k -> bx - (999-k), range(; stop=x, length=1000))
+        test_exact(k -> bx + k*bx, range(x; step=x, length=1000))
+        for T in (Float16, Float32)
+            test_exact(k -> bx - big(k)/2, range(x; step=T(-0.5), length=50), T)
+            test_exact(k -> -50 + k*bx, range(T(-50); step=x, length=50), T)
+            test_exact(k -> bx - (49-big(k))/2, range(; stop=x, step=T(0.5), length=50), T)
+        end
+        # the precision of the other argument is kept if it is higher
+        for a in (1, big(1), 1.0, big(1.0)), r in (range(a; step=x, length=3), range(; stop=a+2bx, step=x, length=3))
+            a isa Union{BigInt,BigFloat} && @test r[2] == 1 + bx
+        end
+    end
+
+    @testset "integers of large magnitude" begin
+        for T in (Int64, UInt64, Int128, UInt128), r in (typemax(T)-5:typemax(T), typemin(T):typemin(T)+T(5))
+            test_exact(k -> (big(first(r)) + k) * big(π), π * r)
+            test_exact(k -> (big(first(r)) + k) + big(π), π .+ r)
+        end
+        test_exact(k -> (big(1) + (k - 256)*big(2)^55) * big(π), π * (typemin(Int64)+1:Int64(2)^55:typemax(Int64)))
+        test_exact(k -> typemax(Int64) + k*big(π), range(typemax(Int64); step=π, length=9))
+        test_exact(k -> k*big(typemax(Int64)) + big(π), range(π; step=typemax(Int64), length=9))
+    end
+
+    @testset "unsigned lengths" begin
+        @test length(UInt64(5):-1:UInt64(0)) isa UInt64
+        @test collect(π * (UInt64(5):-1:UInt64(0))) ≈ π * [5:-1:0;]
+        @test collect((UInt64(5):-1:UInt64(0)) .- π) ≈ [5:-1:0;] .- π
+        @test collect(range(π; step=0.5, length=UInt64(5))) ≈ π .+ [0:0.5:2;]
+        @test collect(range(; stop=π, length=UInt64(5))) ≈ π .- [4:-1:0;]
+    end
+
+    @testset "short ranges" begin
+        for r in (5:4, 5:-1:6, 5.0:4.0)
+            @test isempty(π * r) && isempty(r / π) && isempty(r .+ π)
+        end
+        @test π * (3:3) == [Float64(3big(π))]
+        @test isempty(range(π; step=1.0, length=0)) && isempty(range(; stop=1, step=π, length=0))
+        @test only(range(π; step=1.0, length=1)) === only(range(; stop=π, step=1.0, length=1)) === Float64(π)
+        @test_throws ArgumentError range(π; step=1.0, length=-1)
+    end
+
+    @testset "inference" begin
+        @test @inferred(TP{Float64}(π)) === @inferred(TP{Float64}(π))
+        for x in (π, Tau65013()), r in (1:3, 1:2:5, 0x1:0x3, 1.0:3.0)
+            @inferred(x * r)
+            @inferred(r / x)
+            @inferred(broadcast(-, r, x))
+            @inferred(range(x; step=step(r), length=3))
+            @inferred((r -> range(; stop=first(r), step=x, length=3))(r))
+        end
+    end
+end
+
 @testset "issue #6973" begin
     r1 = 1.0:0.1:2.0
     r2 = 1.0f0:0.2f0:3.0f0

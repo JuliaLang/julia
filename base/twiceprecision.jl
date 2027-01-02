@@ -352,9 +352,9 @@ function steprangelen_hp(::Type{T}, ref::Tuple{Integer,Integer},
     StepRangeLen{T}(ref[1]/ref[2], step[1]/step[2], len, offset)
 end
 
-# AbstractFloat constructors (can supply a single number or a 2-tuple
-const F_or_FF = Union{AbstractFloat, Tuple{AbstractFloat,AbstractFloat}}
-asF64(x::AbstractFloat) = Float64(x)
+# Constructors for other real numbers (can supply a single number or a 2-tuple of floats)
+const F_or_FF = Union{Real, Tuple{AbstractFloat,AbstractFloat}}
+asF64(x::Real) = Float64(x)
 asF64(x::Tuple{AbstractFloat,AbstractFloat}) = Float64(x[1]) + Float64(x[2])
 
 function steprangelen_hp(::Type{Float64}, ref::F_or_FF,
