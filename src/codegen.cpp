@@ -2276,6 +2276,7 @@ public:
     jl_noaliascache_t aliasscope_cache;
     jl_aliascache_t alias_cache;
     jl_method_instance_t *linfo = NULL;
+    jl_code_instance_t *codeinst = NULL;
     jl_value_t *rettype = NULL;
     jl_code_info_t *source = NULL;
     jl_array_t *code = NULL;
@@ -6533,6 +6534,13 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, jl_expr_t *ex, jl_value_t *rt) 
     return emit_invoke(ctx, lival, argv, nargs, rt, false);
 }
 
+// True for a standard native CodeInstance (no custom owner or ABIOverride),
+// which is interchangeable with a bare MethodInstance invoke.
+static bool is_plain_native_ci(jl_code_instance_t *ci) JL_NOTSAFEPOINT
+{
+    return ci->owner == jl_nothing && !jl_is_abioverride(ci->def);
+}
+
 static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayRef<jl_cgval_t> argv, size_t nargs, jl_value_t *rt, bool always_inline)
 {
     ++EmittedInvokes;
@@ -6540,20 +6548,28 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
     jl_cgval_t result;
     if (lival.constant) {
         jl_method_instance_t *mi;
-        jl_value_t *ci = nullptr;
+        jl_code_instance_t *ci = nullptr;
         if (jl_is_method_instance(lival.constant)) {
             mi = (jl_method_instance_t*)lival.constant;
         }
         else if (jl_is_code_instance(lival.constant)) {
-            ci = lival.constant;
-            mi = jl_get_ci_mi((jl_code_instance_t*)ci);
+            ci = (jl_code_instance_t*)lival.constant;
+            mi = jl_get_ci_mi(ci);
         } else {
             emit_error(ctx, "(Internal ERROR - IR Validity): Invoke target is not a method instance or code instance");
             return jl_cgval_t();
         }
         assert(jl_is_method_instance(mi));
-        if (mi == ctx.linfo) {
-            // handle self-recursion specially (TODO: assuming ci is a valid invoke for mi?)
+        bool is_self_invoke;
+        if (ci && ctx.codeinst) {
+            is_self_invoke = (ci == ctx.codeinst);
+        }
+        else {
+            jl_code_instance_t *known = ci ? ci : ctx.codeinst;
+            is_self_invoke = (mi == ctx.linfo) && (!known || is_plain_native_ci(known));
+        }
+        if (is_self_invoke) {
+            // handle self-recursion specially
             Function *f = ctx.f;
             FunctionType *ft = f->getFunctionType();
             if (ft == ctx.types().T_jlfunc) {
@@ -6568,41 +6584,40 @@ static jl_cgval_t emit_invoke(jl_codectx_t &ctx, const jl_cgval_t &lival, ArrayR
                 unsigned return_roots = 0;
                 jl_returninfo_t::CallingConv cc = jl_returninfo_t::CallingConv::Boxed;
                 StringRef protoname = f->getName();
-                result = emit_call_specfun_other(ctx, mi, ctx.rettype, protoname, argv, nargs, &cc, &return_roots, rt);
+                result = ctx.codeinst
+                    ? emit_call_specfun_other(ctx, ctx.codeinst, protoname, argv, nargs, &cc, &return_roots, rt)
+                    : emit_call_specfun_other(ctx, mi, ctx.rettype, protoname, argv, nargs, &cc, &return_roots, rt);
             }
             handled = true;
         }
-        else {
-            if (ci) {
-                jl_code_instance_t *codeinst = (jl_code_instance_t*)ci;
-                auto invoke = jl_atomic_load_acquire(&codeinst->invoke);
-                 // check if we know how to handle this specptr
-                if (invoke == jl_fptr_const_return_addr) {
-                    result = mark_julia_const(ctx, codeinst->rettype_const);
+        else if (ci) {
+            auto invoke = jl_atomic_load_acquire(&ci->invoke);
+            // check if we know how to handle this specptr
+            if (invoke == jl_fptr_const_return_addr) {
+                result = mark_julia_const(ctx, ci->rettype_const);
+            }
+            else {
+                bool specsig, needsparams;
+                std::tie(specsig, needsparams) = uses_specsig(get_ci_abi(ci), mi, ci->rettype, ctx.params->prefer_specsig);
+                if (needsparams) {
+                    // `jl_invoke` dispatches natively, so a foreign or ABI-overridden CI must be called through itself
+                    Value *r = !is_plain_native_ci(ci)
+                        ? emit_jlcall(ctx, jlinvoketarget_func, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)ci)), argv, nargs, julia_call2)
+                        : emit_jlcall(ctx, jlinvoke_func, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)mi)), argv, nargs, julia_call2);
+                    result = mark_julia_type(ctx, r, true, rt);
                 }
                 else {
-                    bool specsig, needsparams;
-                    std::tie(specsig, needsparams) = uses_specsig(get_ci_abi(codeinst), mi, codeinst->rettype, ctx.params->prefer_specsig);
-                    if (needsparams) {
-                        // `jl_invoke` dispatches natively, so a foreign CI must be called through itself
-                        Value *r = codeinst->owner != jl_nothing
-                            ? emit_jlcall(ctx, jlinvoketarget_func, track_pjlvalue(ctx, literal_pointer_val(ctx, ci)), argv, nargs, julia_call2)
-                            : emit_jlcall(ctx, jlinvoke_func, track_pjlvalue(ctx, literal_pointer_val(ctx, (jl_value_t*)mi)), argv, nargs, julia_call2);
-                        result = mark_julia_type(ctx, r, true, rt);
-                    }
-                    else {
-                        StringRef protoname = ctx.emission_context.get_call_target(
-                            codeinst, specsig, always_inline);
-                        jl_returninfo_t::CallingConv cc = jl_returninfo_t::CallingConv::Boxed;
-                        unsigned return_roots = 0;
-                        if (specsig)
-                            result = emit_call_specfun_other(ctx, codeinst, protoname, argv, nargs, &cc, &return_roots, rt);
-                        else
-                            result = emit_call_specfun_boxed(ctx, codeinst->rettype, protoname, argv, nargs, rt);
-                    }
+                    StringRef protoname = ctx.emission_context.get_call_target(
+                        ci, specsig, always_inline);
+                    jl_returninfo_t::CallingConv cc = jl_returninfo_t::CallingConv::Boxed;
+                    unsigned return_roots = 0;
+                    if (specsig)
+                        result = emit_call_specfun_other(ctx, ci, protoname, argv, nargs, &cc, &return_roots, rt);
+                    else
+                        result = emit_call_specfun_boxed(ctx, ci->rettype, protoname, argv, nargs, rt);
                 }
-                handled = true;
             }
+            handled = true;
         }
     }
     if (!handled) {
@@ -9563,6 +9578,7 @@ static jl_llvm_functions_t
 
     ctx.module = jl_is_method(lam->def.method) ? lam->def.method->module : lam->def.module;
     ctx.linfo = lam;
+    ctx.codeinst = codeinst;
     ctx.name = name_from_method_instance(lam);
     size_t nreq = src->nargs;
     int va = src->isva;
