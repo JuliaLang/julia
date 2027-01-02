@@ -2235,8 +2235,8 @@ applicable
 
 """
     invoke(f, argtypes::Type{<:Tuple}, args...; kwargs...)
-    invoke(f, argtypes::Method, args...; kwargs...)
-    invoke(f, argtypes::CodeInstance, args...; kwargs...)
+    invoke(f, argtypes::Method, args...)
+    invoke(f, argtypes::CodeInstance, args...)
 
 Invoke a method for the given generic function `f` matching the specified types `argtypes` on the
 specified arguments `args` and passing the keyword arguments `kwargs`. The argument types are
@@ -2263,6 +2263,8 @@ Note in particular that the specified `Method` may be entirely unreachable from 
 If the method is part of the ordinary method table, this call behaves similar
 to `invoke(f, method.sig, args...)`.
 
+Keyword arguments are not supported in this form.
+
 !!! compat "Julia 1.12"
     Passing a `Method` requires Julia 1.12.
 
@@ -2275,6 +2277,8 @@ It is undefined behavior to invoke a `CodeInstance` whose behavior does not matc
 specified in its fields. For some code instances with `owner !== nothing` (i.e. those generated
 by external compilers), it may be an error to invoke them after passing through precompilation.
 This is an advanced interface intended for use with external compiler plugins.
+
+Keyword arguments are not supported in this form.
 
 !!! compat "Julia 1.12"
     Passing a `CodeInstance` requires Julia 1.12.
