@@ -1831,8 +1831,10 @@ show_unquoted(io::IO, ex, indent::Int, prec::Int, ::Int) = show_unquoted(io, ex,
 const indent_width = 4
 const quoted_syms = Set{Symbol}([:(:),:(::),:(:=),:(=),:(==),:(===),:(=>)])
 const uni_syms = Set{Symbol}([:(::), :(<:), :(>:)])
-const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(<:), :(>:), :(√), :(∛), :(∜), :(∓), :(±),
+const uni_ops = Set{Symbol}([:(+), :(-), :(!), :(¬), :(~), :(√), :(∛), :(∜), :(∓), :(±),
                              :.+, :.-, :.~, :.∓, :.±])
+# operators that are not called when written in front of `(`: `<:(a...)` is `Expr(:<:, :(a...))`
+const prefix_syntax_ops = Set{Symbol}([:(<:), :(>:), :(&), :($)])
 const expr_infix_wide = Set{Symbol}([
     :(=), :(+=), :(-=), :(*=), :(/=), :(\=), :(^=), :(&=), :(|=), :(÷=), :(%=), :(>>>=), :(>>=), :(<<=),
     :(.=), :(.+=), :(.-=), :(.*=), :(./=), :(.\=), :(.^=), :(.&=), :(.|=), :(.÷=), :(.%=), :(.>>>=), :(.>>=), :(.<<=),
@@ -2038,7 +2040,8 @@ end
 
 function show_callee(io::IO, head, func, indent, quote_level, func_args=())
     if (isa(func, Symbol) && func !== :(:) &&
-            !(isoperator(func) && (head === :. || (func in uni_ops || func === :&) && any(a -> is_expr(a, :parameters) || is_expr(a, :kw), func_args)))) ||
+            !(isoperator(func) && (head === :. || func in prefix_syntax_ops ||
+                                   func in uni_ops && any(a -> is_expr(a, :parameters) || is_expr(a, :kw), func_args)))) ||
             (isa(func, Symbol) && !is_valid_identifier(func)) ||
             (isa(func, Expr) && (func.head === :. || func.head === :curly || func.head === :macroname)) ||
             isa(func, GlobalRef) ||
