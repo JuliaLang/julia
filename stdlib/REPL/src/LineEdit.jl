@@ -857,15 +857,15 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
     buf_pos = position(buf)
     line_pos = buf_pos
     regstart, regstop = region(buf)
-    written = 0
     @static if Sys.iswindows()
         writer = Terminals.pipe_writer(terminal)
         if writer isa Base.TTY && !Base.ispty(writer)::Bool
             _reset_console_mode(writer.handle)
         end
     end
-    # Write out the prompt string
-    lindent = write_prompt(termbuf, prompt, hascolor(terminal))::Int
+    # Render the prompt, which is written further below if its row is visible
+    promptbuf = IOBuffer()
+    lindent = write_prompt(TerminalBuffer(promptbuf), prompt, hascolor(terminal))::Int
     # Count the '\n' at the end of the line if the terminal emulator does (specific to DOS cmd prompt)
     miscountnl = @static if Sys.iswindows()
         reader = Terminals.pipe_reader(terminal)
@@ -908,91 +908,94 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
         end
     end
 
-    # Now go through the buffer line by line
+    # Now go through the buffer line by line, to find out which rows the input takes up
     seek(buf, 0)
+    lines = @NamedTuple{line::String, start::Int, col::Int, first_row::Int, last_row::Int}[]
+    curs_wraps = false # whether the cursor needs an empty row of its own after the last line
     moreinput = true # add a blank line if there is a trailing newline on the last line
-    lastline = false # indicates when to stop printing lines, even when there are potentially
-                     # more (for the case where rows is too small to print everything)
-                     # Note: when there are too many lines for rows, we still print the first lines
-                     # even if they are going to not be visible in the end: for simplicity, but
-                     # also because it does the 'right thing' when the window is resized
     while moreinput
         line = readline(buf, keep=true)
         moreinput = endswith(line, "\n")
-        if rows == 1 && line_pos <= sizeof(line) - moreinput
-            # we special case rows == 1, as otherwise by the time the cursor is seen to
-            # be in the current line, it's too late to chop the '\n' away
-            lastline = true
-            curs_row = 1
-            curs_pos = lindent + line_pos
-        end
-        if moreinput && lastline # we want to print only one "visual" line, so
-            line = chomp(line)   # don't include the trailing "\n"
-        end
         # We need to deal with on-screen characters, so use textwidth to compute occupied columns
         llength = textwidth(line)
         slength = sizeof(line)
-        cur_row += 1
-
-        # Extract the portion of styled_buffer corresponding to this line.
-        if !isempty(styled_buffer)
-            # Calculate byte positions for this line in the buffer
-            line_start_byte = written + 1
-            line_end_byte = written + slength
-
-            # Convert to valid character indices (handles UTF-8 boundaries)
-            start_idx = thisind(styled_buffer, line_start_byte)
-            end_idx = thisind(styled_buffer, line_end_byte)
-
-            lwrite = @view styled_buffer[start_idx:end_idx]
-        else
-            lwrite = line
-        end
-
-        written += slength
-        cmove_col(termbuf, lindent + 1)
-
-        write(IOContext(termbuf, :color => hascolor(terminal)), lwrite)
-        # We expect to be line after the last valid output line (due to
-        # the '\n' at the end of the previous line)
+        line_start = position(buf) - slength
+        first_row = cur_row + 1
         if curs_row == -1
             line_pos -= slength # '\n' gets an extra pos
-            # in this case, we haven't yet written the cursor position
+            # in this case, we haven't yet found the cursor position
             if line_pos < 0 || !moreinput
                 num_chars = line_pos >= 0 ?
                                 llength :
                                 textwidth(line[1:prevind(line, line_pos + slength + 1)])
                 curs_row, curs_pos = divrem(lindent + num_chars - 1, cols)
-                curs_row += cur_row
+                curs_row += first_row
                 curs_pos += 1
                 # There's an issue if the cursor is after the very right end of the screen. In that case we need to
                 # move the cursor to the next line, and emit a newline if needed
                 if curs_pos == cols
-                    # only emit the newline if the cursor is at the end of the line we're writing
-                    if line_pos == 0
-                        write(termbuf, "\n")
-                        cur_row += 1
-                    end
+                    # only emit the newline if the cursor is at the end of the input
+                    curs_wraps = line_pos == 0
                     curs_row += 1
                     curs_pos = 0
-                    cmove_col(termbuf, 1)
                 end
             end
         end
-        cur_row += div(max(lindent + llength + miscountnl - 1, 0), cols)
+        cur_row = first_row + div(max(lindent + llength + miscountnl - 1, 0), cols)
+        push!(lines, (line, line_start, lindent, first_row, cur_row))
         lindent = indent < 0 ? lindent : indent
-
-        lastline && break
-        if curs_row >= 0 && cur_row + 1 >= rows &&             # when too many lines,
-                            cur_row - curs_row + 1 >= rows ÷ 2 # center the cursor
-            lastline = true
-        end
     end
+    cur_row += curs_wraps
     seek(buf, buf_pos)
+
+    # If there are more rows than the terminal has, draw only as many as fit, with the cursor
+    # in the center: the other ones would end up in the scrollback, where the next refresh
+    # can't clear them. But when the input has been submitted or aborted (`!show_cursor`), it
+    # is drawn for the last time, and all of it should remain.
+    top, bottom = 1, cur_row
+    if show_cursor
+        bottom = min(cur_row, max(rows, curs_row + rows ÷ 2))
+        top = max(1, bottom - rows + 1)
+    end
+
+    promptstr = takestring!(promptbuf)
+    if top > 1
+        # The row of the prompt isn't visible, but the prompt also sets the color of the input
+        promptstr = join(m.match for m in eachmatch(r"\e\[[\d;:]*m", promptstr))
+    end
+    write(termbuf, promptstr)
+    for (; line, start, col, first_row, last_row) in lines
+        last_row < top && continue
+        first_row > bottom && break
+        # Leave out the parts of the line that are above or below the visible rows
+        start_idx, end_idx = 1, lastindex(line)
+        if first_row < top
+            start_idx = index_after_width(line, (top - first_row) * cols - col, miscountnl)
+        else
+            cmove_col(termbuf, col + 1)
+        end
+        if last_row > bottom
+            # If the terminal counts the '\n', writing into the last column may scroll already
+            maxwidth = (bottom - first_row + 1) * cols - col - miscountnl
+            end_idx = prevind(line, index_after_width(line, maxwidth, miscountnl))
+        elseif last_row == bottom
+            end_idx = lastindex(chomp(line))
+        end
+        lwrite = if isempty(styled_buffer)
+            @view line[start_idx:end_idx]
+        else
+            @view styled_buffer[(start + start_idx):(start + end_idx)]
+        end
+        write(IOContext(termbuf, :color => hascolor(terminal)), lwrite)
+    end
+    if curs_wraps && top < bottom
+        write(termbuf, "\n")
+        cmove_col(termbuf, 1)
+    end
 
     # Let's move the cursor to the right position
     # The line first
-    n = cur_row - curs_row
+    n = bottom - curs_row
     if n > 0
         cmove_up(termbuf, n)
     end
@@ -1000,8 +1003,17 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
     #columns are 1 based
     cmove_col(termbuf, curs_pos + 1)
     prompt isa PromptState && maybe_show_hint(termbuf, prompt, cols - curs_pos)
-    # Updated cur_row,curs_row
-    return InputAreaState(cur_row, curs_row)
+    # Updated number of rows and curs_row, both only of what is drawn
+    return InputAreaState(bottom - top + 1, curs_row - top + 1)
+end
+
+# The index of the first character of `str` that doesn't fit into `width` columns
+function index_after_width(str::AbstractString, width::Int, count_newline::Bool)
+    for (i, c) in pairs(str)
+        width -= c == '\n' ? Int(count_newline) : textwidth(c)
+        width < 0 && return i
+    end
+    return ncodeunits(str) + 1
 end
 
 function refresh_multi_line(terminal::UnixTerminal, args...; kwargs...)
@@ -3112,7 +3124,7 @@ AnyDict(
             end
         else
             move_input_end(s)
-            refresh_line(s)
+            refresh_multi_line(s; show_cursor=false)
             print(terminal(s), "^C\n\n")
         end
         transition(s, :reset)
@@ -3384,7 +3396,7 @@ function run_interface(terminal::TextTerminal, m::ModalInterface, s::MIState=ini
             try
                 cancel_beep(s)
                 move_input_end(s)
-                refresh_line(s)
+                refresh_multi_line(s; show_cursor=false)
                 print(terminal(s), "^C\n\n")
                 current_mode = mode(s)
                 markers = current_mode isa Prompt ? semantic_prompt_markers(current_mode) : nothing
