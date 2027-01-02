@@ -4260,6 +4260,87 @@ end
 @test !@isdefined(a54701)
 @test !@isdefined(b54701)
 
+# hygiene of the arguments of functions in the result of a macro, above all of keyword arguments
+module ArgumentHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+j, k, w, T = "j", "k", "w", "T"
+end
+@testset "macro hygiene of function arguments" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(ArgumentHygiene.@result $ex)))
+
+        for f in (
+                :(function (w; k = 2); (w, k); end), :((w; k = 2) -> (w, k)),
+                :(function (w; k::Int = 2); (w, k); end), :((w; k::Int = 2) -> (w, k)),
+                :(function (w::T; k::T = 2) where {T}; (w, k); end), :(((w::T; k::T = 2) where {T}) -> (w, k)),
+                :(function (w, j = 3; k = 2); (w, k); end), :((w, j = 3; k = 2) -> (w, k)),
+                :(function (w; j = w + 1, k = j); (w, k); end), :((w; j = w + 1, k = j) -> (w, k)),
+                :(function (w; k = 2, j...); (w, k); end), :((w; k = 2, j...) -> (w, k)),
+                :(function (w; k = 2); (() -> (w, k))(); end), :((w; k = 2) -> (() -> (w, k))()))
+            @test result(:(($f)(1))) === (1, 2)
+            @test result(:(($f)(1; k = 3))) === (1, 3)
+            @test result(:(begin; f = $f; (f(1; k = 3), k); end)) === ((1, 3), "k")
+            @test result(:(begin; f = $f; k = 4; (f(1; k = 3), k); end)) === ((1, 3), 4)
+        end
+        @test result(:(map(function (w; k = 2); w * k; end, [1, 2]))) == [2, 4]
+
+        # without a default value, or only keywords
+        @test result(:((function (w; k); (w, k); end)(1; k = 3))) === (1, 3)
+        @test result(:(((w; k) -> (w, k))(1; k = 3))) === (1, 3)
+        @test result(:(((w; k::Int) -> (w, k))(1; k = 3))) === (1, 3)
+        @test result(:((function (; k = 2); k; end)())) === 2
+        @test result(:(((; k = 2) -> k)())) === 2
+        @test result(:(((w; j...) -> (w, values(j)))(1; k = 3))) === (1, (k = 3,))
+
+        # the default value of a keyword does not see its own name, nor those after it
+        for f in (:(f = function (w; k = k, j = k); (w, k, j); end), :(f = (w; k = k, j = k) -> (w, k, j)),
+                  :(f(w; k = k, j = k) = (w, k, j)))
+            @test result(:(begin; $f; f(1); end)) === (1, "k", "k")
+            @test result(:(begin; $f; f(1; k = 3); end)) === (1, 3, 3)
+            @test result(:(begin; k = 4; $f; f(1); end)) === (1, 4, 4)
+        end
+        @test result(:((function (; k = j, j = 3); (k, j); end)())) === ("j", 3)
+        @test result(:((function (; k = (k = 1; k + 1)); k; end)())) === 2
+        @test result(:((function (; k = begin; local k = 1; k + 1; end); k; end)())) === 2
+
+        # escaped arguments
+        @test result(:((function (w; $(esc(:k)) = 2); ($(esc(:k)), k); end)(1))) === (2, "k")
+        @test result(:(((w; $(esc(:k)) = 2) -> ($(esc(:k)), k))(1))) === (2, "k")
+        @test result(:((($(esc(:w)); k = 2) -> ($(esc(:w)), w, k))(1))) === (1, "w", 2)
+        @test result(:(begin; f = $(esc(:w)) -> (w = 5; ($(esc(:w)), w)); f(1); end)) === (1, 5)
+
+        # other forms of anonymous functions
+        @test result(:((((w::T,) where {T}) -> (w, T))(1))) === (1, Int)
+        @test result(:((function (w...); w; end)(1, 2))) === (1, 2)
+        @test result(:(((w;) -> w)(1))) === 1
+
+        # functions as the value of a `let` binding, as the binding itself, and as the body of a generator
+        for f in (:(function (w; k = 2); (w, k); end), :((w; k = 2) -> (w, k)))
+            @test result(:(let f = $f; (f(1), f(1; k = 3), k); end)) === ((1, 2), (1, 3), "k")
+            @test result(:(([$f for i in 1:1][1](1; k = 3), k))) === ((1, 3), "k")
+        end
+        @test result(:(let f(w; k = 2) = (w, k); (f(1), f(1; k = 3), k); end)) === ((1, 2), (1, 3), "k")
+        @test result(:(let f(w::T, j = w; k = j) where {T} = (T, k); f(1); end)) === (Int, 1)
+        @test result(:([w -> w + i for i in 1:2][2](1))) === 3
+        for g in (:(let g = (; k = k) -> k; (g(), g(k = 3)); end), :(let g(; k = k) = k; (g(), g(k = 3)); end),
+                  :(([(; k = k) -> k for i in 1:1][1](), [(; k = k) -> k for i in 1:1][1](k = 3))))
+            @test result(:(begin; f(; k = 1) = $g; f(); end)) === (1, 3)
+        end
+
+        # issue #64973: assignment to a keyword argument
+        @test result(:(begin; f(w; k) = (k = w + k; k); f(1; k = 2); end)) === 3
+        @test result(:(begin; function f(w::T; k = 2) where {T}; k = w + k; k; end; f(1); end)) === 3
+        @test result(:((function (w; k = 2); k = w + k; k; end)(1))) === 3
+        @test result(:(((w; k = 2) -> (k = w + k; k))(1))) === 3
+        @test result(:(begin; f(; k = 1) = (let k = 5; k; end, [k for k in 1:2], k); f(); end)) == (5, [1, 2], 1)
+        @test result(:(begin; f($(esc(:w)); k = 2) = (w = 5; ($(esc(:w)), w, k)); f(1); end)) === (1, 5, 2)
+    end
+    @test (ArgumentHygiene.j, ArgumentHygiene.k, ArgumentHygiene.w) === ("j", "k", "w")
+end
+
 # Issue #54607 - binding creation in foreign modules should not be permitted
 module Foreign54607
     # Syntactic, not dynamic
