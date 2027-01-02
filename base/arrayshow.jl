@@ -46,6 +46,36 @@ end
 
 const undef_ref_alignment = (3,3)
 
+# The text that is printed for the element `x` of a matrix
+function matrix_element_text(io::IO, @nospecialize(x))
+    # `_print_matrix` sets this to remember which elements take several lines in 3-arg show.
+    # Trying that again whenever such an element is measured or printed would take exponential
+    # time in the depth of nested arrays.
+    multiline = get(io, :multiline_elements, nothing)::Union{Nothing,IdSet{Any}}
+    if multiline === nothing || !(x in multiline)
+        # First try 3-arg show
+        sx = sprint(show, MIME"text/plain"(), x, context=io, sizehint=0)
+        occursin('\n', sx) || return sx
+        multiline === nothing || push!(multiline, x)
+    end
+    # If the output contains line breaks, try 2-arg show instead.
+    return sprint(show, x, context=io, sizehint=0)
+end
+
+# The text that is printed for the element `x` of a matrix, and its alignment
+function aligned_matrix_element(io::IO, @nospecialize(x))
+    sx = matrix_element_text(io, x)
+    # Measure the text without colors and hyperlinks
+    plain = occursin('\e', sx) ? matrix_element_text(nocolor(io), x) : sx
+    width = textwidth(ANSIIterator(plain))
+    # `alignment_text` returns `plain` then, and does not have to show `x` again
+    io = IOContext(io, :matrix_element => Pair{Any,String}(x, plain))
+    # A package can define an `alignment` method that measures some other text, so take only the
+    # position of the alignment feature from it.
+    left = min(first(alignment(io, x)::Tuple{Int,Int}), width)
+    return sx, (left, width - left)
+end
+
 """
 `alignment(io, X, rows, cols, cols_if_complete, cols_otherwise, sep)` returns the
 alignment for specified parts of array `X`, returning the (left,right) info.
@@ -67,7 +97,7 @@ function alignment(io::IO, @nospecialize(X::AbstractVecOrMat),
         l = r = 0
         for i in rows # plumb down and see what largest element sizes are
             if isassigned(X,i,j)
-                aij = alignment(io, X[i,j])::Tuple{Int,Int}
+                aij = last(aligned_matrix_element(io, X[i,j]))
             else
                 aij = undef_ref_alignment
             end
@@ -103,22 +133,14 @@ function print_matrix_row(io::IO,
     for (k, j) = enumerate(cols)
         k > length(A) && break
         if isassigned(X,i,j)
-            x = X[i,j]
-            a = alignment(io, x)::Tuple{Int,Int}
-
-            # First try 3-arg show
-            sx = sprint(show, MIME"text/plain"(), x, context=io, sizehint=0)
-
-            # If the output contains line breaks, try 2-arg show instead.
-            if occursin('\n', sx)
-                sx = sprint(show, x, context=io, sizehint=0)
-            end
+            sx, a = aligned_matrix_element(io, X[i,j])
         else
             a = undef_ref_alignment
             sx = undef_ref_str
         end
-        l = repeat(" ", A[k][1]-a[1]) # pad on left and right as needed
-        r = j == idxlast ? "" : repeat(" ", A[k][2]-a[2])
+        # pad on left and right as needed (`x` may have changed since `A` was computed)
+        l = repeat(" ", max(0, A[k][1]-a[1]))
+        r = j == idxlast ? "" : repeat(" ", max(0, A[k][2]-a[2]))
         prettysx = replace_in_print_matrix(X,i,j,sx)
         print(io, l, prettysx, r)
         if k < length(A); print(io, sep); end
@@ -176,6 +198,7 @@ end
 function _print_matrix(io, @nospecialize(X::AbstractVecOrMat), pre, sep, post, hdots, vdots, ddots, hmod, vmod, rowsA, colsA)
     hmod, vmod = Int(hmod)::Int, Int(vmod)::Int
     ncols, idxlast = length(colsA), last(colsA)
+    io = IOContext(io, :multiline_elements => IdSet{Any}())
     if !(get(io, :limit, false)::Bool)
         screenheight = screenwidth = typemax(Int)
     else

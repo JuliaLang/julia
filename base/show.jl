@@ -3459,10 +3459,17 @@ function dump(arg; maxdepth=DUMP_DEFAULT_MAXDEPTH)
 end
 
 nocolor(io::IO) = IOContext(io, :color => false)
-alignment_from_show(io::IO, x::Any) =
-    textwidth(sprint(show, x, context=nocolor(io), sizehint=0))
-alignment_from_show(io::IO, x::AbstractString) =
-    textwidth(sprint(show, MIME"text/plain"(), x, context=nocolor(io), sizehint=0))
+alignment_from_show(io::IO, x::Any) = textwidth(alignment_text(io, x))
+
+# The text to measure for the alignment of `x`: the output of 2-arg show, or in the display of a
+# matrix (with the `io` of `_print_matrix`) what is printed for an element `x`.
+function alignment_text(io::IO, @nospecialize(x))
+    element = get(io, :matrix_element, nothing)::Union{Nothing,Pair{Any,String}}
+    element !== nothing && element.first === x && return element.second
+    io = nocolor(io)
+    haskey(io, :multiline_elements) && return matrix_element_text(io, x)
+    return sprint(show, x, context=io, sizehint=0)
+end
 
 """
 `alignment(io, X)` returns a tuple (left,right) showing how many characters are
@@ -3494,7 +3501,7 @@ function _alignment_at(s, right, width=textwidth)
 end
 
 function alignment(io::IO, x::Real)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     for (idx, char) in pairs(s)
         if char in ('.', 'e', 'E') || (char in ('f', 'F') && idx > 1 &&
                 Unicode.category_code(s[prevind(s, idx)]) == Unicode.UTF8PROC_CATEGORY_ND)
@@ -3505,7 +3512,7 @@ function alignment(io::IO, x::Real)
 end
 
 function alignment(io::IO, x::Complex)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     for idx in Iterators.reverse(eachindex(s))
         if s[idx] in ('+', '-') && idx > 1 && s[prevind(s, idx)] ∉ ('e', 'f')
             return _alignment_at(s, idx + 1)
@@ -3515,7 +3522,7 @@ function alignment(io::IO, x::Complex)
 end
 
 function alignment(io::IO, x::Rational)
-    s = sprint(show, x, context=nocolor(io), sizehint=0)
+    s = alignment_text(io, x)
     sep = findfirst("//", s)
     return _alignment_at(s, sep === nothing ? nothing : last(sep))
 end

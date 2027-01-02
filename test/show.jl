@@ -46,6 +46,81 @@ lens = length.(eachline(IOBuffer(replstr([" "^100 10;10 10]))))
 lens = length.(eachline(IOBuffer(replstr([[Array{Pair,0}(undef)] 10;10 10]))))
 @test lens[2] == lens[3]
 
+# alignment of items with different 2-arg and `text/plain` show methods (#53480)
+module AlignTextPlain
+    struct Item; n::Int; end
+    Base.show(io::IO, x::Item) = print(io, "Item(", x.n, ")")
+    Base.show(io::IO, ::MIME"text/plain", x::Item) = print(io, "no. ", lpad(x.n, 3, '0'))
+
+    struct Num <: Real; x::Float64; end
+    Base.show(io::IO, x::Num) = print(io, "Num(", x.x, ")")
+    Base.show(io::IO, ::MIME"text/plain", x::Num) = print(io, x.x)
+
+    struct Colored; end
+    Base.show(io::IO, x::Colored) = print(io, "Colored()")
+    Base.show(io::IO, ::MIME"text/plain", x::Colored) = printstyled(io, "red"; color=:red)
+
+    struct Link; end
+    Base.show(io::IO, x::Link) = print(io, "Link()")
+    Base.show(io::IO, ::MIME"text/plain", x::Link) =
+        print(io, get(io, :color, false) ? "\e]8;;https://julialang.org\e\\link\e]8;;\e\\" : "link")
+
+    mutable struct Multiline; count::Int; end
+    Base.show(io::IO, x::Multiline) = print(io, "Multiline()")
+    Base.show(io::IO, ::MIME"text/plain", x::Multiline) = (x.count += 1; print(io, "two\nlines"))
+
+    mutable struct Growing; count::Int; end
+    Base.show(io::IO, x::Growing) = print(io, "Growing()")
+    Base.show(io::IO, ::MIME"text/plain", x::Growing) = print(io, "x"^(x.count += 1))
+
+    struct Wrapper; x::Any; end
+    Base.show(io::IO, x::Wrapper) = (print(io, "("); show(io, x.x); print(io, ")"))
+    Base.alignment(io::IO, x::Wrapper) = Base.alignment(io, x.x) .+ (2, 0)
+end
+@testset "alignment of matrix elements with a text/plain show method" begin
+    (; Item, Num, Colored, Link, Multiline, Growing, Wrapper) = AlignTextPlain
+    @test replstr(Any[Item(22) 4.0 403.52; Item(6) 3.0 403.24; Item(916) 3.0 403.27]) == """
+        3×3 Matrix{Any}:
+         no. 022  4.0  403.52
+         no. 006  3.0  403.24
+         no. 916  3.0  403.27"""
+    # numbers are aligned at the decimal point
+    @test replstr(Any[Num(1.5) 1; 10.25 2; Num(100.125) 3]) == """
+        3×2 Matrix{Any}:
+           1.5    1
+          10.25   2
+         100.125  3"""
+    # escape sequences have no width
+    @test replstr([Colored() 1; 2 3], :color => true) ==
+        "2×2 Matrix{Any}:\n  \e[31mred\e[39m  1\n 2     3"
+    @test replstr([Link() 1; 2 3], :color => true) ==
+        "2×2 Matrix{Any}:\n  \e]8;;https://julialang.org\e\\link\e]8;;\e\\  1\n 2      3"
+    # the number of columns that fit depends on the text that is printed
+    @test split(replstr(fill(Item(123456), 2, 6)), '\n')[2] == " " * join(fill("no. 123456", 6), "  ")
+    # 2-arg show is used for the parts of a pair, so strings aren't elided there
+    str = "x"^100
+    @test replstr([str => 1, "y" => 2]) == """
+        2-element Vector{Pair{String, $Int}}:
+         "$str" => 1
+         $(" "^99)"y" => 2"""
+
+    # `text/plain` output with several lines isn't printed, and generated only once
+    x = Multiline(0)
+    @test replstr([x 1; 2 3]) ==
+        "2×2 Matrix{Any}:\n  Multiline()  1\n 2             3"
+    @test x.count == 1
+    # no error if the output changes while the matrix is printed
+    @test contains(replstr([Growing(0) 1]), "\n x")
+    # methods of `alignment` in packages rely on 2-arg show of the wrapped value
+    @test replstr([Wrapper(Item(1)) 1; Wrapper(Item(100)) 2; 10 3]) == """
+        3×2 Matrix{Any}:
+         (Item(1))    1
+         (Item(100))  2
+         10           3"""
+    # other callers of `alignment` measure 2-arg show
+    @test Base.alignment(IOBuffer(), Item(22)) == (0, 8)
+end
+
 struct T5589
     names::Vector{String}
 end
