@@ -515,6 +515,9 @@ _Atomic(int) jl_sigint_dispatch_pending = 0;
 // from jl_task_get_next, or 0.
 _Atomic(int) jl_exit_thread0_pending = 0;
 
+// Whether a fatal signal makes thread 0 exit (Unix).
+_Atomic(int) jl_exit_thread0_requested = 0;
+
 // Atomically claim a pending ^C notification: the sigint listener (one per
 // threadpool) that wins the claim processes the episode; others re-park.
 JL_DLLEXPORT int jl_claim_sigint_dispatch(void) JL_NOTSAFEPOINT
@@ -1121,6 +1124,9 @@ void jl_task_frame_noreturn(jl_task_t *ct)
 {
     jl_set_safe_restore(NULL);
     if (ct) {
+        // A cancellation or preemption must not jump back, either.
+        jl_atomic_store_release(&ct->reset_ctx, NULL);
+        jl_atomic_store_release(&ct->cancel_handler_ctx, NULL);
         ct->gcstack = NULL;
         ct->eh = NULL;
         ct->world_age = 1;

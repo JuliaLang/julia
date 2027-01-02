@@ -868,16 +868,20 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     mach_port_t thread = pthread_mach_thread_np(ptls2->system_id);
 
     host_thread_state_t state;
+    // another thread may be about to change the state for a reset or an abandonment
+    pthread_mutex_lock(&ctx_rewrite_lock);
     if (!jl_thread_suspend_and_get_state2(0, &state)) {
         // thread 0 is gone? just do the signal ourself
         jl_raise(signo);
     }
 
+    jl_exit_thread0_commit(ptls2);
     ptls2->bt_size = bt_size; // <= JL_MAX_BT_SIZE
     memcpy(ptls2->bt_data, bt_data, ptls2->bt_size * sizeof(bt_data[0]));
 
     if (jl_atomic_load_relaxed(&ptls2->sleep_parked)) {
         jl_exit_thread0_wake(ptls2, signo);
+        pthread_mutex_unlock(&ctx_rewrite_lock);
         return;
     }
 
@@ -891,6 +895,7 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     HANDLE_MACH_ERROR("thread_set_state", ret);
 
     jl_thread_resume(0);
+    pthread_mutex_unlock(&ctx_rewrite_lock);
 }
 
 static int profile_started = 0;

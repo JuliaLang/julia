@@ -638,6 +638,22 @@ end
     end
 end
 
+@testset "SIGTERM while a reset point is published" begin
+    # The exit runs finalizers, which asserts that no reset point is published.
+    if !Sys.iswindows()
+        prog = """
+            @noinline function spin(x); while x >= 0; x = (x + 1) & typemax(Int); end; x; end
+            f() = (println("ready"); Base.@cancel_check; spin(0))
+            f()
+            """
+        p = open(pipeline(`$(Base.julia_cmd()) --startup-file=no -t1 -e $prog`; stderr=devnull))
+        @test readline(p) == "ready"
+        kill(p, Base.SIGTERM)
+        wait(p)
+        @test p.termsignal == Base.SIGTERM
+    end
+end
+
 @testset "cancel! delivers to allocating regions" begin
     # An allocating reset region additionally self-recovers: were the
     # shootdown ever lost, the next allocation's republish re-check would
