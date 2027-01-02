@@ -1363,7 +1363,7 @@ abstract type AbstractCredential end
 """
     isfilled(cred::AbstractCredential)::Bool
 
-Verifies that a credential is ready for use in authentication.
+Verify that a credential is ready for use in authentication.
 """
 isfilled(::AbstractCredential)
 

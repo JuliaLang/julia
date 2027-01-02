@@ -216,7 +216,7 @@ rest(itr, state...) = Iterators.rest(itr, state...)
     Base.split_rest(collection, n::Int[, itr_state]) -> (rest_but_n, last_n)
 
 Generic function for splitting the tail of `collection`, starting from a specific iteration
-state `itr_state`. Returns a tuple of two new collections. The first one contains all
+state `itr_state`. Return a tuple of two new collections. The first one contains all
 elements of the tail but the `n` last ones, which make up the second collection.
 
 The type of the first collection generally follows that of [`Base.rest`](@ref), except that

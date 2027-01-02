@@ -1021,7 +1021,7 @@ Monitor a file for changes by polling every `interval_s` seconds until a change 
 `timeout_s` seconds have elapsed. The `interval_s` should be a long period; the default is
 5.007 seconds.
 
-Returns a pair of status objects `(previous, current)` when a change is detected.
+Return a pair of status objects `(previous, current)` when a change is detected.
 The `previous` status is always a `StatStruct`, but it may have all of the fields zeroed
 (indicating the file didn't previously exist, or wasn't previously accessible).
 

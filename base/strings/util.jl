@@ -1213,7 +1213,7 @@ replace(s::AbstractString, pat_f::Pair...; count=typemax(Int)) =
 """
     hex2bytes(itr)
 
-Given an iterable `itr` of ASCII codes for a sequence of hexadecimal digits, returns a
+Given an iterable `itr` of ASCII codes for a sequence of hexadecimal digits, return a
 `Vector{UInt8}` of bytes  corresponding to the binary representation: each successive pair
 of hexadecimal digits in `itr` gives the value of one byte in the return vector.
 

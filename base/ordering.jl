@@ -50,7 +50,7 @@ ReverseOrdering() = ReverseOrdering(ForwardOrdering())
 """
     reverse(o::Base.Ordering)
 
-Reverses ordering specified by `o`.
+Reverse ordering specified by `o`.
 
 """
 reverse(o::Ordering) = ReverseOrdering(o)

@@ -199,7 +199,7 @@ end
     systemerror(sysfunc[, errno::Cint=Libc.errno()])
     systemerror(sysfunc, iftrue::Bool)
 
-Raises a `SystemError` for `errno` with the descriptive string `sysfunc` if `iftrue` is `true`
+Raise a `SystemError` for `errno` with the descriptive string `sysfunc` if `iftrue` is `true`
 """
 systemerror(p, b::Bool; extrainfo=nothing) = b ? systemerror(p, extrainfo=extrainfo) : nothing
 systemerror(p, errno::Cint=Libc.errno(); extrainfo=nothing) = throw(Main.Base.SystemError(string(p), errno, extrainfo))

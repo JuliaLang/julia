@@ -1,7 +1,7 @@
 """
-Becomes `Core._lower()` upon activating JuliaLowering.
+Hook that becomes `Core._lower()` upon activating JuliaLowering.
 
-Returns an svec with the lowered code (usually expr) as its first element, and
+Return an svec with the lowered code (usually expr) as its first element, and
 (until integration is less experimental) whatever we want after it
 """
 function core_lowering_hook(mod::Module, @nospecialize(code), world::UInt,

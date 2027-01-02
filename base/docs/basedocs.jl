@@ -1506,7 +1506,7 @@ kw"ccall"
 
 Obtain a pointer to a global variable in a C-exported shared library, specified
 exactly as in [`ccall`](@ref).
-Returns a `Ptr{Type}`, defaulting to `Ptr{Cvoid}` if no `Type` argument is supplied.
+Return a `Ptr{Type}`, defaulting to `Ptr{Cvoid}` if no `Type` argument is supplied.
 The values can be read or written by [`unsafe_load`](@ref) or [`unsafe_store!`](@ref),
 respectively.
 """
@@ -3061,7 +3061,7 @@ typeof
     isdefined(object, s::Symbol, [order::Symbol])
     isdefined(object, index::Int, [order::Symbol])
 
-Tests whether a global variable or object field is defined. The arguments can
+Test whether a global variable or object field is defined. The arguments can
 be a module and a symbol or a composite object and field name (as a symbol) or
 index. Optionally, an ordering can be defined for the operation. If the field
 was declared `@atomic`, the specification is strongly recommended to be
@@ -3104,7 +3104,7 @@ isdefined
 """
     isdefinedglobal(m::Module, s::Symbol, [allow_import::Bool=true, [order::Symbol=:unordered]])
 
-Tests whether a global variable `s` is defined in module `m` (in the current world age).
+Test whether a global variable `s` is defined in module `m` (in the current world age).
 A variable is considered defined if and only if a value may be read from this global variable
 and an access will not throw. This includes both constants and global variables that have
 a value set.

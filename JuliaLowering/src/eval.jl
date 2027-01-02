@@ -984,7 +984,7 @@ end
 Evaluate the contents of the input source file in the global scope of module
 `mod`. Every module (except those defined with baremodule) has its own
 definition of `include()` omitting the `mod` argument, which evaluates the file
-in that module. Returns the result of the last evaluated expression of the
+in that module. Return the result of the last evaluated expression of the
 input file. During including, a task-local include path is set to the directory
 containing the file. Nested calls to include will search relative to that path.
 This function is typically used to load source interactively, or to combine

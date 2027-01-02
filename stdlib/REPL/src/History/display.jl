@@ -728,7 +728,7 @@ end
 
 Draw `content` inside a Unicode box, wrapping or truncating to `width` and `maxlines`.
 
-Returns the number of printed lines.
+Return the number of printed lines.
 """
 function boxedcontent(io::IO, content::AnnotatedString{String}, width::Int, maxlines::Int)
     function breaklines(content::AnnotatedString{String}, maxwidth::Int)

@@ -407,7 +407,7 @@ getpass(prompt::AbstractString; with_suffix::Bool=true) = getpass(stdin, stdout,
 """
     prompt(message; default="")::Union{String, Nothing}
 
-Displays the `message` then waits for user input. Input is terminated when a newline (\\n)
+Display the `message` then wait for user input. Input is terminated when a newline (\\n)
 is encountered or EOF (^D) character is entered on a blank line. If a `default` is provided
 then the user can enter just a newline character to select the `default`.
 

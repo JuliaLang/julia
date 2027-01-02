@@ -273,14 +273,14 @@ end
     unsafe_abandon!(t::Task, next_task::Task) -> Bool
 
 Forcibly abandon task `t` and switch its thread to `next_task`, discarding
-`t`'s execution. Returns `true` if the abandonment committed: `t`'s state is
+`t`'s execution. Return `true` if the abandonment committed: `t`'s state is
 `:abandoned` and it will never run another instruction.
 
-Returns `false` - with `t` untouched and still running - when the abandonment
+Return `false` - with `t` untouched and still running - when the abandonment
 could not be performed safely: `t` was not (or no longer) running on a
 thread, was found holding runtime state that must not be discarded (runtime
 locks, an in-flight finalizer or GC transition, a signal-deferral region),
-or another abandonment was already in flight for that thread. Blocks (in a
+or another abandonment was already in flight for that thread. Block (in a
 scheduler-friendly wait) until the delivery settles the request one way or
 the other; a victim thread that never services signals blocks the call
 indefinitely.

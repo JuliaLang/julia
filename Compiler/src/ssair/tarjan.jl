@@ -78,10 +78,10 @@ end
 """
     tarjan!(reach::CFGReachability, cfg::CFG, root::Int=1)
 
-Tarjan's strongly-connected components algorithm. Traverses the CFG starting at `root`, ignoring
+Tarjan's strongly-connected components algorithm. Traverse the CFG starting at `root`, ignoring
 nodes with resolved SCC's and updating outputs for all un-resolved nodes.
 
-Returns true if any node was discovered to be unreachable, false otherwise.
+Return true if any node was discovered to be unreachable, false otherwise.
 
 Outputs:
   - `reach.scc`: strongly-connected components, ignoring backedges to (natural) loops

@@ -632,7 +632,7 @@ end
 """
     retry_load_extensions()
 
-Loads all the (not yet loaded) extensions that have their extension-dependencies loaded.
+Load all the (not yet loaded) extensions that have their extension-dependencies loaded.
 This is used in cases where the automatic loading of an extension failed
 due to some problem with the extension. Instead of restarting the Julia session,
 the extension can be fixed, and this function run.
@@ -2528,7 +2528,7 @@ end
 Evaluate the contents of the input source file in the global scope of module `m`.
 Every module (except those defined with [`baremodule`](@ref)) has its own
 definition of `include` omitting the `m` argument, which evaluates the file in that module.
-Returns the result of the last evaluated expression of the input file. During including,
+Return the result of the last evaluated expression of the input file. During including,
 a task-local include path is set to the directory containing the file. Nested calls to
 `include` will search relative to that path. This function is typically used to load source
 interactively, or to combine files in packages that are broken into multiple source files.

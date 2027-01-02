@@ -447,7 +447,7 @@ function cherrypick(repo::GitRepo, commit::GitCommit; options::CherrypickOptions
                  repo, commit, Ref(options))
 end
 
-"""Updates some entries, determined by the `pathspecs`, in the index from the target commit tree."""
+"""Update some entries, determined by the `pathspecs`, in the index from the target commit tree."""
 function reset!(repo::GitRepo, obj::Union{GitObject, Nothing}, pathspecs::AbstractString...)
     ensure_initialized()
     @assert repo.ptr != C_NULL
@@ -459,7 +459,7 @@ function reset!(repo::GitRepo, obj::Union{GitObject, Nothing}, pathspecs::Abstra
     return head_oid(repo)
 end
 
-"""Sets the current head to the specified commit oid and optionally resets the index and working tree to match."""
+"""Set the current head to the specified commit oid and optionally reset the index and working tree to match."""
 function reset!(repo::GitRepo, obj::GitObject, mode::Cint;
                checkout_opts::CheckoutOptions = CheckoutOptions())
     ensure_initialized()

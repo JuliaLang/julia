@@ -473,8 +473,8 @@ end
 @doc raw"""
 Simple `SyntaxTree` pattern matching
 
-Returns the first result where its corresponding pattern matches `syntax_tree`
-and each extra `cond` is true.  Throws an error if no match is found.
+Return the first result where its corresponding pattern matches `syntax_tree`
+and each extra `cond` is true.  Throw an error if no match is found.
 
 ## Patterns
 

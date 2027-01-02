@@ -314,7 +314,7 @@ is_code_macro(fcn) = startswith(string(fcn), "code_")
 """
     gen_call_with_extracted_types(__module__, fcn, ex, kws = Expr[]; is_source_reflection = !is_code_macro(fcn), supports_binding_reflection = false, use_signature_tuple = false)
 
-Destructures the input expression `ex` into a function call or a binding access, then generates a call to either:
+Destructure the input expression `ex` into a function call or a binding access, then generate a call to either:
 - `fcn(f, tt; kws...)`
 - `fcn(sigt; kws...)` # if `use_signature_tuple = true`
 - `fcn(mod, name; kws...)` # if `supports_binding_reflection = true`
@@ -757,7 +757,7 @@ See also: [`@which`](@ref), [`methods`](@ref).
 """
     @less
 
-Evaluates the arguments to the function or macro call, determines their types, and calls the [`less`](@ref)
+Evaluate the arguments to the function or macro call, determine their types, and call the [`less`](@ref)
 function on the resulting expression.
 
 See also: [`@edit`](@ref), [`@which`](@ref), [`@code_lowered`](@ref).
@@ -767,7 +767,7 @@ See also: [`@edit`](@ref), [`@which`](@ref), [`@code_lowered`](@ref).
 """
     @edit
 
-Evaluates the arguments to the function or macro call, determines their types, and calls the [`edit`](@ref)
+Evaluate the arguments to the function or macro call, determine their types, and call the [`edit`](@ref)
 function on the resulting expression.
 
 See also: [`@less`](@ref), [`@which`](@ref).
@@ -777,7 +777,7 @@ See also: [`@less`](@ref), [`@which`](@ref).
 """
     @code_typed
 
-Evaluates the arguments to the function or macro call, determines their types, and calls
+Evaluate the arguments to the function or macro call, determine their types, and call
 [`code_typed`](@ref) on the resulting expression. Use the optional argument `optimize` with
 
     @code_typed optimize=true foo(x)
@@ -791,7 +791,7 @@ See also: [`code_typed`](@ref), [`@code_warntype`](@ref), [`@code_lowered`](@ref
 """
     @code_lowered
 
-Evaluates the arguments to the function or macro call, determines their types, and calls
+Evaluate the arguments to the function or macro call, determine their types, and call
 [`code_lowered`](@ref) on the resulting expression.
 
 See also: [`code_lowered`](@ref), [`@code_warntype`](@ref), [`@code_typed`](@ref), [`@code_llvm`](@ref), [`@code_native`](@ref).
@@ -801,7 +801,7 @@ See also: [`code_lowered`](@ref), [`@code_warntype`](@ref), [`@code_typed`](@ref
 """
     @code_warntype
 
-Evaluates the arguments to the function or macro call, determines their types, and calls
+Evaluate the arguments to the function or macro call, determine their types, and call
 [`code_warntype`](@ref) on the resulting expression. Use the optional argument `optimize` with
 
     @code_warntype optimize=true foo(x)
@@ -815,7 +815,7 @@ See also: [`code_warntype`](@ref), [`@code_typed`](@ref), [`@code_lowered`](@ref
 """
     @code_llvm
 
-Evaluates the arguments to the function or macro call, determines their types, and calls
+Evaluate the arguments to the function or macro call, determine their types, and call
 [`code_llvm`](@ref) on the resulting expression.
 Set the optional keyword arguments `raw`, `dump_module`, `debuginfo`, `optimize`
 by putting them and their value before the function call, like this:
@@ -835,7 +835,7 @@ See also: [`code_llvm`](@ref), [`@code_warntype`](@ref), [`@code_typed`](@ref), 
 """
     @code_native
 
-Evaluates the arguments to the function or macro call, determines their types, and calls
+Evaluate the arguments to the function or macro call, determine their types, and call
 [`code_native`](@ref) on the resulting expression.
 
 Set any of the optional keyword arguments `syntax`, `debuginfo`, `binary` or `dump_module`

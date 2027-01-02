@@ -475,7 +475,7 @@ structdiff(a::NamedTuple{an}, b::Union{NamedTuple{an}, Type{NamedTuple{an}}}) wh
 """
     setindex(nt::NamedTuple, val, key::Symbol)
 
-Constructs a new `NamedTuple` with the key `key` set to `val`.
+Construct a new `NamedTuple` with the key `key` set to `val`.
 If `key` is already in the keys of `nt`, `val` replaces the old value.
 
 ```jldoctest

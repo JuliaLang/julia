@@ -60,7 +60,7 @@ end
 
 """
 Read a code span: a run of backticks and everything up to the next occurrence of
-that run. Returns the run and the text in between, or `nothing` (leaving `stream`
+that run. Return the run and the text in between, or `nothing` (leaving `stream`
 where it was) if the run is never closed.
 """
 function read_code_span(stream::IO)

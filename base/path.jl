@@ -376,7 +376,7 @@ pathsep() = path_separator
     splitpath(path::AbstractString)::Vector{String}
 
 Split a file path into all its path components. This is the opposite of
-`joinpath`. Returns an array of substrings, one for each directory or file in
+`joinpath`. Return an array of substrings, one for each directory or file in
 the path, including the root directory if present.
 
 !!! compat "Julia 1.1"

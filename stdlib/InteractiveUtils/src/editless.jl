@@ -206,7 +206,7 @@ define_default_editors()
 """
     editor()
 
-Determine the editor to use when running functions like `edit`. Returns a `Cmd`
+Determine the editor to use when running functions like `edit`. Return a `Cmd`
 object. Change editor by setting `JULIA_EDITOR`, `VISUAL` or `EDITOR`
 environment variables. The value is split like a shell command (see `Base.shell_split`),
 so it may contain flags, and spaces or backslashes in the path must be quoted or escaped.

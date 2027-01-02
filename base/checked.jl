@@ -66,7 +66,7 @@ const BrokenUnsignedIntMul = brokenUnsignedIntMul
 """
     Base.checked_neg(x::Integer)
 
-Calculates `-x`, checking for overflow errors where applicable. For
+Calculate `-x`, checking for overflow errors where applicable. For
 example, standard two's complement signed integers (e.g. `Int`) cannot
 represent `-typemin(Int)`, thus leading to an overflow.
 
@@ -81,7 +81,7 @@ throw_overflowerr_negation(x) = (@noinline;
 """
     Base.checked_abs(x::Integer)
 
-Calculates `abs(x)`, checking for overflow errors where applicable.
+Calculate `abs(x)`, checking for overflow errors where applicable.
 For example, standard two's complement signed integers (e.g. `Int`)
 cannot represent `abs(typemin(Int))`, thus leading to an overflow.
 
@@ -103,7 +103,7 @@ checked_abs(x::Bool) = x
 """
     Base.add_with_overflow(x, y) -> (r, f)
 
-Calculates `r = x+y` for integers `x` and `y` of the same type, with the flag `f`
+Calculate `r = x+y` for integers `x` and `y` of the same type, with the flag `f`
 indicating whether overflow has occurred.
 """
 function add_with_overflow end
@@ -117,7 +117,7 @@ throw_overflowerr_binaryop(op, x, y) = (@noinline;
 """
     Base.checked_add(x::Integer, y::Integer)
 
-Calculates `x+y`, checking for overflow errors where applicable.
+Calculate `x+y`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 
@@ -163,7 +163,7 @@ checked_add(x1::T, x2::T, x3::T, x4::T, x5::T, x6::T, x7::T, x8::T) where {T} =
 """
     Base.sub_with_overflow(x, y) -> (r, f)
 
-Calculates `r = x-y` for integers `x` and `y` of the same type, with the flag `f`
+Calculate `r = x-y` for integers `x` and `y` of the same type, with the flag `f`
 indicating whether overflow has occurred.
 """
 function sub_with_overflow end
@@ -174,7 +174,7 @@ sub_with_overflow(x::Bool, y::Bool) = (x-y, false)
 """
     Base.checked_sub(x::Integer, y::Integer)
 
-Calculates `x-y`, checking for overflow errors where applicable.
+Calculate `x-y`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -188,7 +188,7 @@ end
 """
     Base.mul_with_overflow(x, y) -> (r, f)
 
-Calculates `r = x*y` for integers `x` and `y` of the same type, with the flag `f`
+Calculate `r = x*y` for integers `x` and `y` of the same type, with the flag `f`
 indicating whether overflow has occurred.
 """
 function mul_with_overflow end
@@ -239,7 +239,7 @@ end
 """
     Base.checked_mul(x::Integer, y::Integer)
 
-Calculates `x*y`, checking for overflow errors where applicable.
+Calculate `x*y`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 
@@ -279,7 +279,7 @@ checked_mul(x1::T, x2::T, x3::T, x4::T, x5::T, x6::T, x7::T, x8::T) where {T} =
 """
     Base.checked_div(x::Integer, y::Integer)
 
-Calculates `div(x,y)`, checking for overflow errors where applicable.
+Calculate `div(x,y)`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -288,7 +288,7 @@ checked_div(x::T, y::T) where {T<:Integer} = div(x, y) # Base.div already checks
 """
     Base.checked_rem(x::Integer, y::Integer)
 
-Calculates `x%y`, checking for overflow errors where applicable.
+Calculate `x%y`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -297,7 +297,7 @@ checked_rem(x::T, y::T) where {T<:Integer} = rem(x, y) # Base.rem already checks
 """
     Base.checked_fld(x::Integer, y::Integer)
 
-Calculates `fld(x,y)`, checking for overflow errors where applicable.
+Calculate `fld(x,y)`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -306,7 +306,7 @@ checked_fld(x::T, y::T) where {T<:Integer} = fld(x, y) # Base.fld already checks
 """
     Base.checked_mod(x::Integer, y::Integer)
 
-Calculates `mod(x,y)`, checking for overflow errors where applicable.
+Calculate `mod(x,y)`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -315,7 +315,7 @@ checked_mod(x::T, y::T) where {T<:Integer} = mod(x, y) # Base.mod already checks
 """
     Base.checked_cld(x::Integer, y::Integer)
 
-Calculates `cld(x,y)`, checking for overflow errors where applicable.
+Calculate `cld(x,y)`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -324,7 +324,7 @@ checked_cld(x::T, y::T) where {T<:Integer} = cld(x, y) # Base.cld already checks
 """
     Base.checked_pow(x::Integer, y::Integer)
 
-Calculates `^(x,y)`, checking for overflow errors where applicable.
+Calculate `^(x,y)`, checking for overflow errors where applicable.
 
 The overflow protection may impose a perceptible performance penalty.
 """
@@ -337,7 +337,7 @@ checked_power_by_squaring(x::Bool, p::Integer) = Base.power_by_squaring(x, p)
 """
     Base.checked_length(r)
 
-Calculates `length(r)`, but may check for overflow errors where applicable when
+Calculate `length(r)`, but may check for overflow errors where applicable when
 the result doesn't fit into the integer type returned by `length(r)`.
 """
 checked_length(r) = length(r) # for most things, length doesn't error

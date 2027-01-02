@@ -811,7 +811,7 @@ similar(::Type{<:CodeUnits{T}}, dims::Dims) where {T} = similar(Array{T}, dims)
     codeunits(s::AbstractString)
 
 Obtain a vector-like object containing the code units of a string.
-Returns a `CodeUnits` wrapper by default, but `codeunits` may optionally be defined
+Return a `CodeUnits` wrapper by default, but `codeunits` may optionally be defined
 for new string types if necessary.
 
 # Examples

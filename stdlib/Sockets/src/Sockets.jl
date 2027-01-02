@@ -149,7 +149,7 @@ Base.fd(server::TCPServer) = Base._fd(server)
 """
     accept(server[, client])
 
-Accepts a connection on the given server and returns a connection to the client. An
+Accept a connection on the given server and return a connection to the client. An
 uninitialized client stream may be provided, in which case it will be used instead of
 creating a new stream.
 """
@@ -806,7 +806,7 @@ const localhost = ip"127.0.0.1"
 """
     listenany([host::IPAddr,] port_hint; backlog::Integer=BACKLOG_DEFAULT) -> (UInt16, TCPServer)
 
-Create a `TCPServer` on any port, using hint as a starting point. Returns a tuple of the
+Create a `TCPServer` on any port, using hint as a starting point. Return a tuple of the
 actual port that the server was created on and the server itself.
 The backlog argument defines the maximum length to which the queue of pending connections for sockfd may grow.
 """

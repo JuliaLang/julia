@@ -366,7 +366,7 @@ reducedim!(op, R::AbstractArray{RT}, A::AbstractArrayOrBroadcasted) where {RT} =
 """
     mapreduce(f, op, A::AbstractArray...; dims=:, [init])
 
-Evaluates to the same as `reduce(op, map(f, A...); dims=dims, init=init)`, but is generally
+Compute the same as `reduce(op, map(f, A...); dims=dims, init=init)`, but generally
 faster because the intermediate array is avoided.
 
 !!! compat "Julia 1.2"
@@ -1263,7 +1263,7 @@ end
 """
     findmin(A; dims) -> (minval, index)
 
-For an array input, returns the value and index of the minimum over the given dimensions.
+For an array input, return the value and index of the minimum over the given dimensions.
 `NaN` is treated as less than all other values except `missing`.
 
 # Examples
@@ -1286,7 +1286,7 @@ _findmin(A, dims::D) where {D} = _findmin(identity, A, dims)
 """
     findmin(f, A; dims) -> (f(x), index)
 
-For an array input, returns the value in the codomain and index of the corresponding value
+For an array input, return the value in the codomain and index of the corresponding value
 which minimize `f` over the given dimensions.
 
 # Examples
@@ -1353,7 +1353,7 @@ end
 """
     findmax(A; dims) -> (maxval, index)
 
-For an array input, returns the value and index of the maximum over the given dimensions.
+For an array input, return the value and index of the maximum over the given dimensions.
 `NaN` is treated as greater than all other values except `missing`.
 
 # Examples
@@ -1376,7 +1376,7 @@ _findmax(A, dims::D) where {D} = _findmax(identity, A, dims)
 """
     findmax(f, A; dims) -> (f(x), index)
 
-For an array input, returns the value in the codomain and index of the corresponding value
+For an array input, return the value in the codomain and index of the corresponding value
 which maximize `f` over the given dimensions.
 
 # Examples

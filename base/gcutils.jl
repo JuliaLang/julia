@@ -245,7 +245,7 @@ end
 """
     GC.safepoint()
 
-Inserts a point in the program where garbage collection may run.
+Insert a point in the program where garbage collection may run.
 
 Safepoints are fast and do not themselves trigger garbage collection.
 However, if another thread has requested the GC to run, reaching a safepoint will

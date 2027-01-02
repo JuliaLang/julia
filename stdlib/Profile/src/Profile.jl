@@ -229,7 +229,7 @@ const META_OFFSET_THREADID = 5
     print([io::IO = stdout,] [data::Vector = fetch()], [lidict::Union{LineInfoDict, LineInfoFlatDict} = getdict(data)]; kwargs...)
     print(path::String, [cols::Int = 1000], [data::Vector = fetch()], [lidict::Union{LineInfoDict, LineInfoFlatDict} = getdict(data)]; kwargs...)
 
-Prints profiling results to `io` (by default, `stdout`). If you do not
+Print profiling results to `io` (by default, `stdout`). If you do not
 supply a `data` vector, the internal buffer of accumulated backtraces
 will be used. Paths are clickable links in supported terminals and
 specialized for [`JULIA_EDITOR`](@ref) with line numbers, or just file
@@ -394,7 +394,7 @@ end
 """
     print([io::IO = stdout,] data::Vector, lidict::LineInfoDict; kwargs...)
 
-Prints profiling results to `io`. This variant is used to examine results exported by a
+Print profiling results to `io`. This variant is used to examine results exported by a
 previous call to [`retrieve`](@ref). Supply the vector `data` of backtraces and
 a dictionary `lidict` of line information.
 
@@ -522,7 +522,7 @@ end
 """
     retrieve(; kwargs...) -> data, lidict
 
-"Exports" profiling results in a portable format, returning the set of all backtraces
+"Export" profiling results in a portable format, returning the set of all backtraces
 (`data`) and a dictionary that maps the (session-specific) instruction pointers in `data` to
 `LineInfo` values that store the file name, function name, and line number. This function
 allows you to save profiling results for future analysis.
@@ -571,7 +571,7 @@ end
 """
     flatten(btdata::Vector, lidict::LineInfoDict) -> (newdata::Vector{UInt64}, newdict::LineInfoFlatDict)
 
-Produces "flattened" backtrace data. Individual instruction pointers
+Produce "flattened" backtrace data. Individual instruction pointers
 sometimes correspond to a multi-frame backtrace due to inlining; in
 such cases, this function inserts fake instruction pointers for the
 inlined calls, and returns a dictionary that is a 1-to-1 mapping
@@ -715,7 +715,7 @@ callers(func::Function; kwargs...) = callers(string(func), retrieve()...; kwargs
 """
     clear_malloc_data()
 
-Clears any stored memory allocation data when running julia with `--track-allocation`.
+Clear any stored memory allocation data when running julia with `--track-allocation`.
 Execute the command(s) you want to test (to force JIT-compilation), then call
 [`clear_malloc_data`](@ref). Then execute your command(s) again, quit
 Julia, and examine the resulting `*.mem` files.

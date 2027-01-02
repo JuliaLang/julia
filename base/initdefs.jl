@@ -42,7 +42,7 @@ const _foreground_task = Lockable(Ref{Union{Task, Nothing}}(nothing))
     Base.foreground_task() -> Union{Task, Nothing}
 
 Return the task currently designated as the "foreground" task — typically the task
-that owns interactive stdin (e.g. a REPL command-execution task). Returns `nothing`
+that owns interactive stdin (e.g. a REPL command-execution task). Return `nothing`
 if no task has been registered as foreground.
 """
 foreground_task() = lock(getindex, _foreground_task)

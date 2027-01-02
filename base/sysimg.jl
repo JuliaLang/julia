@@ -17,7 +17,7 @@ ccall(:jl_init_restored_module, Cvoid, (Any,), Base)
 Evaluate the contents of the input source file in the global scope of the containing module.
 Every `Module` (except those defined with `baremodule`) has a private 1-argument definition
 of `include`, which evaluates the file in that module, for use inside that module.
-Returns the result of the last evaluated expression of the input file. During including,
+Return the result of the last evaluated expression of the input file. During including,
 a task-local include path is set to the directory containing the file. Nested calls to
 `include` will search relative to that path. This function is typically used to load source
 interactively, or to combine files in packages that are broken into multiple source files.

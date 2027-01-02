@@ -187,7 +187,7 @@ head(t::Token) = t.head
 """
     tokenize(text; operators_as_identifiers=true)
 
-Returns the tokenized UTF-8 encoded `text` as a vector of `Token`s. The
+Return the tokenized UTF-8 encoded `text` as a vector of `Token`s. The
 text for the token can be retrieved by using `untokenize()`. The full text can be
 reconstructed with, for example, `join(untokenize.(tokenize(text), text))`.
 

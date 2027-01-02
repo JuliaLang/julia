@@ -2152,7 +2152,7 @@ with `===`, also when the `CodeInstance` was loaded from a package image, so a r
 only found there again if the caller can reconstruct an `===` owner, e.g. an immutable
 value with immutable contents. The `CodeInstance` is only valid for the seeded
 arguments. `result` must be fresh, and not for the method's `unspecialized` instance,
-whose code the runtime may call without checking its owner. Returns `nothing` if
+whose code the runtime may call without checking its owner. Return `nothing` if
 inference failed.
 
 As inference reserves a root by the identity of its owner, callers that infer the same

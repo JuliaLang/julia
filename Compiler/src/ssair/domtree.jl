@@ -443,7 +443,7 @@ function SNCA!(domtree::GenericDomTree{IsPostDom}, blocks::Vector{BasicBlock}, m
 end
 
 """
-Matches the snca_compress algorithm in Figure 2.8 of [LG05], with the
+Implement the snca_compress algorithm in Figure 2.8 of [LG05], with the
 modification suggested in the paper to use `last_linked` to determine whether
 an ancestor has been processed rather than storing `0` in the ancestor array.
 """
@@ -648,7 +648,7 @@ struct DominatedBlocks
     worklist::Vector{BBNumber}
 end
 
-"Returns an iterator that walks through all blocks dominated by the basic block at index `root`"
+"Return an iterator that walks through all blocks dominated by the basic block at index `root`"
 function dominated(domtree::DomTree, root::BBNumber)
     doms = DominatedBlocks(domtree, Vector{BBNumber}())
     push!(doms.worklist, root)

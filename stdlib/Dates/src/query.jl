@@ -234,7 +234,7 @@ const THIRTYONE = BitSet([1, 2, 3, 8, 9, 10, 15, 16, 17, 22, 23, 24, 29, 30, 31]
     daysofweekinmonth(dt::TimeType)::Int
 
 For the day of week of `dt`, return the total number of that day of the week in `dt`'s
-month. Returns 4 or 5. Useful in temporal expressions for specifying the last day of a week
+month. Return 4 or 5. Useful in temporal expressions for specifying the last day of a week
 in a month by including `dayofweekofmonth(dt) == daysofweekinmonth(dt)` in the adjuster
 function.
 

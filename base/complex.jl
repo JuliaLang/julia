@@ -633,7 +633,7 @@ end
 
 Compute the phase angle in radians of a complex number `z`.
 
-Returns a number `-pi ≤ angle(z) ≤ pi`, and is thus discontinuous
+The result is a number `-pi ≤ angle(z) ≤ pi`, and is thus discontinuous
 along the negative real axis.
 
 See also [`atan`](@ref), [`cis`](@ref), [`rad2deg`](@ref).

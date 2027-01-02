@@ -154,7 +154,7 @@ graphemes(s::AbstractString) = Base.Unicode.GraphemeIterator{typeof(s)}(s)
 """
     graphemes(s::AbstractString, m:n)::SubString
 
-Returns a [`SubString`](@ref) of `s` consisting of the `m`-th
+Return a [`SubString`](@ref) of `s` consisting of the `m`-th
 through `n`-th graphemes of the string `s`, where the second
 argument `m:n` is an integer-valued [`AbstractUnitRange`](@ref).
 

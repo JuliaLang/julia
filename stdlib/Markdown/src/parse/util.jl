@@ -3,7 +3,7 @@
 const whitespace = " \t\r"
 
 """
-Skip any leading whitespace. Returns io.
+Skip any leading whitespace. Return io.
 If `newlines=true` then also skip line ends.
 """
 function skipwhitespace(io::IO; newlines::Bool = true)
@@ -16,7 +16,7 @@ function skipwhitespace(io::IO; newlines::Bool = true)
 end
 
 """
-Skip any leading blank lines. Returns the number skipped.
+Skip any leading blank lines. Return the number skipped.
 """
 function skipblank(io::IO)
     start = position(io)
@@ -128,8 +128,8 @@ function startswith(stream::IO, r::Regex; kws...)
 end
 
 """
-Executes the block of code, and if the return value is `nothing` or `false`,
-returns the stream to its initial position.
+Execute the block of code, and if the return value is `nothing` or `false`,
+return the stream to its initial position.
 """
 function withstream(f, stream)
     pos = position(stream)
@@ -139,7 +139,7 @@ function withstream(f, stream)
 end
 
 """
-Consume the standard allowed markdown indent of `n` spaces (default three). Returns false if there are more than `n` present.
+Consume the standard allowed markdown indent of `n` spaces (default three). Return false if there are more than `n` present.
 """
 function eatindent(io::IO, n::Int = 3)
     withstream(io) do
@@ -179,7 +179,7 @@ end
 """
 Read the stream until startswith(stream, delim)
 The delimiter is consumed but not included.
-Returns nothing and resets the stream if delim is
+Return nothing and reset the stream if delim is
 not found.
 """
 function readuntil(stream::IO, delimiter; newlines::Bool = false, match = nothing)

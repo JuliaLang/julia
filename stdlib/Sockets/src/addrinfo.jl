@@ -50,8 +50,8 @@ end
 """
     getalladdrinfo(host::AbstractString) -> Vector{IPAddr}
 
-Gets all of the IP addresses of the `host`.
-Uses the operating system's underlying `getaddrinfo` implementation, which may do a DNS lookup.
+Get all of the IP addresses of the `host`. This uses the operating system's underlying
+`getaddrinfo` implementation, which may do a DNS lookup.
 
 # Examples
 ```julia-repl
@@ -109,8 +109,8 @@ _wait_dns_req(req::Ptr{Cvoid}, tok::Base.MaybeToken) =
 """
     getaddrinfo(host::AbstractString, IPAddr) -> IPAddr
 
-Gets the first IP address of the `host` of the specified `IPAddr` type.
-Uses the operating system's underlying getaddrinfo implementation, which may do
+Get the first IP address of the `host` of the specified `IPAddr` type.
+This uses the operating system's underlying getaddrinfo implementation, which may do
 a DNS lookup.
 
 # Examples
@@ -137,8 +137,8 @@ getaddrinfo(host::AbstractString, T::Type{<:IPAddr}; cancel::Base.CancelTokenArg
 """
     getaddrinfo(host::AbstractString) -> IPAddr
 
-Gets the first available IP address of `host`, which may be either an `IPv4` or
-`IPv6` address. Uses the operating system's underlying getaddrinfo
+Get the first available IP address of `host`, which may be either an `IPv4` or
+`IPv6` address. This uses the operating system's underlying getaddrinfo
 implementation, which may do a DNS lookup.
 """
 function getaddrinfo(host::AbstractString; cancel::Base.CancelTokenArg=Base.DEFAULT_CANCEL)
@@ -164,7 +164,7 @@ end
 """
     getnameinfo(host::IPAddr) -> String
 
-Performs a reverse-lookup for IP address to return a hostname and service
+Perform a reverse-lookup for IP address to return a hostname and service
 using the operating system's underlying `getnameinfo` implementation.
 
 # Examples
@@ -311,7 +311,7 @@ end
 """
     islinklocaladdr(addr::IPAddr)
 
-Tests if an IP address is a link-local address. Link-local addresses
+Test if an IP address is a link-local address. Link-local addresses
 are not guaranteed to be unique beyond their network segment,
 therefore routers do not forward them. Link-local addresses are from
 the address blocks `169.254.0.0/16` or `fe80::/10`.
