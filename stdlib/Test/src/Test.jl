@@ -1058,6 +1058,10 @@ end
 const MACROEXPAND_LIKE = Symbol.(("@macroexpand", "@macroexpand1", "macroexpand"))
 
 function isequalexception(@nospecialize(a), @nospecialize(b))
+    if isprimitivetype(typeof(b)) || isa(b, Union{Symbol,Module,Core.SimpleVector})
+        # The contents of these values are not in fields
+        return isequal(a, b)
+    end
     for fld in 1:nfields(b)
         if !isequal(getfield(a, fld), getfield(b, fld))
             return false
@@ -1150,6 +1154,9 @@ function check_exception_match(result::ExecutionResult, @nospecialize(orig_expr)
         # Retains the behaviour from pre-v1.11 when `UndefVarError` didn't have `scope`.
         if isa(extype_for_match, UndefVarError) && !isdefined(extype_for_match, :scope)
             success = exc isa UndefVarError && exc.var == extype_for_match.var
+        elseif isa(exc, String) && isa(extype_for_match, String)
+            # As for the message of an exception, the expected string may be a part of the thrown one
+            success = contains_warn(exc, extype_for_match)
         elseif isa(exc, typeof(extype_for_match))
             success = isequalexception(exc, extype_for_match)
         else
