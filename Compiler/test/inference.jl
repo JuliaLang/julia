@@ -8383,6 +8383,39 @@ end
     end
 end |> only === Float64
 
+# If a recursive call is found to throw only after something else has made the exception type of
+# the handler `Any`, the handler still has to see what the variables hold at the call
+function recursive_throw_in_try(n::Int)
+    b = "x"
+    try
+        b = n > 0 ? recursive_throw_in_try(n - 1) : 1
+        Base.inferencebarrier(identity)(n)
+    catch
+        throw(b)
+    end
+    error("end")
+end
+@test try; recursive_throw_in_try(1); catch err; err; end == "x"
+# The same if the call is found to throw while it still waits for its other target `(::Int, ::String, ...)`
+struct ThrowInTryArg; x::Union{Int,String}; first::Bool; end
+@noinline throw_in_try_callee(n::Int, ::Int, s) = (n > 0 && pending_throw_in_try(n - 1, s); 1)
+@noinline throw_in_try_callee(n::Int, ::String, s) = 1
+function pending_throw_in_try(n::Int, s::ThrowInTryArg)
+    getfield(s, :first) && throw_in_try_callee(n, 1, s)
+    n === 0 && throw("zero")
+    b = 2
+    try
+        Core.compilerbarrier(:type, identity)(n)
+        b = "x"
+        throw_in_try_callee(n, getfield(s, :x), s)
+        b = 3
+    catch
+        return b
+    end
+    return 0
+end
+@test pending_throw_in_try(1, ThrowInTryArg(1, false)) == "x"
+
 # exception type from GotoIfNot
 @test Base.infer_exception_type(c::Bool -> c ? 1 : 2) == Union{}
 @test Base.infer_exception_type(c::Missing -> c ? 1 : 2) == TypeError

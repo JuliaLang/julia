@@ -4831,9 +4831,10 @@ function update_exc_bestguess!(interp::AbstractInterpreter, @nospecialize(exct),
             frame.exc_bestguess = tmerge(𝕃ₚ, frame.exc_bestguess, exct)
             update_cycle_worklists!(frame) do caller::InferenceState, caller_pc::Int
                 caller_handler = gethandler(caller, caller_pc)
-                caller_exct = caller_handler === nothing ?
-                    caller.exc_bestguess : caller_handler.exct
-                return caller_exct !== Any
+                # As long as the call seemed not to throw, `propagate_to_error_handler!`
+                # was not called for it, so a handler still has to learn the state there,
+                # even if its exception type is already `Any`.
+                return caller_handler !== nothing || caller.exc_bestguess !== Any
             end
         end
     else
