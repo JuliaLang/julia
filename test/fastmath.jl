@@ -114,8 +114,17 @@ fm_fast_64_upd(x) = @fastmath (r=x; r+=eps64_2; r+=eps64_2)
             @test @fastmath(isfinite(x))
             @test !@fastmath(isinf(x))
             @test !@fastmath(isnan(x))
-            @test !@fastmath(issubnormal(x))
         end
+    end
+end
+
+@testset "issubnormal (#58392)" begin
+    # no fast-math flag allows ignoring subnormal numbers
+    for T in (Float16, Float32, Float64)
+        for x in (nextfloat(zero(T)), prevfloat(zero(T)), prevfloat(floatmin(T)))
+            @test @fastmath(issubnormal(x))
+        end
+        @test !@fastmath(issubnormal(floatmin(T)))
     end
 end
 
