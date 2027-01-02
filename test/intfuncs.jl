@@ -451,6 +451,26 @@ end
 
     # "result is beyond the range of type of the base"
     @test_throws OverflowError nextpow(Int8(3), 82)
+    @test_throws OverflowError nextpow(Int32(10), Int32(1000000001))
+    @test_throws OverflowError nextpow(Int64(7), Int64(7)^22 + 1)
+    for T in (Int8, UInt8, Int64, UInt64), a in T(3):T(20)
+        p = a # the greatest power of `a` in `T`
+        while p <= div(typemax(T), a)
+            p *= a
+        end
+        @test nextpow(a, p) === p
+        @test_throws OverflowError nextpow(a, p + one(T))
+        @test_throws OverflowError nextpow(a, typemax(T))
+    end
+
+    # "result is beyond the range of the type of the argument"
+    @test nextpow(2, Int8(64)) === Int8(64)
+    @test nextpow(2, 0x80) === 0x80
+    @test nextpow(2, big(2)^64 + 1) == big(2)^65
+    @test_throws OverflowError nextpow(2, Int8(65))
+    @test_throws OverflowError nextpow(2, 0x81)
+    @test_throws OverflowError nextpow(2, 2^(Sys.WORD_SIZE - 2) + 1)
+    @test_throws OverflowError nextpow(2, typemax(UInt))
 end
 
 @testset "ndigits/ndigits0z" begin

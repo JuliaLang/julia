@@ -659,7 +659,11 @@ function nextpow(a::Real, x::Real)
     # Special case fast path for x::Integer, a == 2.
     # This is a very common case. Constant prop will make sure that a call site
     # specified as `nextpow(2, x)` will get this special case inlined.
-    a == 2 && isa(x, Integer) && return _nextpow2(x)
+    if a == 2 && isa(x, Integer)
+        p = _nextpow2(x)
+        p >= x || throw(OverflowError("result is beyond the range of the type of the argument"))
+        return p
+    end
     a <= 1 && throw(DomainError(a, "`a` must be greater than 1."))
     x <= 1 && return one(a)
     n = ceil(Integer,log(a, x))
@@ -669,12 +673,16 @@ function nextpow(a::Real, x::Real)
         throw(DomainError(x,"argument is beyond the range of type of the base"))
     p >= x && return p
     wp = a^n
-    wp > p || throw(OverflowError("result is beyond the range of type of the base"))
+    _is_next_pow(a, p, wp) || throw(OverflowError("result is beyond the range of type of the base"))
     wp >= x && return wp
     wwp = a^(n+1)
-    wwp > wp || throw(OverflowError("result is beyond the range of type of the base"))
+    _is_next_pow(a, wp, wwp) || throw(OverflowError("result is beyond the range of type of the base"))
     return wwp
 end
+
+# Whether `wp`, computed as `a * p`, is that number. An integer may have wrapped around, and
+# still be greater than `p`.
+_is_next_pow(a::Real, p::Real, wp::Real) = wp > p && (!isa(a, Integer) || div(wp, a) == p)
 
 """
     prevpow(a, x)
