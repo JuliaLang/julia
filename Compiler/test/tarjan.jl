@@ -55,6 +55,11 @@ function rand_cfg(V, E)
         reachable[dest] = true
     end
 
+    # Some of the blocks are catch blocks, which have a virtual predecessor
+    for bb = 4:3:V
+        isempty(bbs[bb].preds) || push!(bbs[bb].preds, 0)
+    end
+
     return CFG(bbs, zeros(Int, V + 1))
 end
 
@@ -79,6 +84,7 @@ function test_reachability(V, E; deletions = 2E ÷ 3, all_checks=false)
             # All predecessors of a reachable block should be reachable.
             if !bb_unreachable(reachability, i)
                 for pred in cfg.blocks[i].preds
+                    pred == 0 && continue
                     @test !bb_unreachable(reachability, pred)
                 end
             end
