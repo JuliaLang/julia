@@ -91,8 +91,8 @@ Should succeed for any non-malformed character, i.e. when
 invalid Unicode characters (such as unpaired surrogates)
 and overlong encodings.
 
-!!! compat "Julia 1.12"
-    Prior to Julia 1.12, `codepoint(c)` fails for overlong encodings (when
+!!! compat "Julia 1.14"
+    Prior to Julia 1.14, `codepoint(c)` fails for overlong encodings (when
     [`Base.isoverlong(c)`](@ref) is `true`), and `Base.decode_overlong(c)` was needed.
 """
 function codepoint end
@@ -198,8 +198,8 @@ When [`isoverlong(c)`](@ref) is `true`, `decode_overlong(c)` returns
 the Unicode codepoint value of `c`.   Deprecated in favor of
 `codepoint(c)`.
 
-!!! compat "Julia 1.12"
-    In Julia 1.12 or later, `decode_overlong(c)` simply calls
+!!! compat "Julia 1.14"
+    In Julia 1.14 or later, `decode_overlong(c)` simply calls
     `codepoint(c)`, which should now work for overlong encodings.
     `AbstractChar` implementations that support overlong encodings
     should implement `Base.decode_overlong` on older releases.
@@ -376,7 +376,7 @@ function show(io::IO, ::MIME"text/plain", c::T) where {T<:AbstractChar}
         print(io, ": ")
         if isoverlong(c)
             print(io, "[overlong] ")
-            u = decode_overlong(c) # backwards compat Julia < 1.12
+            u = decode_overlong(c) # backwards compat Julia < 1.14
             c = T(u)
         else
             u = codepoint(c)
