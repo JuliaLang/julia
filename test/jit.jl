@@ -262,6 +262,49 @@ end
     end
 end
 
+# Once the file can't grow any more, its free pages are scattered. A large value must still fit.
+@testset "object-cache large values in a full database" begin
+    mktempdir() do dir
+        # prints "disabled" if caching is unavailable here
+        function run_julia(capacity, script)
+            script = """
+                get(key) = ccall(:jl_objcache_kv_get, Any, (Cstring, Ptr{UInt8}, Csize_t), "full-test", key, sizeof(key))
+                put(key, value) = ccall(:jl_objcache_kv_put, Cint, (Cstring, Ptr{UInt8}, Csize_t, Ptr{UInt8}, Csize_t),
+                    "full-test", key, sizeof(key), value, sizeof(value))
+                # the writer works through its queue in order
+                stored(key) = (put(key, "x"); timedwait(() -> get(key) !== nothing, 60) === :ok)
+                function fill_with(keys)
+                    for i in keys
+                        put(string(i), rand(UInt8, rand(4_000:30_000)))
+                    end
+                    stored("filled \$keys") || error("not stored")
+                end
+                if ccall(:jl_objcache_kv_enabled, Cint, ()) == 0
+                    print("disabled")
+                    exit()
+                end
+                $script
+                """
+            return read(addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`, "JULIA_OBJCACHE" => "1",
+                "JULIA_OBJCACHE_PATH" => dir, "JULIA_OBJCACHE_CAPACITY" => string(capacity)), String)
+        end
+        if run_julia(8 << 20, "fill_with(1:450)") == "disabled"
+            @test_skip false
+            return
+        end
+        # The file can have twice the capacity, so the second session can't make it any larger.
+        size = filesize(joinpath(dir, "data.mdb"))
+        @test run_julia(size ÷ 2, """
+            fill_with(1001:1500)
+            sleep(1.1) # entries used in the same second are evicted in any order
+            large = rand(UInt8, 1_000_000)
+            put("large", large)
+            print(stored("after"), " ", get("large") == large)
+            """) == "true true"
+        @test filesize(joinpath(dir, "data.mdb")) <= size + 2^16
+    end
+end
+
 # The default database belongs to one target; an explicit path is used verbatim.
 @testset "object-cache per-target directory" begin
     mktempdir() do depot
