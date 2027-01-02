@@ -334,6 +334,36 @@ function serialize(s::AbstractSerializer, x::Symbol)
     nothing
 end
 
+# Append the byte offsets of the raw pointers in a value of the isbits type `T`, stored at `start`
+function pointer_offsets!(offsets::Vector{Int}, @nospecialize(T), start::Int)
+    if T <: Union{Ptr,Cstring,Cwstring}
+        push!(offsets, start)
+    else
+        for i in 1:fieldcount(T)
+            pointer_offsets!(offsets, fieldtype(T, i), start + Int(fieldoffset(T, i)))
+        end
+    end
+    return offsets
+end
+
+# Foldable, so that arrays without pointers don't have to pay for the check
+Base.@assume_effects :foldable function has_pointers(@nospecialize(T))
+    return !isempty(pointer_offsets!(Int[], T, 0))
+end
+
+# Replace the raw pointers in the elements of an array of an isbits type with `NULL`
+function null_pointers!(a)
+    offsets = pointer_offsets!(Int[], eltype(a), 0)
+    stride = Base.elsize(a)
+    GC.@preserve a begin
+        p = Ptr{UInt8}(pointer(a))
+        for i in 0:length(a)-1, offset in offsets
+            unsafe_store!(Ptr{Ptr{Cvoid}}(p + i * stride + offset), C_NULL)
+        end
+    end
+    return a
+end
+
 function serialize_array_data(s::IO, a)
     require_one_based_indexing(a)
     isempty(a) && return 0
@@ -350,6 +380,8 @@ function serialize_array_data(s::IO, a)
             end
         end
         write(s, UInt8((UInt8(last) << 7) | count))
+    elseif has_pointers(eltype(a))
+        write(s, null_pointers!(copy(a)))
     else
         write(s, a)
     end

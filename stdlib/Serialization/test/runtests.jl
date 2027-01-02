@@ -968,6 +968,37 @@ end
     @test isempty(serialize_roundtrip(Memory{Bool}(undef, 0)))
 end
 
+struct PtrBits
+    tag::UInt8
+    ptr::Ptr{Cvoid}
+    rest::Tuple{Int16, @NamedTuple{str::Cstring, n::Int}}
+end
+
+@testset "raw pointers in arrays of isbits types" begin
+    p = Ptr{Cvoid}(16) # never dereferenced
+    for (x, y) in Any[
+            p => C_NULL,
+            Ptr{Int}(p) => Ptr{Int}(C_NULL),
+            Cstring(p) => Cstring(C_NULL),
+            Cwstring(p) => Cwstring(C_NULL),
+            (p, 1, p) => (C_NULL, 1, C_NULL),
+            PtrBits(1, p, (2, (str=Cstring(p), n=3))) => PtrBits(1, C_NULL, (2, (str=Cstring(C_NULL), n=3)))]
+        T = typeof(x)
+        for a in Any[[x, y, x], [x y; y x; x x], fill(x), Memory{T}([x, y, x])]
+            b = serialize_roundtrip(a)
+            @test typeof(b) === typeof(a) && size(b) == size(a)
+            @test all(z -> z === y, b)
+            @test a[1] === x # the original is not changed
+        end
+        @test serialize_roundtrip(view([x, x, x], 2:3))[:] == [y, y]
+        @test serialize_roundtrip(T[]) == T[]
+    end
+
+    # other arrays are written without a copy
+    @test Serialization.has_pointers(PtrBits)
+    @test !Serialization.has_pointers(Tuple{UInt, Complex{Float64}, Char, Nothing})
+end
+
 @testset "Tuple types" begin
     @test serialize_roundtrip(Tuple) === Tuple
     for T in (Tuple{Int8,Int16,Int32,Rational{Int}}, Tuple{Int8,Int16,Int32,Int64,Rational{Int}},
