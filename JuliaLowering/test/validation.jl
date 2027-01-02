@@ -190,6 +190,19 @@ end
 @test !vst1_ok(Expr(:function, Expr(:call, Base.view, :A), Expr(:block)))
 @test !vst1_ok(Expr(:(=), Expr(:call, Base.view, :A, :idx), 2))
 
+@testset "unwrapped argument is only valid in `->`" for arg in [
+    :x
+    Expr(:(::), :Int)
+    Expr(:(=), :x, 1)
+    Expr(:kw, :x, 1)
+    Expr(:meta, :nospecialize, :x)
+    ]
+    for lhs in [arg, Expr(:where, arg, :T)]
+        @test vst1_ok(Expr(:->, lhs, Expr(:block)))
+        @test !vst1_ok(Expr(:function, lhs, Expr(:block)))
+    end
+end
+
 @testset "underscores that should probably not be valid" begin
     @test vst1_ok(:(Mod._))
     @test vst1_ok(:(function f(x::_); x; end))
