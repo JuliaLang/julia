@@ -296,19 +296,21 @@ function _at_eval_code(mc::MacroContext, mod_st::SyntaxTree, ex::SyntaxTree)
     val = remove_scope(@ast mc mc.macrocall ("eval_result"::identifier))
     q = _legacy_quote_to_syntax((@ast mc mc.macrocall [:quote ex]), 0, true)
     new_sc = SyntaxContext(base_layer(sc).mod, sc.edition)
-    @ast mc mc.macrocall [:block
-        [:local
-            [:(=)
-                val
-                [:call at_eval_hook::value
-                    mod_st
-                    [:call _eval_fill_context::value
-                        trim_provenance(q, true) new_sc::value]
-                ]
+    # n.b. `struct` flattens blocks and takes each identifier for a field, so this
+    # needs to be a `let`
+    @ast mc mc.macrocall [:let
+        [:(=)
+            val
+            [:call at_eval_hook::value
+                mod_st
+                [:call _eval_fill_context::value
+                    trim_provenance(q, true) new_sc::value]
             ]
         ]
-        [:var"latestworld-if-toplevel"]
-        val
+        [:block
+            [:var"latestworld-if-toplevel"]
+            val
+        ]
     ]
 end
 function Base.var"@eval"(__context__::MacroContext, ex::SyntaxTree)
