@@ -397,7 +397,10 @@ function exec_options(opts)
             load_julia_startup()
         catch
             invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
-            !(repl || is_interactive::Bool) && exit(1)
+            if !(repl || is_interactive::Bool)
+                wait_for_exiting_task()
+                exit(1)
+            end
         end
     end
 
@@ -443,6 +446,7 @@ function exec_options(opts)
         catch
             invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
             if !is_interactive::Bool
+                wait_for_exiting_task()
                 exit(1)
             end
         end
@@ -934,6 +938,7 @@ function _start()
             e isa IOError || rethrow()
         end
     end
+    wait_for_exiting_task()
     return ret
 end
 
