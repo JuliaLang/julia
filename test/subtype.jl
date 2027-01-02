@@ -4765,3 +4765,21 @@ end
 # `T` isn't 1 if there are no elements
 @test Tuple{Tuple{},Val{2}} <:
     typeintersect(Tuple{Tuple{Vararg{Val{1}}},Any}, Tuple{Tuple{Vararg{Val{T}}},Val{T}} where {N,T>:N})
+
+# `B` can't be replaced by its bound if `A` could become diagonal by that
+@test ((1, 'a'),) isa Tuple{Tuple{A,B} where {A,B<:A}}
+@test ((1, 'a'),) isa Tuple{Tuple{A,B} where {A,B<:Union{A,Int}}}
+@test ((1,), 'a') isa (Tuple{Tuple{B} where B<:A,A} where A)
+@test (1, 'a') isa (Vector{Union{Tuple{A,B} where B<:A,Int} where A}).parameters[1]
+let A = TypeVar(:A), B = TypeVar(:B, A) # the inner `A` is another variable
+    @test ((1, 'a', [[1]]),) isa Tuple{UnionAll(A, UnionAll(B, Tuple{A,B,UnionAll(A, Vector{Vector{A}})}))}
+end
+# but it's replaced if `A` can't become diagonal, or is concrete anyway
+@test Tuple{Tuple{B} where {A,B<:A}} === Tuple{Tuple{Any}}
+@test Tuple{Tuple{A,B} where {A<:Int,B<:A}} === Tuple{Tuple{Int,Int}}
+for T in (Tuple{Ref{A},B} where {A,B<:A}, Tuple{Ref{<:A},B} where {A,B<:A}, Tuple{A,Ref{<:B}} where {A,B<:A},
+          Tuple{A,B} where {A,B<:Ref{<:A}}, Tuple{Ref{A},B} where {A,B<:(Tuple{Q,Q} where Q)})
+    @test fieldtype(Tuple{T}, 1).body isa DataType
+end
+# as an invariant parameter, `A` can't become diagonal, either
+@test (Vector{Tuple{B} where B<:A} where A).body.parameters[1] isa DataType
