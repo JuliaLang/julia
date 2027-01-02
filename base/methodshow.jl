@@ -52,7 +52,9 @@ function method_argnames(m::Method)
     return argnames[1:m.nargs]
 end
 
-function arg_decl_parts(m::Method, html=false)
+# `callee` is the index of the argument that is called: 3 for a method of `Core.kwcall` that is
+# shown as `f(args...)` instead of `kwcall(kws, f, args...)`
+function arg_decl_parts(m::Method, html=false, callee::Int=1)
     tv = Any[]
     sig = m.sig
     while isa(sig, UnionAll)
@@ -67,11 +69,11 @@ function arg_decl_parts(m::Method, html=false)
             show_env = ImmutableDict(show_env, :unionall_env => t)
         end
         decls = Tuple{String,String}[argtype_decl(show_env, argnames[i], sig, i, m.nargs, m.isva)
-                    for i = 1:m.nargs]
-        decls[1] = ("", sprint(show_signature_function, unwrapva(sig.parameters[1]), false, decls[1][1], html,
+                    for i = callee:m.nargs]
+        decls[1] = ("", sprint(show_signature_function, unwrapva(sig.parameters[callee]), false, decls[1][1], html,
                                context = show_env))
     else
-        decls = Tuple{String,String}[("", "") for _ = 1:length(sig.parameters::SimpleVector)]
+        decls = Tuple{String,String}[("", "") for _ = callee:length(sig.parameters::SimpleVector)]
     end
     return tv, decls, file, line
 end
@@ -105,21 +107,30 @@ function kwarg_decl(m::Method, kwtype = nothing; world::UInt=get_world_counter()
             end
         end
         if kwli !== nothing
-            kwli = kwli::Method
-            slotnames = ccall(:jl_uncompress_argnames, Vector{Symbol}, (Any,), kwli.slot_syms)
-            kws = filter(x -> !(x === empty_sym || '#' in string(x)), slotnames[(kwli.nargs + 1):end])
-            # ensure the kwarg... is always printed last. The order of the arguments are not
-            # necessarily the same as defined in the function
-            i = findfirst(x -> endswith(string(x)::String, "..."), kws)
-            if i !== nothing
-                push!(kws, kws[i])
-                deleteat!(kws, i)
-            end
-            isempty(kws) && push!(kws,  :var"...")
-            return kws
+            return kwcall_kwarg_decl(kwli::Method)
         end
     end
     return Symbol[]
+end
+
+# Whether `sig` is the signature of a call `Core.kwcall(kws, f, args...)`, to which
+# `f(args...; kws...)` is lowered, or of a method for such calls
+is_kwcall_signature(@nospecialize(sig::Type)) =
+    sig <: Tuple{typeof(Core.kwcall), NamedTuple, Any, Vararg}
+
+# The names of the keyword arguments that `kwli`, a method of `Core.kwcall`, accepts
+function kwcall_kwarg_decl(kwli::Method)
+    slotnames = ccall(:jl_uncompress_argnames, Vector{Symbol}, (Any,), kwli.slot_syms)
+    kws = filter(x -> !(x === empty_sym || '#' in string(x)), slotnames[(kwli.nargs + 1):end])
+    # ensure the kwarg... is always printed last. The order of the arguments are not
+    # necessarily the same as defined in the function
+    i = findfirst(x -> endswith(string(x)::String, "..."), kws)
+    if i !== nothing
+        push!(kws, kws[i])
+        deleteat!(kws, i)
+    end
+    isempty(kws) && push!(kws,  :var"...")
+    return kws
 end
 
 function show_method_params(io::IO, tv)
@@ -241,10 +252,14 @@ show(io::IO, m::Method; kwargs...) = show_method(IOContext(io, :compact=>true), 
 
 show(io::IO, ::MIME"text/plain", m::Method; kwargs...) = show_method(io, m; kwargs...)
 
+# With `unwrap_kwcall`, a method of `Core.kwcall` is shown like the method with keyword arguments
+# that it belongs to: as `f(x; a)` instead of `kwcall(::NamedTuple, ::typeof(f), x)`.
 function show_method(io::IO, m::Method;
                      modulecolor = :light_black, digit_align_width = 1,
-                     print_signature_only::Bool = get(io, :print_method_signature_only, false)::Bool)
-    tv, decls, file, line = arg_decl_parts(m)
+                     print_signature_only::Bool = get(io, :print_method_signature_only, false)::Bool,
+                     unwrap_kwcall::Bool = false)
+    unwrap_kwcall = unwrap_kwcall && is_kwcall_signature(m.sig)
+    tv, decls, file, line = arg_decl_parts(m, false, unwrap_kwcall ? 3 : 1)
     if m.sig <: Tuple{Core.Builtin, Vararg}
         # Builtin
         print(io, m.name, "(...)")
@@ -263,7 +278,7 @@ function show_method(io::IO, m::Method;
             i < length(decls)-1 && print(io, ", ")
         end
 
-        kwargs = kwarg_decl(m)
+        kwargs = unwrap_kwcall ? kwcall_kwarg_decl(m) : kwarg_decl(m)
         if !isempty(kwargs)
             print(io, "; ")
             for kw in kwargs
