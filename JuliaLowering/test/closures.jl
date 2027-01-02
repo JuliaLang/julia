@@ -1593,6 +1593,25 @@ end
        Vector{Int}
 end
 
+@testset "variable assigned in `where` bound" begin
+    bound = "(T = Any; (() -> T = Int)(); T)"
+    for (def, result) in [
+            "f(x::S) where {S<:$bound} = S" => Int
+            "f(x::S, y=2) where {S<:$bound} = (S, y)" => (Int, 2)
+            "f(x::S; k::S=2) where {S<:$bound} = (S, k)" => (Int, 2)
+            "f(x::S) where {S<:(T = Any; T = Int; (() -> T)())} = S" => Int
+            "f(x::S, y::R=2) where {S<:Integer, R<:$bound} = S" => Int
+            "f(x::S, y::T=2) where {S<:(T = Int; T)} = (S, y)" => (Int, 2)
+            "f(x::S, y::(() -> T)()=2) where {S<:$bound} = (S, y)" => (Int, 2)
+        ], code in [
+            "$def; (f(1), applicable(f, \"\"))"
+            "let; $def; (f(1), applicable(f, \"\")); end"
+            "function g(); $def; (f(1), applicable(f, \"\")); end; g()"
+        ]
+        @test JuliaLowering.include_string(Module(), code) == (result, false)
+    end
+end
+
 @testset "(AI) regression tests: inner function gets its value after method def" begin
     ex_local_alias = :(let
         A{T} = Vector{T}

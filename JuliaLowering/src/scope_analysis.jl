@@ -496,6 +496,8 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
         newscope = enter_scope!(ctx, ex)
         mname = _resolve_scopes(ctx, ex[1], scope)
         tvs = SyntaxList()
+        # These come first because the typevar bounds may use them
+        add_local_decls!(ctx, tvs, ex, newscope)
         for tv in children(ex[2]) # hack. flisp: replace-vars
             rhs = _resolve_scopes(ctx, tv[2], newscope)
             if head(tv[1]) === :placeholder
@@ -509,11 +511,9 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                 push!(tvs, @ast ctx tv [:(=) binding_ex(ctx, bid) rhs])
             end
         end
-        stmts = SyntaxList()
-        add_local_decls!(ctx, stmts, ex, newscope)
-        push!(stmts, _resolve_scopes(ctx, ex[3], newscope))
+        body = _resolve_scopes(ctx, ex[3], newscope)
         pop!(ctx.scope_stack)
-        @ast ctx ex [:method_defs mname [:block tvs...] [:block stmts...]]
+        @ast ctx ex [:method_defs mname [:block tvs...] [:block body]]
     elseif k == :islocal
         e1 = ex[1]
         islocal = head(e1) == :identifier &&
