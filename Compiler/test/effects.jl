@@ -1963,6 +1963,50 @@ end
     return res
 end |> Compiler.is_terminates
 
+# in such a block, a jump has no value that is used, but it must not be removed
+assumed_branch(x::Int, y::Int) = Base.@assume_effects :total x > 0 ? y : -y
+function assumed_loop(n::Int)
+    return Base.@assume_effects :total begin
+        s = 0
+        while n > 0
+            n -= 1
+            s += n
+        end
+        s
+    end
+end
+function assumed_try(x::String)
+    return Base.@assume_effects :foldable begin
+        try
+            parse(Int, x)
+        catch
+            0
+        end
+    end
+end
+for (f, tt) in ((assumed_branch, (Int, Int)), (assumed_loop, (Int,)))
+    @test count(@nospecialize(x) -> x isa Core.GotoIfNot, code_typed1(f, tt).code) == 1
+end
+let code = code_typed1(assumed_try, (String,)).code
+    @test count(@nospecialize(x) -> x isa Core.EnterNode, code) == 1
+    @test any(@nospecialize(x) -> isexpr(x, :leave), code)
+end
+@test assumed_branch(1, 5) == 5
+@test assumed_branch(-1, 5) == -5
+@test assumed_loop(10) == 45
+@test assumed_try("5") == 5
+@test assumed_try("a") == 0
+
+# nor what must stay together with another statement of the block
+let code = code_typed1((Vector{Int},)) do x
+        Base.@assume_effects :total GC.@preserve x unsafe_load(pointer(x))
+    end.code
+    @test any(@nospecialize(x) -> isexpr(x, :gc_preserve_begin), code)
+    @test any(@nospecialize(x) -> isexpr(x, :gc_preserve_end), code)
+end
+@test any(@nospecialize(x) -> isexpr(x, :pop_exception), code_typed1(assumed_try, (String,)).code)
+@test fetch(@async (assumed_try(Base.inferencebarrier("a")::String), length(current_exceptions()))) == (0, 0)
+
 # https://github.com/JuliaLang/julia/issues/52531
 const a52531 = Core.Ref(1)
 @eval getref52531() = $(QuoteNode(a52531)).x

@@ -4179,7 +4179,9 @@ end
 function override_effects(effects::Effects, override::EffectsOverride)
     return Effects(effects;
         consistent = override.consistent ? ALWAYS_TRUE : effects.consistent,
-        effect_free = override.effect_free ? ALWAYS_TRUE : effects.effect_free,
+        # `EFFECT_FREE_GLOBALLY` is as good for the caller, but such a statement must not be removed
+        effect_free = override.effect_free && effects.effect_free !== EFFECT_FREE_GLOBALLY ?
+            ALWAYS_TRUE : effects.effect_free,
         nothrow = override.nothrow ? true : effects.nothrow,
         terminates = override.terminates_globally ? true : effects.terminates,
         notaskstate = override.notaskstate ? true : effects.notaskstate,
