@@ -305,6 +305,19 @@ end
             @test occursin(r"99999 virtual cores; \d+ effective\)", read(setenv(
                 `$exename -e 'using InteractiveUtils; versioninfo()'`,
                 [home, "JULIA_CPU_THREADS=99999"]), String))
+
+            # the system may not provide any information about the CPUs (#41768)
+            code = """
+                using InteractiveUtils
+                @eval Sys cpu_info() = Base.uv_error("uv_cpu_info", Base.UV_EACCES)
+                versioninfo()
+                versioninfo(verbose=true)
+                @eval Sys cpu_info() = CPUinfo[]
+                versioninfo()
+                """
+            ver = read(`$exename -e $code`, String)
+            @test count(r"^  CPU: \d+ × \S+$"m, ver) == 3
+            @test count(r"^Threads: "m, ver) == 3
         end
     end
 end
