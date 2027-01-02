@@ -128,7 +128,7 @@ let s = "hello"
     @test rest(s, st) == rest(rest(s,4),st)
 end
 
-@test_throws MethodError collect(rest(countfrom(1), 5))
+@test_throws ArgumentError collect(rest(countfrom(1), 5))
 
 # countfrom
 # ---------
@@ -762,6 +762,21 @@ end
 
 @testset "collect finite iterators issue #12009" begin
     @test (@inferred eltype(collect(enumerate(Iterators.Filter(x -> x>0, randn(10)))))) == Tuple{Int, Float64}
+end
+
+@testset "collect infinite iterators, issue #46173" begin
+    err = ArgumentError("cannot collect an infinite iterator")
+    @test_throws err collect(zip())
+    @test_throws err collect(Int, countfrom(1))
+    # unknown eltype
+    @test_throws err collect(enumerate(x for x in countfrom(1)))
+    # comprehensions
+    @test_throws err [x^2 for x in countfrom(1)]
+    @test_throws err [x + y for x in 1:2, y in countfrom(1)]
+    @test_throws err Int[x^2 for x in countfrom(1)]
+    # inference still knows the type of a comprehension if the size of the iterator is unknown
+    @test Base.infer_return_type(itr -> Int[x for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) == Vector{Int}
+    @test Base.infer_return_type(itr -> [string(x) for x in itr], (Base.Generator{<:Base.Generator{Set{Int}}},)) <: Vector
 end
 
 @testset "product iterator infinite loop" begin
