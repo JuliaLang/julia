@@ -307,7 +307,7 @@ macro test_logs(exs...)
                         testres = Error(:test_error, $orig_expr, e, Base.current_exceptions(), $sourceloc)
                     end
                 end
-                Test.record(Test.get_testset(), testres)
+                Test.do_record(testres)
                 value
             end
         end

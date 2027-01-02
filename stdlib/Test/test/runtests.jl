@@ -1426,6 +1426,40 @@ end
     @test count(contains(runtests), lines) == 0 # @testset (stop at the innermost testset)
 end
 
+@testset "backtraces for errors without an exception (issue #21392)" begin
+    # unexpected passes and non-Boolean results, each in a function that the testset calls
+    tests = ["@test true broken=true",
+             "@test_broken true",
+             "@test_throws ErrorException error() broken=true",
+             "@test_warn \"w\" print(stderr, \"w\") broken=true",
+             "@test_nowarn nothing broken=true",
+             "@test_logs (:info, \"i\") broken=true @info(\"i\")",
+             "@test 1",
+             "@test_broken 1"]
+    n = length(tests)
+    f = tempname()
+    open(f, "w") do io
+        println(io, "using Test")
+        foreach(i -> println(io, "f$i() = ", tests[i]), 1:n)
+        println(io, "@testset \"T\" begin")
+        foreach(i -> println(io, "f$i()"), 1:n)
+        println(io, "end")
+    end
+    # Disable homedir contraction in stack traces so paths match tempname() output
+    msg = withenv("JULIA_STACKTRACE_CONTRACT_HOMEDIR" => "0") do
+        read(pipeline(ignorestatus(`$(Base.julia_cmd()) --startup-file=no --color=no $f`), stderr=devnull), String)
+    end
+    rm(f; force=true)
+    reports = split(msg, "T: Error During Test at ")[2:end]
+    @test length(reports) == n
+    @testset "$(tests[i])" for i in eachindex(tests, reports)
+        @test startswith(reports[i], "$f:$(1 + i)\n")
+        trace = last(split(reports[i], "Stacktrace:"))
+        @test contains(trace, Regex("\\Q$f:$(n + 2 + i)\\E(?!\\d)")) # the call in the testset
+        @test !contains(trace, r"\b(record|do_\w+)\(") # internal functions of Test
+    end
+end
+
 let io = IOBuffer()
     exc = Test.TestSetException(1,2,3,4,Vector{Union{Test.Error, Test.Fail}}())
     Base.showerror(io, exc, backtrace())
