@@ -5391,8 +5391,9 @@ f_apply_cglobal(args...) = Core.Intrinsics.cglobal(args...)
 @test only(Base.return_types(f_apply_cglobal, Tuple{Any, Type{Int}, Type{Int}, Vararg{Type{Int}}})) == Union{}
 
 # issue #37532
-@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int}}, Int])
-@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{T}} where T, Ptr])
+@test Compiler.intrinsic_nothrow(Core.bitcast, Any[Core.TypeEgal{Ptr{Int}}, Int])
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int}}, Int])
+@test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{T}} where T, Ptr])
 @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr}, Ptr])
 f37532(T, x) = (Core.bitcast(Ptr{T}, x); x)
 @test Base.return_types(f37532, Tuple{Any, Int}) == Any[Int]
@@ -9666,5 +9667,17 @@ function cycle_try3(x, n)
     end
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
+
+@testset "modifyfield!/replacefield! on Type{T}" begin
+    @test Base.infer_return_type((T::Type{Int},) -> Core.replacefield!(T, :types, nothing, Core.svec(), :sequentially_consistent), (Type{Int},)) !== Union{}
+    @test Base.infer_return_type((T::Type{Int},) -> Core.modifyfield!(T, :types, (_, v) -> v, Core.svec(), :sequentially_consistent), (Type{Int},)) !== Union{}
+end
+
+@testset "typeegal_apply_type_tfunc with TypeofBottom" begin
+    f_typeegal_isa(@nospecialize(T)) = Core.TypeEgal{T} isa DataType
+    @test Base.infer_return_type(f_typeegal_isa, (Type,)) === Bool
+    @test !any(s -> s === ReturnNode(false), only(code_typed(f_typeegal_isa, (Type,)))[1].code)
+    @test Base.infer_return_type(T -> Core.TypeEgal{T}, (Type,)) == Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}
+end
 
 end # module inference

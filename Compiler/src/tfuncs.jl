@@ -1168,8 +1168,8 @@ end
         s = s0 = typeof(type_parameter(s)) # the only instance is the parameter
     end
     if isa(s, DataType)
-        # Can't say anything about abstract types
-        isabstracttype(s) && return false
+        # Can't say anything about abstract types or Module bindings
+        (isabstracttype(s) || s === Module) && return false
         # If all fields are always initialized, and bounds check is disabled,
         # we can assume we don't throw
         if !boundscheck && s.name.n_uninitialized == 0
@@ -1510,10 +1510,7 @@ end
 @nospecs function modifyfield!_tfunc(𝕃::AbstractLattice, o, f, op, v, order=Symbol)
     # the stored value is `op(o.f, v)`, so check only that `o.f` is writable at all
     setfield!_tfunc(𝕃, o, f, Any) === Bottom && return Bottom
-    o′ = widenconst(o)
-    exact = isconcretetype(o′)
-    egal = isa(o, Const) || exact
-    T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
+    T = fieldtype_tfunc(𝕃, typeof_tfunc(𝕃, o), f)
     T === Bottom && return Bottom
     PT = Const(Pair)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T]), true)[1]
@@ -1523,10 +1520,7 @@ end
     # non-writable field or a `v` that cannot be stored always throws (even when the
     # comparison would have failed)
     setfield!_tfunc(𝕃, o, f, v) === Bottom && return Bottom
-    o′ = widenconst(o)
-    exact = isconcretetype(o′)
-    egal = isa(o, Const) || exact
-    T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
+    T = fieldtype_tfunc(𝕃, typeof_tfunc(𝕃, o), f)
     T === Bottom && return Bottom
     PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]
@@ -1945,11 +1939,16 @@ end
 
 function typeegal_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
     length(argtypes) == 2 || return Bottom
-    ai = widenslotwrapper(argtypes[2])
+    ai = maybe_singleton_const(widenslotwrapper(argtypes[2]))
     if isa(ai, Const)
         v = ai.val
         isa(v, Type) || return Bottom
         return Const(Core.apply_type(Core.TypeEgal, v))
+    end
+    wai = widenconst(ai)
+    hasintersect(wai, Type) || return Bottom
+    if hasintersect(wai, Core.TypeofBottom)
+        return Union{Core.TypeEgal, Core.TypeEgal{Core.TypeofBottom}}
     end
     return Core.TypeEgal
 end
@@ -2769,20 +2768,25 @@ end
 end
 
 function memorynew_nothrow(argtypes::Vector{Any})
+    length(argtypes) == 2 || return false
     if !(argtypes[1] isa Const && argtypes[2] isa Const)
         return false
     end
     MemT = argtypes[1].val
-    if !(isconcretetype(MemT) && MemT <: GenericMemory)
+    if !(isconcretetype(MemT) && MemT <: GenericMemory && isdefined(MemT, :instance))
         return false
     end
     len = argtypes[2].val
-    if !(len isa Int && 0 <= len < typemax(Int))
+    if !(len isa Int && 0 <= len < typemax(Int) - 1)
         return false
     end
     elsz = datatype_layoutsize(MemT)
-    overflows = checked_smul_int(len, elsz)[2]
-    return !overflows
+    nbytes, overflows = checked_smul_int(len, elsz)
+    if datatype_arrayelem(MemT) == 2
+        nbytes, ovf2 = checked_sadd_int(nbytes, len)
+        overflows |= ovf2
+    end
+    return !overflows && nbytes < typemax(Int) - 1
 end
 
 # Query whether the given builtin is guaranteed not to throw given the `argtypes`.
@@ -3152,6 +3156,7 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     end
     bcheck = getfield_boundscheck(argtypes)
     nothrow = getfield_nothrow(𝕃, argtypes, bcheck)
+    ismod = hasintersect(widenconst_split(obj), Module)
     if is_relocatable_ptr_field(argtypes[1], argtypes[2])
         if !ismutabletype(widenconst_split(obj)) || is_mutation_free_argtype(obj)
             # access to immutable / mutation-free types is not modelled by `inaccessiblememonly`
@@ -3160,6 +3165,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
         else
             consistent = CONSISTENT_IF_INACCESSIBLEMEMONLY
         end
+    elseif ismod
+        consistent = ALWAYS_FALSE
     elseif is_immutable_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # :consistent if the argtype is immutable or the field is const
         consistent = ALWAYS_TRUE
@@ -3181,7 +3188,7 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     else
         noub = ALWAYS_TRUE
     end
-    if hasintersect(widenconst_split(obj), Module)
+    if ismod
         # Modeled more precisely in abstract_eval_getglobal
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_relocatable_ptr_field(argtypes[1], argtypes[2])
@@ -3620,7 +3627,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         arg2 = argtypes[2]
         warg1 = widenconst(arg1)
         warg2 = widenconst(arg2)
-        if !(warg1 === warg2 && isprimitivetype(warg1))
+        if !(isconcretetype(warg1) && warg1 === warg2 && isprimitivetype(warg1))
             return Union{TypeError, DivideError}
         end
         if !div_nothrow(f, arg1, arg2)
@@ -3656,7 +3663,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
     if f === Intrinsics.bitcast
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
         xty = widenconst(argtypes[2])
-        if !isconcrete
+        if !isconcrete || !(argtypes[1] ⊑ DataType)
             return Union{ErrorException, TypeError}
         end
         if !(isprimitivetype(ty) && isprimitivetype(xty))
@@ -3676,7 +3683,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
         # If !isconcrete, `ty` may be Union{} at runtime even if we have
         # isprimitivetype(ty).
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !isconcrete
+        if !isconcrete || !(argtypes[1] ⊑ DataType)
             return Union{ErrorException, TypeError}
         end
         xty = widenconst(argtypes[2])
@@ -3712,7 +3719,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
 
     if f === Intrinsics.have_fma
         ty, _, isconcrete, _ = instanceof_tfunc(argtypes[1], true)
-        if !(isconcrete && isprimitivetype(ty))
+        if !(isconcrete && argtypes[1] ⊑ DataType && isprimitivetype(ty))
             return TypeError
         end
         return Union{}
@@ -3754,7 +3761,7 @@ function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::V
 
     for i = 2:length(argtypes)
         argtype = widenconst(argtypes[i])
-        if isshift ? !isprimitivetype(argtype) : argtype !== argtype1
+        if isshift ? !isprimitivetype(argtype) : !(isconcretetype(argtype1) && argtype === argtype1)
             return ErrorException
         end
     end
