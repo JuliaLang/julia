@@ -3275,7 +3275,8 @@ function abstract_call_opaque_closure(interp::AbstractInterpreter, closure::Part
         if needs_typecheck
             rt = tmeet(typeinf_lattice(interp), rt, rty)
             effects = Effects(effects; nothrow=false)
-            exct = exct ⊔ TypeError
+            # The number of arguments may be wrong too, unless the signature is covered.
+            exct = exct ⊔ (match.fully_covers ? TypeError : Union{MethodError,TypeError})
         end
         info = OpaqueClosureCallInfo(edge, match, call_result, result.needs_mi_edge, needs_typecheck)
         return CallMeta(rt, exct, effects, info)

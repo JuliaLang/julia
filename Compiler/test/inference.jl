@@ -8854,6 +8854,22 @@ oc_exct_2() = Base.Experimental.@opaque Tuple{Number}->Number (x) -> '1'
 @test Base.infer_exception_type((Int,)) do x
     oc_exct_2()(x)
 end == TypeError
+# a splat may also have the wrong number of arguments, which is a `MethodError`
+oc_exct_3() = Base.Experimental.@opaque (x::Int) -> x
+@test Base.infer_exception_type((Tuple{Vararg{Int}},)) do xs
+    oc_exct_3()(xs...)
+end == Union{MethodError,TypeError}
+function oc_exct_3_catch(xs)
+    try
+        return oc_exct_3()(xs...)
+    catch e
+        return e isa MethodError ? :MethodError : e isa TypeError ? :TypeError : :other
+    end
+end
+@test oc_exct_3_catch([1]) === 1
+@test oc_exct_3_catch(Int[]) === :MethodError
+@test oc_exct_3_catch([1, 2]) === :MethodError
+@test oc_exct_3_catch(Any["a"]) === :TypeError
 
 # nothrow modeling for `invoke` calls
 f_invoke_nothrow(::Number) = :number
