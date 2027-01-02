@@ -180,6 +180,50 @@ end
     @test x isa Vector{Float64}
 end
 
+@testset "reduced values of different types" begin
+    above0(y) = x -> x > 0 ? x : y
+    above2(y) = x -> x > 2 ? y : x
+    # reduce each slice on its own: with `dims`, the values have to be the same
+    @testset for (f, vals) in Any[
+                (above0(0), [-1.0, 2.5, 0.25]),
+                (above2(1e300), Float32[1, 2, 3]),
+                (above2(missing), [1.0, 2.0, 3.0]),
+                (x -> x == 0 ? missing : x, [0.0, 0.5, 2.0]),
+                (identity, Union{Int,Float64}[1, 0.5, 2]),
+                (identity, Union{Missing,Bool}[true, false, missing]),
+                (identity, Any[1, 0.5, missing]),
+            ], op in (sum, minimum, extrema)
+        for inds in ([1 1 2; 1 2 3], [3 3 2; 2 1 1]), n in (1, 10)
+            A = repeat(vals[inds], inner=(n, 1))
+            @test isequal(op(f, A; dims=1), [op(f, A[:, j]) for _ in 1:1, j in axes(A, 2)])
+            @test isequal(op(f, A; dims=2), [op(f, A[i, :]) for i in axes(A, 1), _ in 1:1])
+        end
+    end
+
+    # The element type is the one that the values promote to.
+    A = [-1.5 2.5; -1.0 -3.0]
+    for op in (sum, maximum)
+        @test op(above0(0), A; dims=1)::Matrix{Float64} == [0 2.5]
+        @test op(above0(0), A; dims=2)::Matrix{Float64} == [2.5; 0;;]
+        @test op(above0(0), A; dims=(1, 2))::Matrix{Float64} == [2.5;;]
+        @test op(above0(0), -abs.(A); dims=1)::Matrix{Int} == [0 0]
+    end
+    @test prod(above2(0.5), [1 2; 3 4]; dims=2)::Matrix{Float64} == [2; 0.25;;]
+    @test extrema(above0(0), A; dims=1)::Matrix{Tuple{Float64,Float64}} == [(0, 0) (0, 2.5)]
+    @test isequal(sum(Union{Missing,Int8}[1 missing]; dims=1)::Matrix{Union{Missing,Int}}, [1 missing])
+    @test sum(Union{Missing,Int8}[1 2]; dims=1)::Matrix{Int} == [1 2]
+    @test maximum(abs, [3+4im 1im]; dims=1)::Matrix{Float64} == [5 1]
+    # If promotion would throw or round a value, the values keep their types.
+    @test maximum(above2(-1), UInt[1 3; 2 3]; dims=1)::Matrix{Integer} == [2 -1]
+    @test extrema(above2(-1), UInt[1 3; 2 3]; dims=1)::Matrix{Tuple{Integer,Integer}} == [(1, 2) (-1, -1)]
+    @test maximum(Union{Int,Float32}[2^30+1 1; 1 0.5f0]; dims=2)::Matrix{Real} == [2^30+1; 1;;]
+
+    # The initial value `true` is not a neutral element for integers.
+    @test reduce(&, [3 6; 2 7]; dims=1)::Matrix{Int} == [2 6]
+    @test reduce(|, [1 6; 2 7]; dims=1)::Matrix{Int} == [3 7]
+    @test reduce(&, [true false; true true]; dims=1)::Matrix{Bool} == [true false]
+end
+
 @test reduce((a,b) -> a|b, [true false; false false], dims=1, init=false) == [true false]
 let R = reduce((a,b) -> a+b, [1 2; 3 4], dims=2, init=0.0)
     @test eltype(R) == Float64
