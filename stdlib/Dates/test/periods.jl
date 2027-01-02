@@ -615,6 +615,22 @@ end
     @test (25m+1y < 2y) == false
     #Test combined Fixed and Other Periods
     @test (1m + 1d < 1m + 1s) == false
+    #Periods whose length in nanoseconds overflows Int64 (#48385, #55668)
+    long = 33293w + 3d + 5h + 15mi + 44s
+    short = 9041w + 4d + 5h + 58mi + 24s
+    @test (long < short) == false
+    @test (short < long) == true
+    @test (-long < -short) == true
+    @test (-short < -long) == false
+    @test (h < 106752d + h) == true
+    @test (106752d + h < h) == false
+    @test (300y < 106752d + h) == false
+    @test (106752d + h < 300y) == true
+    for P in (Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond)
+        @test (Nanosecond(1) < Dates.CompoundPeriod(typemax(P))) == true
+        @test (Dates.CompoundPeriod(typemin(P)) < Nanosecond(1)) == true
+    end
+    @test Dates.tons(106752d + h) == 9223376400000000000
 end
 
 @testset "Convert CompoundPeriod to Period" begin

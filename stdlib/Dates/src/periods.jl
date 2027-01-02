@@ -443,7 +443,7 @@ widevalue(::Type{P}, x::Period) where {P<:Period} = widemul(value(x), value(P(on
 const zero_or_fixedperiod_seed = UInt === UInt64 ? 0x5b7fc751bba97516 : 0xeae0fdcb
 const nonzero_otherperiod_seed = UInt === UInt64 ? 0xe1837356ff2d2ac9 : 0x170d1b00
 otherperiod_seed(x) = iszero(value(x)) ? zero_or_fixedperiod_seed : nonzero_otherperiod_seed
-# tons() will overflow for periods longer than ~300,000 years, implying a hash collision
+# tons() will overflow for periods longer than ~292 years, implying a hash collision
 # which is relatively harmless given how infrequently such periods should appear
 Base.hash(x::FixedPeriod, h::UInt) = hash(tons(x), h + zero_or_fixedperiod_seed)
 # Overflow can also happen here for really long periods (~8e17 years)
@@ -477,7 +477,7 @@ end
 exact_tons(p::Union{FixedPeriod, OtherPeriod}) = Int128(value(p)) * Int128(tons(oneunit(p)))
 exact_tons(c::CompoundPeriod) = sum(exact_tons, c.periods; init = Int128(0))
 # truncating conversions to milliseconds, nanoseconds and days:
-# overflow can happen for periods longer than ~300,000 years
+# for a single period, toms can overflow above ~292 million years, and tons above ~292 years
 toms(c::Nanosecond)  = div(value(c), 1000000, RoundNearest)
 toms(c::Microsecond) = div(value(c), 1000, RoundNearest)
 toms(c::Millisecond) = value(c)
@@ -489,7 +489,9 @@ toms(c::CompoundPeriod) = isempty(c.periods) ? 0.0 : sum(p -> convert(Float64, t
 tons(x)              = toms(x) * 1000000
 tons(x::Microsecond) = value(x) * 1000
 tons(x::Nanosecond)  = value(x)
-tons(c::CompoundPeriod) = isempty(c.periods) ? 0.0 : sum(p -> convert(Float64, tons(p))::Float64, c.periods)
+# isless needs this for periods of any length, so multiply in a wider type than tons(p) does
+tons(c::CompoundPeriod) = isempty(c.periods) ? 0.0 :
+    sum(p -> convert(Float64, widen(value(p)) * tons(oneunit(p)))::Float64, c.periods)
 days(c::Nanosecond)  = div(value(c), 86400000000000)
 days(c::Microsecond) = div(value(c), 86400000000)
 days(c::Millisecond) = div(value(c), 86400000)
