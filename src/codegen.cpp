@@ -9341,8 +9341,6 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         if (!verify_ref_type(ctx, declrt, unionall_env, 0, "cfunction")) {
             return jl_cgval_t();
         }
-        if (unionall_env)
-            declrt = jl_rewrap_unionall(declrt, (jl_value_t*)unionall_env);
         rt = (jl_value_t*)jl_any_type; // convert return type to jl_value_t*
     }
 
@@ -9355,6 +9353,17 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     jl_value_t *sigt = NULL; // dispatch-sig = type signature with Ref{} annotations removed and applied to the env
     jl_svec_t *argt_inst = NULL;
     JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
+    // The returned value is checked against `declrt`, which must not contain the
+    // static parameters themselves. If their values are not known here, check only
+    // the rest of the type.
+    if (unionall_env && jl_has_typevar_from_unionall(declrt, unionall_env)) {
+        jl_value_t *inst = sparam_vals ?
+            jl_instantiate_type_in_env(declrt, unionall_env, jl_svec_data(sparam_vals)) :
+            jl_rewrap_unionall(declrt, (jl_value_t*)unionall_env);
+        if (sparam_vals && rt == declrt) // not a `Ref`
+            rt = inst;
+        declrt = inst;
+    }
     // Substitute known static-parameter values into the declared argument
     // types up front: the ABI and argument-unpacking decisions below must be
     // made on the same types the call sites use, and `gen_cfun_wrapper` cannot
