@@ -380,13 +380,8 @@ static inline void malloc_maybe_collect(jl_ptls_t ptls, size_t sz)
 JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection) {
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
-    if (!mmtk_is_collection_enabled()) {
-        size_t localbytes = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + gc_num.interval;
-        jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
-        static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
+    if (!mmtk_is_collection_enabled())
         return;
-    }
     mmtk_handle_user_collection_request(ptls, collection & ~JL_GC_FORCE_FULL_SWEEP);
 }
 
@@ -438,21 +433,6 @@ JL_DLLEXPORT void jl_gc_mmtk_resume_the_world(void)
     gc_all_tls_states = NULL;
     jl_safepoint_end_gc();
     JL_PROBE_GC_END();
-}
-
-// By the time a mutator gets here, collection may have been disabled. If so, defer the
-// allocation instead of waiting on a GC that won't run -- same as `jl_gc_collect` does.
-// Returns whether the caller should skip waiting.
-JL_DLLEXPORT int jl_gc_mmtk_defer_alloc_if_disabled(void)
-{
-    if (mmtk_is_collection_enabled())
-        return 0;
-    jl_ptls_t ptls = jl_current_task->ptls;
-    size_t localbytes = jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + gc_num.interval;
-    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
-    static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-    jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
-    return 1;
 }
 
 // Called by `Collection::block_for_gc` right before it waits for the pause:
@@ -616,9 +596,8 @@ int64_t inc_live_bytes(int64_t inc) JL_NOTSAFEPOINT
 void jl_gc_reset_alloc_count(void) JL_NOTSAFEPOINT
 {
     combine_thread_gc_counts(&gc_num, 0);
-    inc_live_bytes(gc_num.deferred_alloc + gc_num.allocd);
+    inc_live_bytes(gc_num.allocd);
     gc_num.allocd = 0;
-    gc_num.deferred_alloc = 0;
     reset_thread_gc_counts();
 }
 
@@ -631,7 +610,7 @@ JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
     jl_gc_num_t num = gc_num;
     combine_thread_gc_counts(&num, 0);
     // Sync this logic with `base/util.jl:GC_Diff`
-    *bytes = (num.total_allocd + num.deferred_alloc + num.allocd);
+    *bytes = (num.total_allocd + num.allocd);
 }
 
 // These are needed to collect MMTk statistics from a Julia program using ccall

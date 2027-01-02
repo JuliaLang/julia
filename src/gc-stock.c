@@ -891,11 +891,10 @@ static void consume_thread_gc_counts(void) JL_NOTSAFEPOINT
 void jl_gc_reset_alloc_count(void)
 {
     consume_thread_gc_counts();
-    int64_t alloc_increment = gc_num.deferred_alloc + gc_num.allocd;
+    int64_t alloc_increment = gc_num.allocd;
     jl_timing_counter_inc(JL_TIMING_COUNTER_HeapSize, alloc_increment);
     live_bytes += alloc_increment;
     gc_num.allocd = 0;
-    gc_num.deferred_alloc = 0;
 }
 
 static size_t jl_gc_free_memory(jl_genericmemory_t *m, int flags) JL_NOTSAFEPOINT
@@ -3660,7 +3659,7 @@ JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
     jl_gc_num_t num = gc_num;
     combine_thread_gc_counts(&num);
     // Sync this logic with `base/util.jl:GC_Diff`
-    *bytes = (num.total_allocd + num.deferred_alloc + num.allocd);
+    *bytes = (num.total_allocd + num.allocd);
 }
 
 JL_DLLEXPORT jl_gc_num_t jl_gc_num(void)
@@ -4318,13 +4317,12 @@ JL_DLLEXPORT void jl_gc_collect(jl_gc_collection_t collection)
     jl_task_t *ct = jl_current_task;
     jl_ptls_t ptls = ct->ptls;
     if (jl_atomic_load_acquire(&jl_gc_disable_counter)) {
-        size_t localbytes = jl_atomic_exchange_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval) + gc_num.interval;
-        static_assert(sizeof(_Atomic(uint64_t)) == sizeof(gc_num.deferred_alloc), "");
-        jl_atomic_fetch_add_relaxed((_Atomic(uint64_t)*)&gc_num.deferred_alloc, localbytes);
         // A collection that started before the GC was disabled can still be waiting for this thread.
         // `maybe_collect` relies on this function for a safepoint.
         if (jl_atomic_load_relaxed(&ptls->gc_state) == JL_GC_STATE_UNSAFE)
             jl_gc_safepoint_(ptls);
+        // The bytes allocated so far stay in the counter of this thread until the next
+        // collection. `jl_gc_num` on another thread could miss them if they moved now.
         return;
     }
     if (GC_DEBUG_ENV_ENABLED)

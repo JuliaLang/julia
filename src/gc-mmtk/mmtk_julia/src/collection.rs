@@ -1,7 +1,6 @@
 use crate::SINGLETON;
 use crate::{
-    jl_gc_mmtk_block_for_gc_enter, jl_gc_mmtk_block_for_gc_leave,
-    jl_gc_mmtk_defer_alloc_if_disabled, jl_gc_mmtk_resume_the_world,
+    jl_gc_mmtk_block_for_gc_enter, jl_gc_mmtk_block_for_gc_leave, jl_gc_mmtk_resume_the_world,
     jl_gc_mmtk_run_pending_finalizers, jl_gc_mmtk_stop_the_world, jl_gc_safe_enter,
     jl_gc_safe_leave, jl_gc_update_stats, jl_hrtime, jl_throw_out_of_memory_error,
 };
@@ -154,7 +153,7 @@ impl Collection<JuliaVM> for VMCollection {
         // The pause is already scheduled and `stop_all_mutators` drives it on its own, so this
         // mutator just needs to get out of the way (GC-safe region) and wait for it to finish.
 
-        if unsafe { jl_gc_mmtk_defer_alloc_if_disabled() } != 0 {
+        if crate::api::mmtk_is_collection_enabled() == 0 {
             // Collection was disabled by the time we got here; nothing to wait for.
             return;
         }

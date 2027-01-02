@@ -319,6 +319,38 @@ end
 threaded_gc_locked(SpinLock)
 threaded_gc_locked(ReentrantLock)
 
+# The total of allocated bytes must never go down, also while another thread allocates with the GC
+# disabled
+@noinline alloc_ref() = Ref(1)
+function gc_bytes_decreases(n)
+    started = Atomic{Bool}(false)
+    t = spawn_pinned(other_default_tid()) do
+        GC.enable(false)
+        started[] = true
+        for _ in 1:n
+            Base.donotdelete(alloc_ref())
+            GC.gc(false) # an allocation does the same once the heap has reached its target size
+        end
+        GC.enable(true)
+    end
+    while !started[]
+        yield()
+    end
+    decreases = 0
+    last, now = Ref{Int64}(0), Ref{Int64}(0)
+    while !istaskdone(t)
+        Base.gc_bytes(now)
+        decreases += now[] < last[]
+        last[] = now[]
+        GC.safepoint()
+    end
+    wait(t)
+    return decreases
+end
+if threadpoolsize(:default) > 1
+    @test gc_bytes_decreases(5_000_000) == 0
+end
+
 # Issue 33159
 # Make sure that a Threads.Condition can't be used without being locked, on any thread.
 @testset "Threads.Conditions must be locked" begin
