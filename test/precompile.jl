@@ -6999,10 +6999,10 @@ end
     @test readchomp(addenv(`$julia -e 'print(get(ENV, "JULIA_EXIT_WITH_PARENT_PID", "unset"))'`,
                            "JULIA_EXIT_WITH_PARENT_PID" => getpid())) == "unset"
     @test success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => "invalid"))
-    if Sys.islinux() || Sys.isfreebsd() || Sys.isapple()
-        # the worker exits immediately if its parent isn't the expected one (anymore)
-        @test !success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => typemax(Cint)))
-
+    supported = Sys.islinux() || Sys.isfreebsd() || Sys.isapple()
+    # the worker exits immediately if its parent isn't the expected one (anymore)
+    supported && @test !success(addenv(`$julia -e 'exit()'`, "JULIA_EXIT_WITH_PARENT_PID" => typemax(Cint)))
+    @testset "$how" for how in (supported ? (Base.SIGKILL, Base.SIGTERM, "exit(3)") : ())
         dir = mkdepottempdir()
         pidfile = joinpath(dir, "worker.pid")
         # the worker connects to us, and that connection only closes once it
@@ -7011,16 +7011,20 @@ end
         write(joinpath(dir, "Orphaned.jl"), """
             module Orphaned
             using Sockets
+            # a parent that isn't killed has to kill the worker, whose own exit never ends
+            $(how == Base.SIGKILL ? "" : "atexit(() -> sleep(300))")
             let conn = connect($(repr(joinpath(dir, "worker.sock"))))
                 write($(repr(pidfile)) * ".tmp", string(getpid()))
                 mv($(repr(pidfile)) * ".tmp", $(repr(pidfile)))
                 # precompilation that doesn't yield, and would outlast the test
-                t = time(); while time() - t < 300; end
+                # SIGTERM runs the parent's exit in its current task: with this output, the one that reads it
+                t = time(); while time() - t < 300; Core.println(); Libc.systemsleep(0.05); end
                 close(conn)
             end
             end
             """)
-        cmd = addenv(`$julia -e 'using Orphaned'`,
+        exiter = "Threads.@spawn :default (while !isfile($(repr(pidfile))); sleep(0.1); end; exit(3))"
+        cmd = addenv(`$julia -e "$(how == "exit(3)" ? exiter : ""); using Orphaned"`,
                      "JULIA_LOAD_PATH" => "$dir:@stdlib", "JULIA_DEPOT_PATH" => "$dir:")
         accepted = @async accept(server)
         parent = run(pipeline(cmd; stdout=devnull, stderr=devnull); wait=false)
@@ -7030,8 +7034,9 @@ end
             @test ready
             if ready
                 closed = @async read(fetch(accepted))
-                kill(parent, Base.SIGKILL)
-                wait(parent)
+                how isa Integer && kill(parent, how)
+                @test timedwait(() -> process_exited(parent), 60) === :ok
+                @test how isa Integer ? parent.termsignal == how : parent.exitcode == 3
                 @test timedwait(() -> istaskdone(closed), 60) === :ok
             end
         finally
