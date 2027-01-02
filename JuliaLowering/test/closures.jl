@@ -1731,6 +1731,22 @@ end
     """)
 end
 
+@testset "variable assigned in signature: $code" for (code, result) in [
+        # At top level, a closure is created before its signatures are evaluated
+        ("let; f(x::(T = Int; (() -> T)())) = (T, x); f(1); end", (Int, 1)),
+        ("let; g() = (f(x::(T = Int; T)) = (T, x); f(1)); g(); end", (Int, 1)),
+        # Signatures in a loop are evaluated in front of it
+        ("let; for i in 1:2; f(x::(T = Int; T)) = (T, x); global r = f(1); end; r; end",
+         (Int, 1)),
+        # `f` is created in the loop, before the second signature is evaluated
+        ("let f; for i in 1:2; f() = 0; end; f(x::(T = Int; T)) = (T, x); f(1); end", (Int, 1)),
+        # The type of `x` is lowered for each assignment
+        ("let x::(global f(y::(T = Int; T)) = T; Int); false && (x = 1); x = 2; f(1); end",
+         Int),
+    ]
+    @test jl_eval(Module(), code) === result
+end
+
 # Global methods are not lifted out of control flow.  Local methods also aren't,
 # except for in loops
 @testset "local and global functions in control flow" begin

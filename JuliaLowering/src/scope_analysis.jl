@@ -183,7 +183,8 @@ function declare_in_scope!(ctx, scope::ScopeInfo, ex, bk::Symbol;
         @jl_assert ex.mod === nothing ex
         bid = _new_binding(ctx.bindings, ex, nk.name, bk;
                          is_internal, is_nospecialize, is_specialize,
-                         is_ambiguous_local).id
+                         is_ambiguous_local,
+                         is_signature_local=head(scope.node_id) === :method_defs).id
     end
     if !(ex.mod isa Module)
         scope.vars[nk] = bid
