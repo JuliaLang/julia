@@ -1772,6 +1772,12 @@ end
 @test repr(:(z for z = 1:5, y = 1:5)) == ":((z for z = 1:5, y = 1:5))"
 @test_repr "(x for i in a, b in c)"
 @test_repr "(x for a in b, c in d for e in f)"
+# several iterators in one `for` that has a filter (issue #19381)
+@test repr(:(x for a in b, c in d if e)) == ":((x for a = b, c = d if e))"
+@test repr(:([x for a in b, c in d if e])) == ":([x for a = b, c = d if e])"
+@test repr(:(T[x for a in b if c for d in e, f in g, h in i if j])) ==
+    ":(T[x for a = b if c for d = e, f = g, h = i if j])"
+@test_repr "(x for a in b, c in d if e for f in g, h in (y for y in i, z in j if k) if l)"
 
 for op in (:(.=), :(.+=), :(.&=))
     @test repr(Meta.parse("x $op y")) == ":(x $op y)"
