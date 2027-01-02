@@ -235,7 +235,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // canonical (type-tag-derived) spelling of the same
                               // binding (see `spell_authority`)
     int intersection;         // true iff subtype is being called from intersection
-    int triangular;           // when intersecting Ref{X} with Ref{<:Y}
+    int triangular;           // 1 (2) if the right (left) type has to be below the other one,
+                              // like `X` when intersecting Ref{X} with Ref{<:Y}
     int outer_triangular;     // `triangular` when the variable with this bound `Y` was introduced
     int in_bound;             // when intersecting the bound of a variable
     int optional;             // when intersecting types that don't have to match: the bounds of a variable,
@@ -7342,6 +7343,49 @@ static int var_always_occurs_as_parameter(jl_value_t *t, jl_tvar_t *var, int par
     return 0;
 }
 
+// does `t` have a free variable that isn't one of an inner `where`?
+static int outer_var_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *e) JL_NOTSAFEPOINT
+{
+    if (!jl_is_typevar(t))
+        return jl_is_known_closed(t) ? -1 : 0;
+    for (; binders != NULL; binders = binders->prev) {
+        if (binders->var == (jl_tvar_t*)t)
+            return -1;
+    }
+    jl_varbinding_t *vb = lookup((jl_stenv_t*)e, (jl_tvar_t*)t);
+    return vb == NULL || !vb->triangular;
+}
+
+JL_TYPE_WALKER(has_outer_var, outer_var_visit)
+
+// `x` and `y` are unions. If `y` has to be below `x`, split `y` first if exactly one member has variables and is
+// itself a variable of an outer `where`, unless the bound `x` has such a variable, too. Then all of `x` is the
+// variable's new bound, not one member of `x` at a time. What would go wrong without each condition:
+// - in other than invariant positions, a `Vararg` of a union would become a union of `Vararg`s
+// - with variables in several members, as in `Union{S,T}` or `Union{Ref{T},S}`, a variable could be equal to the
+//   wrong member of `x`, since other arguments can decide which one it is
+// - the variable of an inner `where` stands for all its values, but it would get a new bound
+// - a variable of `x` would become part of the new bound. If it's in another argument, too, its own upper bound
+//   can take its place there, even in an invariant parameter. If it's from an earlier round, before
+//   `intersect_unionall_` renamed it, every round would add another variable to the result
+static int split_lower_union_first(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_NOTSAFEPOINT
+{
+    if (param != PARAM_INVARIANT || e->triangular != 1)
+        return 0;
+    jl_value_t *var = NULL;
+    while (y != NULL) {
+        jl_value_t *member = jl_is_uniontype(y) ? ((jl_uniontype_t*)y)->a : y;
+        if (jl_has_free_typevars(member)) {
+            if (var != NULL || !jl_is_typevar(member))
+                return 0;
+            var = member;
+        }
+        y = member == y ? NULL : ((jl_uniontype_t*)y)->b;
+    }
+    jl_varbinding_t *vb = var == NULL ? NULL : lookup(e, (jl_tvar_t*)var);
+    return vb != NULL && !vb->triangular && !has_outer_var(x, 0, NULL, e);
+}
+
 static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (x == y) return y;
@@ -7543,6 +7587,8 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
             return y;
         if (jl_is_uniontype(y) && obviously_in_union(y, x))
             return x;
+        if (jl_is_uniontype(y) && split_lower_union_first(x, y, e, param))
+            return intersect_union(x, (jl_uniontype_t*)y, e, 1, param);
         return intersect_union(y, (jl_uniontype_t*)x, e, 0, param);
     }
     if (jl_is_uniontype(y)) {
