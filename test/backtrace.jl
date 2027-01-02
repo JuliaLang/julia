@@ -190,6 +190,54 @@ let bt, found = false
     @test found
 end
 
+# A bare call in the arguments of a macro has no line number of its own. It is located at
+# the macro call, not in the body of the macro.
+module MacroArgumentLocation
+using Test
+const callers = StackTraces.StackFrame[]
+@noinline function located(x)
+    push!(callers, Base.firstcaller(backtrace(), :located)[2])
+    return x
+end
+const l = ReentrantLock()
+const sem = Base.Semaphore(1)
+const firstline = @__LINE__() + 2
+const uses = Function[
+    () -> @time(located(1)),
+    () -> @time(located("message"), 1),
+    () -> @showtime(located(1)),
+    () -> @timev(located(1)),
+    () -> @timev(located("message"), 1),
+    () -> @timed(located(1)),
+    () -> @elapsed(located(1)),
+    () -> @allocated(identity(located(1))),
+    () -> @allocated(x = located(1)),
+    () -> @allocations(identity(located(1))),
+    () -> @allocations(x = located(1)),
+    () -> @lock_conflicts(located(1)),
+    () -> Base.@time_imports(located(1)),
+    () -> Base.@trace_compile(located(1)),
+    () -> Base.@trace_dispatch(located(1)),
+    () -> @show(located(1)),
+    () -> @lock(l, located(1)),
+    () -> @lock(located(l), 1),
+    () -> Base.@lock_nofail(l, located(1)),
+    () -> Base.@lock_nofail(located(l), 1),
+    () -> Base.@acquire(sem, located(1)),
+    () -> Base.@acquire(located(sem), 1),
+    () -> @something(nothing, located(1)),
+    () -> @coalesce(missing, located(1)),
+    () -> @simd(for _ in located(1:1) end),
+]
+@testset "location of a call given to a macro, line $(firstline + i - 1)" for i in eachindex(uses)
+    empty!(callers)
+    redirect_stdout(() -> redirect_stderr(uses[i], devnull), devnull)
+    caller = only(callers)
+    @test caller.file === Symbol(@__FILE__)
+    @test caller.line == firstline + i - 1
+end
+end
+
 # issue 28618
 let bt, found = false
     @debug ""

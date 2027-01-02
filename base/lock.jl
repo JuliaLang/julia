@@ -440,10 +440,10 @@ and thus can improve the performance.
 """
 macro lock(l, expr)
     quote
-        temp = $(esc(l))
+        temp = $(Expr(:block, __source__, esc(l)))
         lock(temp)
         try
-            $(esc(expr))
+            $(Expr(:block, __source__, esc(expr)))
         finally
             unlock(temp)
         end
@@ -459,9 +459,9 @@ See [`@lock`](@ref).
 """
 macro lock_nofail(l, expr)
     quote
-        temp = $(esc(l))
+        temp = $(Expr(:block, __source__, esc(l)))
         lock(temp)
-        val = $(esc(expr))
+        val = $(Expr(:block, __source__, esc(expr)))
         unlock(temp)
         val
     end
@@ -659,10 +659,10 @@ This is similar to using [`acquire`](@ref) with a `do` block, but avoids creatin
 """
 macro acquire(s, expr)
     quote
-        local temp = $(esc(s))
+        local temp = $(Expr(:block, __source__, esc(s)))
         Base.acquire(temp)
         try
-            $(esc(expr))
+            $(Expr(:block, __source__, esc(expr)))
         finally
             Base.release(temp)
         end
