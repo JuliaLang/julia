@@ -871,6 +871,49 @@ let err_str
     @test occursin("ParametricOuterBareInner(::Any)", err_str)
 end
 
+# also when only some or none of the parameters are given (#33539)
+struct AllParametersInferred{T,S}
+    a::S
+    b::T
+end
+struct SomeParametersInferred{T,S} # `S` cannot be inferred, so only the inner constructor exists
+    a::T
+end
+abstract type AbstractWithoutConstructors{T,S} end
+struct SubtypeWithConstructors{T,S} <: AbstractWithoutConstructors{T,S}
+    a::T
+end
+let err_str
+    err_str = @except_str AllParametersInferred{Int}(1) MethodError
+    @test occursin(
+        "Hint: constructors are defined for `$(curmod_prefix)AllParametersInferred`, " *
+            "but not for `$(curmod_prefix)AllParametersInferred{$Int}`:",
+        err_str,
+    )
+    @test occursin("AllParametersInferred(::S, !Matched::T) where {T, S}", err_str)
+    @test occursin(r"AllParametersInferred\{T, S\}.*\(::Any, !Matched::Any\)", err_str)
+
+    # there are methods for the type itself, so show only those
+    err_str = @except_str AllParametersInferred(1) MethodError
+    @test occursin("Closest candidates are:\n  $(curmod_prefix)AllParametersInferred(::S, !Matched::T) where {T, S}", err_str)
+    @test !occursin("AllParametersInferred{T, S}", err_str)
+
+    err_str = @except_str SomeParametersInferred{Int}(1) MethodError
+    @test occursin(
+        "Hint: constructors are defined for `$(curmod_prefix)SomeParametersInferred`, " *
+            "but not for `$(curmod_prefix)SomeParametersInferred{$Int}`:",
+        err_str,
+    )
+    @test occursin(r"SomeParametersInferred\{T, S\}.*\(::Any\)", err_str)
+
+    err_str = @except_str SomeParametersInferred(1) MethodError
+    @test occursin(r"Closest candidates are:\n.*SomeParametersInferred\{T, S\}.*\(::Any\)", err_str)
+
+    # constructors of subtypes are not candidates
+    err_str = @except_str AbstractWithoutConstructors{Int}(1) MethodError
+    @test !occursin("SubtypeWithConstructors", err_str)
+end
+
 # Custom hints
 struct HasNoOne end
 function recommend_oneunit(io, ex, arg_types, kwargs)

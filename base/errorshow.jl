@@ -714,6 +714,24 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
     end
 end
 
+# All methods that construct a `T`, no matter which parameters of `T` they take
+function constructor_methods(@nospecialize(T::Type))
+    constructors = Method[]
+    body = unwrap_unionall(T)
+    body isa DataType || return constructors
+    tn = body.name
+    tt = Tuple{Type{<:tn.wrapper}, Vararg{Any}}
+    for match in _methods_by_ftype(tt, -1, get_world_counter())::Vector{Any}
+        method = (match::Core.MethodMatch).method
+        ft = unwrap_unionall((unwrap_unionall(method.sig)::DataType).parameters[1])
+        # The query also finds the constructors of `Union{}` and of subtypes of an abstract `T`
+        if any(t -> argument_datatypename(t) === tn, uniontypes(ft))
+            push!(constructors, method)
+        end
+    end
+    return constructors
+end
+
 function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
@@ -742,14 +760,12 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
         end
     end
 
-    # helpful when a parameterized struct has an unparameterized inner constructor
-    show_constructor_hint = isa(f, DataType) && (f !== f.name.wrapper) && isempty(methods(f))
-    if show_constructor_hint
-        push!(funcs, (f.name.wrapper, arg_types_param))
-    end
+    # If there are no methods for the type `f` as written, show the constructors that take
+    # other type parameters instead, e.g. those of `Foo` and `Foo{T,S}` for `Foo{Int}(x)`
+    use_other_constructors = isa(f, Type) && isempty(methods(f))
 
     for (func, arg_types_param) in funcs
-        for method in methods(func)
+        for method in (use_other_constructors ? constructor_methods(f::Type) : methods(func).ms)
             buf = IOBuffer()
             iob0 = iob = IOContext(buf, io)
             tv = Any[]
@@ -765,7 +781,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             end
             sig0 = sig0::DataType
             s1 = sig0.parameters[1]
-            if !isa(func, rewrap_unionall(s1, method.sig))
+            if !use_other_constructors && !isa(func, rewrap_unionall(s1, method.sig))
                 # function itself doesn't match
                 continue
             else
@@ -905,9 +921,9 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
 
     if !isempty(lines) # Display up to three closest candidates
         # build the header here so the closure below does not capture (and specialize on) `f`
-        header = if show_constructor_hint
-            sprint(print, "\n\nHint: constructors are defined for `", (f::DataType).name.wrapper,
-                "`, but not for `", f::DataType, "`:"; context=io)
+        header = if use_other_constructors && f::Type != typename(f).wrapper
+            sprint(print, "\n\nHint: constructors are defined for `", typename(f).wrapper,
+                "`, but not for `", f::Type, "`:"; context=io)
         else
             "\n\nClosest candidates are:"
         end
