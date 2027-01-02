@@ -320,6 +320,9 @@ struct AUnionParam{T<:Union{Nothing,Float32,Float64}} end
 @test Type{AUnionParam{<:Union{Nothing,Float32,Float64}}} === Type{AUnionParam}
 @test Base._jl_type_hash(Type{AUnionParam.body}) == 0
 @test Base._jl_type_hash(Type{Base.Broadcast.Broadcasted}) != 0
+# equal types with a lower bound
+@test hash(Tuple{Type{>:S}} where S) == hash(Tuple{Type})
+@test hash(Type{Type{>:Any}}) == hash(Type{Type{Any}})
 
 
 @testset "issue 50628" begin

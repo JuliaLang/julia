@@ -614,6 +614,10 @@ function test_old()
     @test Core.AnyType <: Type
     @test Type == Core.AnyType
     @test Vector{Type} === Vector{Core.AnyType}
+    # a `Union` with a `Type{T}` can be equal to `Type`, but also to a kind or to `Any`
+    @test Vector{Union{UnionAll, Type{T}} where T} === Vector{Type}
+    @test Vector{Union{UnionAll, Type{Array{T}}} where T} === Vector{UnionAll}
+    @test Vector{Union{T, Type{T}} where T} === Vector{Any}
     # bounded `Type{}`s are strict subtypes of `AnyType`, not equal to it
     @test (Type{T} where T<:Real) != Core.AnyType
     @test (Type{T} where T<:Real) <: Core.AnyType

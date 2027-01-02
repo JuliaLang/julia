@@ -2953,29 +2953,25 @@ static unsigned type_hash(jl_value_t *kj, int nofail) JL_NOTSAFEPOINT
     }
 }
 
-// return true if T isa TypeVar with no constraints (Union{}<:T<:Any), traced recursively
-static int typevar_admits_all(jl_value_t *T) JL_NOTSAFEPOINT
+// return true if T is Any, or a TypeVar with the upper bound Any, traced recursively
+static int type_ub_is_any(jl_value_t *T) JL_NOTSAFEPOINT
 {
-    if (!jl_is_typevar(T))
-        return 0;
-    while (jl_is_typevar(T) && ((jl_tvar_t*)T)->lb == jl_bottom_type)
+    while (jl_is_typevar(T))
         T = ((jl_tvar_t*)T)->ub;
     return T == (jl_value_t*)jl_any_type;
 }
 
-// hash of `TypeEq{T}`, similar to a normal datatype, with three exceptions
+// hash of `TypeEq{T}`, similar to a normal datatype, with two exceptions
 static unsigned typeeq_hash(jl_value_t *T, int nofail) JL_NOTSAFEPOINT
 {
     // `TypeEq{Union{}}` is hashed as `typeof(Union{})` by the callers, not here
     assert(T != jl_bottom_type);
-    // `TypeEq{T} where T == AnyType`
-    if (typevar_admits_all(T))
+    // `TypeEq{T} where T == AnyType`. Ignore lower bounds, as `type_hash` does for other variables:
+    // one that can be `Union{}` makes no difference (`TypeEq{T} where {S, T>:S} == AnyType`), and
+    // types that aren't equal may have the same hash. `T` may be `Any` itself, since
+    // `TypeEq{T} where T>:Any == TypeEq{Any}`.
+    if (type_ub_is_any(T))
         return type_hash((jl_value_t*)jl_anytype_type, nofail);
-
-    // `TypeEq{TypeEq{T}} == TypeEq` (for a free typevar `T`)
-    // There is a special case TODO in subtype.c to remove this case.
-    if (jl_is_typeeq(T) && typevar_admits_all(jl_typeeq_T(T)))
-        return type_hash((jl_value_t*)jl_typeeq_type, nofail);
     return typekey_hash(jl_type_typename, &T, 1, nofail);
 }
 
@@ -3150,10 +3146,20 @@ static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEP
     t = jl_unwrap_unionall(t);
     if (jl_is_datatype(t))
         return ((jl_datatype_t*)t)->name->wrapper;
+    if (jl_is_typeeq(t)) {
+        // `Type{T}` and `Type{Union{S, T}}` can be equal to `Type`, but not e.g. `Type{Array{T}}`
+        jl_value_t *T = jl_typeeq_T(t);
+        return jl_is_typevar(T) || jl_is_uniontype(T) ? (jl_value_t*)jl_type_type : NULL;
+    }
     if (jl_is_uniontype(t)) {
         jl_value_t *n1 = extract_wrapper(((jl_uniontype_t*)t)->a);
-        if (n1 != NULL) return n1;
-        return extract_wrapper(((jl_uniontype_t*)t)->b);
+        jl_value_t *n2 = extract_wrapper(((jl_uniontype_t*)t)->b);
+        // prefer the largest one: `Any`, then `Type`
+        if (n1 == NULL || n2 == (jl_value_t*)jl_any_type)
+            return n2;
+        if (n2 == (jl_value_t*)jl_type_type && n1 != (jl_value_t*)jl_any_type)
+            return n2;
+        return n1;
     }
     if (jl_is_typevar(t))
         return extract_wrapper(((jl_tvar_t*)t)->ub);
