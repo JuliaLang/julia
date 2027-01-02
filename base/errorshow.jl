@@ -257,6 +257,50 @@ function show_convert_error(io::IO, ex::MethodError, arg_types_param)
     end
 end
 
+# The body of a method with keyword arguments is a method of an internal function that takes the
+# keyword arguments first. Only values from the caller are checked against the declared types
+# before that function is called, and only if the type does not depend on a static parameter that
+# the positional arguments leave open. Any other mismatch, normally of a default value, is a
+# `MethodError` for the internal function. If `ex` is such an error, describe it in terms of the
+# keyword argument and return true.
+function show_keyword_mismatch(io::IO, ex::MethodError, arg_types_param::SimpleVector)
+    args = ex.args::Tuple
+    for m in methods(ex.f)
+        nkw = Int(m.nkw)
+        0 < nkw < length(args) || continue
+        # start from the positional arguments alone and add the keyword arguments one by one
+        params = Any[Core.Typeof(ex.f), fill(Any, nkw)..., arg_types_param[nkw+1:end]...]
+        matched = typeintersect(m.sig, Tuple{params...})
+        for i in 1:nkw
+            matched === Union{} && break
+            expected = fieldtype(matched, i + 1)
+            params[i+1] = arg_types_param[i]
+            matched = typeintersect(m.sig, Tuple{params...})
+            matched === Union{} || continue
+            name = method_argnames(m)[i+1]
+            buf = IOBuffer()
+            iob = IOContext(buf, io)
+            show_signature_function(iob, params[nkw+2])
+            show_tuple_as_call(iob, :function, Tuple{params[nkw+3:end]...}; hasfirst=false)
+            call = type_limited_string_from_context(io, takestring!(buf))
+            print(io, "in keyword argument ", name, " of ", call, ", expected ", expected)
+            if params[i+1] <: expected
+                # it conflicts with another argument whose type has the same static parameter
+                print(io, " consistent with the other arguments")
+            end
+            got = args[i]
+            if got isa Type
+                print(io, ", got Type{", got, "}")
+            else
+                print(io, ", got a value of type ", typeof(got))
+            end
+            print(io, "\nIf the call did not pass `", name, "`, its default value has the wrong type.")
+            return true
+        end
+    end
+    return false
+end
+
 function showerror(io::IO, ex::MethodError)
     @nospecialize io
     # Render into a buffer so that the printer is compiled for one concrete IO type and is
@@ -302,6 +346,10 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         keys = kwt.parameters[1]::Tuple
         kwargs = Any[(keys[i], fieldtype(kwt, i)) for i in eachindex(keys)]
         arg_types = rewrap_unionall(Tuple{arg_types_param...}, arg_types)
+    end
+    if !is_arg_types && show_keyword_mismatch(io, ex, arg_types_param)
+        Experimental.show_error_hints(io, ex, san_arg_types_param, kwargs)
+        return nothing
     end
     if f === Base.convert && length(arg_types_param) == 2 && !is_arg_types
         f_is_function = true
