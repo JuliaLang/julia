@@ -7887,7 +7887,7 @@ end
 
 # issue #21004
 const PTuple_21004{N,T} = NTuple{N,VecElement{T}}
-@test_throws ArgumentError("too few elements for tuple type $PTuple_21004") PTuple_21004(1)
+@test PTuple_21004(1) === (VecElement(1),)
 @test_throws MethodError PTuple_21004_2{N,T} = NTuple{N, VecElement{T}}(1)
 
 #issue #22792

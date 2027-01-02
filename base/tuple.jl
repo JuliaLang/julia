@@ -486,15 +486,53 @@ function _totuple_err(@nospecialize T)
     throw(ArgumentError(LazyString("too few elements for tuple type ", T)))
 end
 
+# Widen the tuple type `T` so that its elements can be converted one at a time, because no type
+# variable relates them: `Tuple{Val{T},T,T} where T` becomes `Tuple{Val,Any,Any}`. Using `fieldtype`
+# or `tuple_type_tail` on `T` itself can turn a type variable into a diagonal one, and so exclude
+# elements that `T` allows (#53182).
+function _unrelate_tuple_params(@nospecialize(T::Type))
+    @_foldable_meta
+    if isa(T, Union)
+        return Union{_unrelate_tuple_params(T.a), _unrelate_tuple_params(T.b)}
+    elseif !isa(T, UnionAll)
+        return T
+    end
+    t = unwrap_unionall(T)
+    if isa(t, Union)
+        return Union{_unrelate_tuple_params(rewrap_unionall(t.a, T)),
+                     _unrelate_tuple_params(rewrap_unionall(t.b, T))}
+    end
+    params = Any[]
+    for p in (t::DataType).parameters
+        # In a `Vararg`, `widen_diagonal` replaces diagonal variables with their upper bounds,
+        # which can be variables that are diagonal now.
+        va = Vararg{unwrapva(p)}
+        while (wva = widen_diagonal(va, T)) !== va
+            va = wva
+        end
+        E = rewrap_unionall(unwrapva(va), T)
+        if isvarargtype(p)
+            E = isdefined(p, :N) && isa(p.N, Int) ? Vararg{E, p.N} : Vararg{E}
+        end
+        push!(params, E)
+    end
+    return Tuple{params...}
+end
+
 function _totuple(::Type{T}, itr, s::Vararg{Any,N}) where {T,N}
     @inline
     y = iterate(itr, s...)
-    y === nothing && _totuple_err(T)
-    T1 = fieldtype(T, 1)
+    if y === nothing
+        () isa T || _totuple_err(T)
+        return ()
+    end
+    # the relations between elements are checked by the type assertion at the end
+    uT = _unrelate_tuple_params(T)
+    T1 = fieldtype(uT, 1)
     y1 = y[1]
     t1 = y1 isa T1 ? y1 : convert(T1, y1)::T1
     # inference may give up in recursive calls, so annotate here to force accurate return type to be propagated
-    rT = tuple_type_tail(T)
+    rT = tuple_type_tail(uT)
     ts = _totuple(rT, itr, y[2])::rT
     return (t1, ts...)::T
 end
