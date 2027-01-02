@@ -1256,6 +1256,38 @@ function narrow_opaque_closure!(ir::IRCode, stmt::Expr, @nospecialize(info::Call
     return nothing
 end
 
+# Codegen looks for compiled code of the closure in the cache and stores pointers to it in the
+# new object. It may do so only if this function has an edge to that code. Otherwise this function
+# would remain valid when the closure's code is invalidated, and create closures that run the old
+# code. So `allow_partial` must be `false` in the optimized IR if there is no such edge.
+function check_opaque_closure_edge!(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo))
+    length(stmt.args) ≥ 5 || return nothing
+    stmt.args[4] === true || return nothing
+    source = argextype(stmt.args[5], ir)
+    if isa(source, Const) && isa(source.val, Method) && !isdefined(source.val, :source)
+        return nothing # made from optimized IR, which has no edges and is never invalidated
+    end
+    if !has_opaque_closure_edge(ir, stmt, info)
+        stmt.args[4] = false
+    end
+    return nothing
+end
+
+function has_opaque_closure_edge(ir::IRCode, stmt::Expr, @nospecialize(info::CallInfo))
+    isa(info, OpaqueClosureCreateInfo) || return false
+    callinfo = info.unspec.info
+    isa(callinfo, OpaqueClosureCallInfo) || return false
+    edge = callinfo.edge
+    edge === nothing && return false
+    # the edge may be to a wider signature than that of the closure, because of recursion
+    sig = callinfo.match.spec_types
+    get_ci_mi(edge).specTypes === sig || return false
+    # If the types are not known exactly here, they may be after this function is inlined, and
+    # then codegen would look for the code of a more specific signature
+    _, argt_exact = instanceof_tfunc(argextype(stmt.args[1], ir))
+    return argt_exact && isconcretetype((sig::DataType).parameters[1])
+end
+
 function handle_task_call!(ir::IRCode, idx::Int, stmt::Expr, info::TaskCallInfo, state::InliningState)
     length(stmt.args) == 3 || return nothing
     # Extract the CodeInstance from the inference result if available
@@ -1314,6 +1346,7 @@ function process_simple!(todo::Vector{Pair{Int,Any}}, ir::IRCode, idx::Int, flag
             inline_splatnew!(ir, idx, stmt, rt, state)
         elseif head === :new_opaque_closure
             narrow_opaque_closure!(ir, stmt, inst[:info], state)
+            check_opaque_closure_edge!(ir, stmt, inst[:info])
         elseif head === :invoke
             sig = call_sig(ir, stmt)
             sig === nothing && return nothing

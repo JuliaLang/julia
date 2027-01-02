@@ -606,6 +606,8 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
         cause additional inference which may be undesirable and prevents the
         code from running during precompile.
         If `args[4]` is a method, the argument is considered skipped.
+        In optimized code, `true` also means that codegen can refer to the compiled code of
+        the closure, because there is an edge to it.
 
       * `args[5]` : method
 

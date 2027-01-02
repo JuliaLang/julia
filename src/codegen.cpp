@@ -8217,8 +8217,13 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
             }
 
             env_t = jl_apply_tuple_type_v(env_component_ts.data(), ncapture_args);
-            // we need to know the full env type to look up the right specialization
-            if (jl_is_concrete_type(env_t)) {
+            // The optimizer sets args[3] (allow_partial) to false if this function has no edge to
+            // the code of the closure. This function would then not be invalidated together with
+            // that code, so it must not refer to it, and leaves the lookup to the runtime. Methods
+            // without source were made from optimized IR, and their code is never invalidated.
+            bool has_edge = args[3] == jl_true || ((jl_method_t*)source.constant)->source == NULL;
+            // we also need to know the full env type to look up the right specialization
+            if (has_edge && jl_is_concrete_type(env_t)) {
                 jl_tupletype_t *argt_typ = (jl_tupletype_t*)argt.constant;
                 Function *F, *specF;
                 std::tie(F, specF) = get_oc_function(ctx, (jl_method_t*)source.constant, (jl_tupletype_t*)env_t, argt_typ, ub.constant);
