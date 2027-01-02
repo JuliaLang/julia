@@ -56,7 +56,7 @@ end
 # shown as `f(args...)` instead of `kwcall(kws, f, args...)`
 function arg_decl_parts(m::Method, html=false, callee::Int=1)
     tv = Any[]
-    sig = m.sig
+    sig = move_constructor_wheres(m.sig)
     while isa(sig, UnionAll)
         push!(tv, sig.var)
         sig = sig.body

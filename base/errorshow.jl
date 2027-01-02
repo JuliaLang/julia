@@ -887,8 +887,9 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             if func isa Core.OpaqueClosure
                 sig0 = signature_type(func, typeof(func).parameters[1])
             else
-                sig0 = method.sig
+                sig0 = move_constructor_wheres(method.sig)
             end
+            sig1 = sig0
             while isa(sig0, UnionAll)
                 push!(tv, sig0.var)
                 iob = IOContext(iob, :unionall_env => sig0.var)
@@ -896,7 +897,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
             end
             sig0 = sig0::DataType
             s1 = sig0.parameters[1]
-            if !use_other_constructors && !isa(func, rewrap_unionall(s1, method.sig))
+            if !use_other_constructors && !isa(func, rewrap_unionall(s1, sig1))
                 # function itself doesn't match
                 continue
             end
