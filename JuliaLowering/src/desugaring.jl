@@ -2398,8 +2398,18 @@ function expand_decls(ctx, ex)
             [:var".op=" x _ _] -> x
             [:function x _...] -> x
         end
-        # type decls are handled elsewhere unless simple
-        make_lhs_decls(ctx, stmts, declkind, ex.meta, lhs, simple)
+        if head(c) === :.= || head(c) === :var".op="
+            # The left side can be any expression here, e.g. `@view(x[1:2])`, and
+            # only declares the names that `foreach_lhs_name` finds.  `x'` is
+            # already a call at this point, but `'` is not to be declared.
+            foreach_lhs_name(lhs) do name
+                syntax_name(name) === "'" && return
+                push!(stmts, @ast ctx name [declkind(;meta=ex.meta) name])
+            end
+        else
+            # type decls are handled elsewhere unless simple
+            make_lhs_decls(ctx, stmts, declkind, ex.meta, lhs, simple)
+        end
         simple || push!(stmts, expand_forms_2(ctx, c))
     end
     # flisp quirk: if not a plain `global x` or `local x`, value is readable

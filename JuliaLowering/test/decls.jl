@@ -473,6 +473,23 @@ end
             @test !isdefined(test_mod, sym)
         end
     end
+
+    # decl expr .= val, decl expr .+= val: decl is ignored, but assignment works
+    for (lhs, set, add) in Any[
+            (:(@view a[1:2]),        [7,7,3], [8,9,3]),
+            (:(@view(a[1:2])::Any),  [7,7,3], [8,9,3]),
+            (:(true ? a : b),        [7,7,7], [8,9,10]),
+            (:((b; a)),              [7,7,7], [8,9,10]),
+            (:(a'),                  [7,7,7], [8,9,10]),
+            (:(a .+ b),              [1,2,3], [1,2,3])],
+        (op, result) in ((:(.=), set), (:(.+=), add))
+
+        @testset let ex =
+            Expr(:let, Expr(:block, :(a = [1,2,3]), :(b = [4,5,6])),
+                 Expr(:block, Expr(declkind, Expr(op, lhs, 7)), :a))
+            @test jl_eval(test_mod, ex; edition=JL_NEW_EDITION) == result
+        end
+    end
 end
 
 @testset "all non-call non-globalref assignment forms within `const`" begin
