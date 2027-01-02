@@ -513,8 +513,8 @@ point is implied by the `cancel_handler` option. It is the responsibility
 of the user to place an appropriate cancellation point either before or
 after (possibly conditional on an appropriate error return code) the ccall.
 
-!!! compat "Julia 1.14"
-    The `cancel_handler` option requires Julia 1.14 or higher.
+!!! compat "Julia 1.15"
+    The `cancel_handler` option requires Julia 1.15 or higher.
 """
 macro ccall(exprs...)
     return ccall_macro_lower((:ccall), ccall_macro_parse(exprs)...)
