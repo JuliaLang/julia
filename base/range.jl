@@ -1338,6 +1338,19 @@ function cmp(r1::T, r2::T) where {T<:OrdinalRange}
     return invoke(cmp, Tuple{AbstractVector, AbstractVector}, r1, r2)
 end
 
+# The first two elements and the last one determine an integer range. Don't use `length` or
+# `lastindex` here: they overflow for ranges such as `0:typemax(Int)`.
+function cmp(r1::OrdinalRange{<:Integer}, r2::OrdinalRange{<:Integer})
+    firstindex(r1) == firstindex(r2) || return cmp(firstindex(r1), firstindex(r2))
+    (isempty(r1) || isempty(r2)) && return cmp(isempty(r2), isempty(r1))
+    first(r1) == first(r2) || return cmp(first(r1), first(r2))
+    one1, one2 = _has_length_one(r1), _has_length_one(r2)
+    (one1 || one2) && return cmp(one2, one1)
+    step(r1) == step(r2) || return cmp(step(r1), step(r2))
+    # One range starts with the other, so the one that goes further is longer
+    return step(r1) > zero(step(r1)) ? cmp(last(r1), last(r2)) : cmp(last(r2), last(r1))
+end
+
 intersect(r::OneTo, s::OneTo) = OneTo(min(r.stop,s.stop))
 union(r::OneTo, s::OneTo) = OneTo(max(r.stop,s.stop))
 
