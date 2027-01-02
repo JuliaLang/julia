@@ -78,6 +78,9 @@ end
     @test (Printf.@sprintf "%#.0a" 0.0) == "0x0.p+0"
     @test (Printf.@sprintf "%#.3a" 0.0) == "0x0.000p+0"
     @test (Printf.@sprintf "%#A" -0.0f0) == "-0X0.P+0"
+    # nonzero, but zero as a Float64
+    @test (Printf.@sprintf "%a" 1 // big(2)^1100) == "0x0p+0"
+    @test (Printf.@sprintf "%.2a" -1 // big(2)^1100) == "-0x0.00p+0"
     @test (Printf.@sprintf "%+30a" 1/3) == "         +0x1.5555555555555p-2"
     @test (Printf.@sprintf "%a" NaN) == "NaN"
     @test (Printf.@sprintf "% a" NaN) == " NaN"
@@ -303,6 +306,8 @@ end
     @test Printf.@sprintf("%+s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("% s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("%+ s", "Hallo heimur") == "Hallo heimur"
+    @test Printf.@sprintf("%8.3s", Base.AnnotatedString("Hallo", [(1:5, :face, :red)])) == "     Hal"
+    @test Printf.@sprintf("%s", Base.AnnotatedString("\xc0\x81\xff")) == "\xc0\x81\xff"
     @test Printf.@sprintf("%1s", "Hallo heimur") == "Hallo heimur"
     @test Printf.@sprintf("%20s", "Hallo") == "               Hallo"
     @test Printf.@sprintf("%-20s", "Hallo") == "Hallo               "
@@ -433,6 +438,13 @@ end
         @test sprint(showerror, err; context=:color => true) ==
             "InvalidFormatStringError: 'y' is not a valid type specifier\n" *
             "    \"ab \e[31m%y\e[39m cd\"\n\e[31m        -^\e[39m\n"
+    end
+    let err = try Printf.Format("éb %π cd") catch e; e end
+        @test sprint(showerror, err) == """
+            InvalidFormatStringError: 'π' is not a valid type specifier
+                "éb %π cd"
+                    -^
+            """
     end
     @test_throws Printf.InvalidFormatStringError Printf.Format("%+")
     @test_throws Printf.InvalidFormatStringError Printf.Format("%.")

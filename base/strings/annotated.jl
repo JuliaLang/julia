@@ -148,6 +148,7 @@ convert(::Type{AnnotatedChar}, c::C) where { C <: AbstractChar } =
 AnnotatedChar(c::AbstractChar) = convert(AnnotatedChar, c)
 AnnotatedChar(c::UInt32) = convert(AnnotatedChar, Char(c))
 AnnotatedChar{C}(c::UInt32) where {C <: AbstractChar} = convert(AnnotatedChar, C(c))
+Char(c::AnnotatedChar) = Char(c.char) # keeps malformed characters
 
 promote_rule(::Type{<:AnnotatedString}, ::Type{<:AbstractString}) = AnnotatedString
 

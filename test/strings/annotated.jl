@@ -94,6 +94,7 @@ end
     chr = Base.AnnotatedChar('c')
     @test Base.AnnotatedChar(UInt32('c')) == chr
     @test convert(Base.AnnotatedChar, chr) === chr
+    @test all(c -> Char(Base.AnnotatedChar(c)) === c, "c\xc0\x81\xff")
     @test chr == Base.AnnotatedChar(chr.char, Pair{Symbol, Any}[])
     @test uppercase(chr) == Base.AnnotatedChar('C')
     @test titlecase(chr) == Base.AnnotatedChar('C')
