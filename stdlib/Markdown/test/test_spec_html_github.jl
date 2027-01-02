@@ -12,8 +12,6 @@ using Markdown
 # rerun regenerate_test_spec.jl and commit the regenerated files.
 known_broken = BitSet([
     2,
-    4,
-    5,
     6,
     7,
     9,
@@ -324,19 +322,19 @@ now_passing = Int[]
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 4 (known broken)
+    # Example 4
     input = "  - foo\n\n\tbar\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ul>\n<li>\n<p>foo</p>\n<p>bar</p>\n</li>\n</ul>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 4)
+    @test expected == actual
 
-    # Example 5 (known broken)
+    # Example 5
     input = "- foo\n\n\t\tbar\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ul>\n<li>\n<p>foo</p>\n<pre><code>  bar\n</code></pre>\n</li>\n</ul>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 5)
+    @test expected == actual
 
     # Example 6 (known broken)
     input = ">\t\tfoo\n"

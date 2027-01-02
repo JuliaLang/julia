@@ -275,6 +275,7 @@ Another list:
 !!! note
     The contents of each item in the list must line up with the first line of the item. In the above
     example the fenced code block must be indented by four spaces to align with the `i` in `item two`.
+    A tab counts as the number of spaces up to the next multiple of four columns.
 
 Ordered lists are written by replacing the "bullet" character, either `*`, `+`, or `-`, with a
 positive integer followed by either `.` or `)`.

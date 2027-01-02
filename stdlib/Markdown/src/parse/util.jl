@@ -145,6 +145,33 @@ function eatindent(io::IO, n::Int = 3)
 end
 
 """
+Read a line that is indented by at least `n` columns, and return it without them. Returns
+`nothing`, without advancing the stream, if the line is indented by less.
+
+`column` is the column at which the stream is. A tab extends to the next multiple of four
+columns. If the `n` columns end inside a tab, the rest of it and any whitespace after it are
+returned as spaces, since a tab has another width once the text has moved. Otherwise the text
+is returned as it is, because a tab in it may be part of a code block.
+"""
+function readindented(io::IO, n::Int; column::Int = 0)
+    start = position(io)
+    stop = column + n
+    while column != stop
+        if startswith(io, ' ')
+            column += 1
+        elseif startswith(io, '\t')
+            column += 4 - column % 4
+        elseif column < stop
+            seek(io, start)
+            return nothing
+        else
+            break
+        end
+    end
+    return " "^(column - stop) * readline(io, keep=true)
+end
+
+"""
 Read the stream until startswith(stream, delim)
 The delimiter is consumed but not included.
 Returns nothing and resets the stream if delim is

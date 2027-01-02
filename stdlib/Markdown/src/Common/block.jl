@@ -312,8 +312,8 @@ List(xs...) = List(vcat(xs...))
 
 isordered(list::List) = list.ordered >= 0
 
-const BULLETS = r"^ {0,3}(\*|\+|-)( |$)"
-const NUM_OR_BULLETS = r"^ {0,3}(\*|\+|-|([0-9]{1,9})(\.|\)))( |$)"
+const BULLETS = r"^ {0,3}(\*|\+|-)([ \t]|$)"
+const NUM_OR_BULLETS = r"^ {0,3}(\*|\+|-|([0-9]{1,9})(\.|\)))([ \t]|$)"
 
 @breaking true ->
 function list(stream::IO, block::MD)
@@ -328,10 +328,10 @@ function list(stream::IO, block::MD)
                 -1, BULLETS
             elseif m.captures[3] == "."
                 # An ordered list with `1. ` style numbering.
-                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\.( |$)"
+                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\.([ \t]|$)"
             elseif m.captures[3] == ")"
                 # An ordered list with `1) ` style numbering.
-                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\)( |$)"
+                Base.parse(Int, something(m.captures[2])), r"^ {0,3}([0-9]{1,9})\)([ \t]|$)"
             else
                 # Failed to match any list marker. This branch shouldn't actually be needed
                 # since the `NUM_OR_BULLETS` regex should cover this, but we include it
@@ -350,10 +350,10 @@ function list(stream::IO, block::MD)
             if blankline(stream)
                 println(buffer)
                 blank = true
-            elseif startswith(stream, " "^indent)
+            elseif (line = readindented(stream, indent)) !== nothing
                 list.loose |= blank
                 # Indented text that is part of the current list item.
-                print(buffer, readline(stream, keep=true))
+                print(buffer, line)
             else
                 matched = matchstart(stream, regex; eat = false)
                 if matched === nothing || (initial < 0 && matched.captures[1] != m.captures[1])
@@ -362,13 +362,16 @@ function list(stream::IO, block::MD)
                     pushitem!(list, buffer)
                     break
                 end
-                skip(stream, ncodeunits(matched.match)) # list markers are ASCII-only
+                marker = rstrip(matched.match)
+                skip(stream, ncodeunits(marker)) # list markers are ASCII-only
                 list.loose |= blank
 
                 # Start of a new list item.
                 count += 1
                 count > 1 && pushitem!(list, buffer)
-                print(buffer, readline(stream, keep=true))
+                line = readindented(stream, 1; column = ncodeunits(marker))
+                # There may be nothing after the marker of an empty item.
+                print(buffer, line === nothing ? readline(stream, keep=true) : line)
             end
         end
         count == length(list.items) || pushitem!(list, buffer)

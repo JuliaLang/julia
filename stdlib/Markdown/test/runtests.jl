@@ -1568,6 +1568,30 @@ end
     @test Markdown.html(md) == "<ul>\n<li>a</li>\n<li>b</li>\n</ul>\n<p>Text</p>\n"
 end
 
+@testset "issue #40169: tabs in list indentation" begin
+    # A tab extends to the next multiple of four columns
+    samehtml(a, b) = Markdown.html(Markdown.parse(a)) == Markdown.html(Markdown.parse(b))
+    md = Markdown.parse("- a\n\t- b\n\t- c\n- d")
+    @test length(md) == 1
+    @test Markdown.plain(md) == "  * a\n      * b\n      * c\n  * d\n"
+    @test samehtml("- a\n\t- b\n\t\t- c\n\t- d", "- a\n    - b\n        - c\n    - d")
+    @test samehtml("- a\n  - b\n\t- c", "- a\n  - b\n    - c")
+    @test samehtml("- a\n \t- b", "- a\n    - b")
+    @test samehtml("1. a\n\t- b\n2. c", "1. a\n    - b\n2. c")
+    @test samehtml("10) a\n\t- b\n\t\t- c", "10) a\n    - b\n        - c")
+    @test samehtml("- a\n\n\tb\n\n\t\tcode", "- a\n\n    b\n\n        code")
+    # after the list marker
+    @test samehtml("-\ta\n-\tb", "-   a\n-   b")
+    @test samehtml("1.\ta\n2.\tb\n\n\tc", "1.  a\n2.  b\n\n    c")
+    @test samehtml("-\t\tcode", "-       code")
+    @test samehtml("-\t\n\ta", "-\n    a")
+    # not enough indentation
+    @test length(Markdown.parse("1000. a\n\n\tcode")) == 2
+    # tabs in a nested code block are preserved
+    code = Markdown.parse("- a\n  ```\n  \tb\n  ```")[1].items[1][2]
+    @test code.code == "\tb"
+end
+
 @testset "issue #29995" begin
     m = Markdown.parse("---")
     io = IOBuffer()
