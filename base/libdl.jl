@@ -194,11 +194,17 @@ end
 
 Searches for the first library in `names` in the paths in the `locations` list,
 `DL_LOAD_PATH`, or system library paths (in that order) which can successfully be dlopen'd.
+A single name or location can be given without a list around it.
 On success, the return value will be one of the names (potentially prefixed by one of the
 paths in locations). This string can be assigned to a `global const` and used as the library
 name in future `ccall`'s. On failure, it returns the empty string.
+
+!!! compat "Julia 1.15"
+    Giving a single location without a list requires at least Julia 1.15.
 """
 function find_library(libnames, extrapaths=String[])
+    # iterating over a single location would give its characters
+    extrapaths isa AbstractString && return find_library(libnames, [extrapaths])
     for lib in libnames
         for path in extrapaths
             l = joinpath(path, lib)
