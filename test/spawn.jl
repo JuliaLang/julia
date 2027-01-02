@@ -522,6 +522,61 @@ let fname = tempname(), p
     end
 end
 
+@testset "position of an IOStream that is passed to a child (#36069)" begin
+    mktemp() do path, _
+        # the output of the child goes between what is written before and after
+        open(path, "w") do io
+            write(io, "1\n")
+            run(pipeline(`$echocmd 2`, stdout=io))
+            write(io, "3\n")
+            run(pipeline(`$echocmd 4`, stdout=io))
+        end
+        @test read(path, String) == "1\n2\n3\n4\n"
+
+        # the stream notices that the child moved the file offset
+        open(path, "a") do io
+            @test position(io) == 8
+            run(pipeline(`$echocmd 5`, stdout=io))
+            @test filesize(io) == 10
+            @test position(io) == 10
+            write(io, "6\n")
+        end
+        @test read(path, String) == "1\n2\n3\n4\n5\n6\n"
+
+        # the child reads from where the stream is, and not from where its read-ahead ended
+        open(path) do io
+            @test readline(io) == "1"
+            @test success(pipeline(truecmd, stdin=io))
+            @test readline(io) == "2"
+            @test read(pipeline(catcmd, stdin=io), String) == "3\n4\n5\n6\n"
+            @test eof(io)
+        end
+
+        # it also writes there, and what was read before it wrote is not used again
+        open(path, "r+") do io
+            @test readline(io) == "1"
+            run(pipeline(`$echocmd X`, stdout=io))
+            @test read(io, String) == "3\n4\n5\n6\n"
+            run(pipeline(`$echocmd 7`, stdout=io))
+            skip(io, -4)
+            @test read(io, String) == "6\n7\n"
+        end
+        @test read(path, String) == "1\nX\n3\n4\n5\n6\n7\n"
+    end
+
+    if Sys.isunix()
+        # what was read ahead from a pipe can't be given back, but it is not lost
+        rd, wr = map(fd -> fdio(Base.cconvert(Cint, fd), true), Base.link_pipe(false, false))
+        write(wr, "1\n2\n")
+        run(pipeline(`$echocmd 3`, stdout=wr))
+        close(wr)
+        @test readline(rd) == "1"
+        @test success(pipeline(truecmd, stdin=rd))
+        @test read(rd, String) == "2\n3\n"
+        close(rd)
+    end
+end
+
 # issue #10994: libuv can't handle strings containing NUL
 let bad = "bad\0name"
     @test_throws ArgumentError run(`$bad`)
