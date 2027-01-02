@@ -1344,6 +1344,21 @@ let # specifying calls as argtypes (incl. arg0) should be supported
     end), Int)); true)
 end
 
+@testset "builtin functions have no Julia code (#49197)" begin
+    for f in (typeof, isa, Core.Intrinsics.add_int)
+        argtypes = (typeof(f), Int, Int)
+        str = sprint(code_warntype, argtypes)
+        @test endswith(str, "\n  builtin function, which has no Julia code to infer\n")
+        @test sprint(code_warntype, f, (Int, Int)) == str
+        for code_f in (code_llvm, code_native)
+            @test_throws ArgumentError("argument is not a generic function") code_f(devnull, argtypes)
+            @test_throws ArgumentError("argument is not a generic function") code_f(devnull, f, (Int, Int))
+        end
+    end
+    @test_throws ArgumentError("argument is not a generic function") @code_llvm typeof(1)
+    @test_throws ArgumentError("argument is not a generic function") @code_native typeof(1)
+end
+
 @testset "code_llvm on opaque_closure" begin
     let ci = code_typed(+, (Int, Int))[1][1]
         ir = Core.Compiler.inflate_ir(ci)

@@ -26,9 +26,7 @@ struct ArgInfo
 
     # Construct from a function object + argtypes
     function ArgInfo(@nospecialize(f), @nospecialize(t))
-        if isa(f, Core.Builtin)
-            throw(ArgumentError("argument is not a generic function"))
-        elseif f isa Core.OpaqueClosure
+        if f isa Core.OpaqueClosure
             return new(f, Base.to_tuple_type(t))
         else
             return new(nothing, signature_type(f, t))
@@ -197,6 +195,8 @@ function code_warntype(io::IO, arginfo::ArgInfo;
         if src isa Core.CodeInfo
             print_warntype_codeinfo(io, src, src.rettype, nargs;
                                     lineprinter, label_dynamic_calls = optimize)
+        elseif match.method.sig <: Tuple{Core.Builtin, Vararg}
+            println(io, "  builtin function, which has no Julia code to infer")
         else
             println(io, "  inference not successful")
         end
@@ -229,6 +229,10 @@ function _dump_function(arginfo::ArgInfo, native::Bool, wrapper::Bool,
     warning = ""
     # get the MethodInstance for the method match
     if arginfo.oc === nothing
+        # check the signature, since the macros don't pass the function itself
+        if arginfo.tt <: Tuple{Core.Builtin, Vararg}
+            throw(ArgumentError("argument is not a generic function"))
+        end
         world = Base.get_world_counter()
         match = Base._which(arginfo.tt; world)
         mi = Base.specialize_method(match)
