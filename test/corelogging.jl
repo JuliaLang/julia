@@ -176,6 +176,22 @@ end
     @test_throws MethodError @macrocall(@error)
 end
 
+@testset "Repeated keys" begin # issue #58447
+    repeated(key) = ArgumentError("key `$key` is repeated in logging macro call")
+    @test_throws repeated("a") @macrocall(@info "foo" a=1 a=2)
+    @test_throws repeated("a") @macrocall(@logmsg Info "foo" a=1 b=2 kws... a=3)
+    @test_throws repeated("x") @macrocall(@warn "foo" x x=2)
+    @test_throws repeated("f(1)") @macrocall(@debug "foo" f(1) f(1))
+    # The error is located at the macro call
+    @test_throws ["key `a` is repeated", "user.jl:2"] include_string(@__MODULE__,
+        "repeated_key() =\n    @info \"foo\" a=1 a=2", "user.jl")
+    # A splatted key may occur again
+    kws = (a=1, b=2)
+    record = only(collect_test_logs(() -> @info "foo" kws... a=3)[1])
+    @test record.kwargs[:a] === 3
+    @test record.kwargs[:b] === 2
+end
+
 @testset "Any type" begin
     @test_logs (:info, sum) @info sum
     # TODO: make this work (here we want `@test_logs` to fail)

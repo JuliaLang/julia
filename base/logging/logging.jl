@@ -447,6 +447,17 @@ end
     end
 end
 
+# Add `key=value` to the keywords of a log record. The caller puts these into a named tuple,
+# so check here that `key` is new, or else lowering reports an error in the generated code.
+function push_logmsg_kwarg!(kwargs::Vector{Any}, key::Symbol, @nospecialize(value))
+    for kw in kwargs
+        if (kw::Expr).head === :kw && kw.args[1] === key
+            throw(ArgumentError("key `$key` is repeated in logging macro call"))
+        end
+    end
+    push!(kwargs, Expr(:kw, key, esc(value)))
+end
+
 function process_logmsg_exs(_orig_module, _file, _line, level, message, exs...)
     @nospecialize
     local _group, _id
@@ -472,12 +483,12 @@ function process_logmsg_exs(_orig_module, _file, _line, level, message, exs...)
                 _line = esc(v)
             else
                 # Copy across key value pairs for structured log records
-                push!(kwargs, Expr(:kw, k, esc(v)))
+                push_logmsg_kwarg!(kwargs, k, v)
             end
         elseif ex isa Expr && ex.head === :... # Keyword splatting
             push!(kwargs, esc(ex))
         else # Positional arguments - will be converted to key value pairs automatically.
-            push!(kwargs, Expr(:kw, Symbol(ex), esc(ex)))
+            push_logmsg_kwarg!(kwargs, Symbol(ex), ex)
         end
     end
 
