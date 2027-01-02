@@ -595,6 +595,61 @@ let # lifting `isa` through Core.ifelse
     @test count(iscall((src, isa)), src.code) == 0
 end
 
+# lifting `isa` to the elements of `tuple` calls, which are not needed then (#42007)
+let IF = Union{Int,Float64}
+    src = code_typed1((Bool,IF,IF,Float64)) do c, x, y, z
+        a, b = c ? (x, z) : (z, y)
+        a + b
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    # more than one element decides, and a leaf that is not a tuple
+    src = code_typed1((Bool,Bool,IF,IF)) do c, d, x, y
+        isa(c ? (x, y) : d ? (y, x) : nothing, Tuple{Int,Float64})
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    src = code_typed1((Vector{Float64},Int,Int)) do xs, lo, hi
+        for x in xs
+            lo, hi = x < lo ? (x, hi) : x > hi ? (lo, x) : (lo, hi)
+        end
+        lo + hi
+    end
+    @test !any(src.code) do @nospecialize x
+        iscall((src, tuple), x) && argextype(x.args[2], src) isa Union
+    end
+
+    # a tuple at the end of a block that turns out to be dead
+    src = code_typed1((Bool,IF)) do c, x
+        r = Ref(true)
+        isa(c ? nothing : r[] ? (x, 1.0) : (Base.inferencebarrier(x)::IF, 1.0), Tuple{Int,Float64})
+    end
+    @test count(iscall((src, tuple)), src.code) == 0
+
+    # the tuples come after the `isa`
+    count_int_float = function (n::Int, x::IF, y::IF)
+        t, s = nothing, 0
+        for i in 1:n
+            s += isa(t, Tuple{Int,Float64})
+            t = isodd(i) ? (x, y) : (y, x)
+        end
+        return s
+    end
+    ir = first(only(Base.code_ircode(count_int_float, (Int,IF,IF))))
+    @test count(iscall((ir, tuple)), ir.stmts.stmt) == 0
+    ir.argtypes[1] = Tuple{}
+    let f = Core.OpaqueClosure(ir)
+        @test (f(4, 1, 2.0), f(4, 2.0, 1), f(4, 1, 2), f(4, 1.0, 2.0)) == (2, 1, 0, 0)
+    end
+
+    # the type of a tuple does not tell which type an element is
+    ir = first(only(Base.code_ircode((Bool,Any)) do c, x
+        isa(c ? (x,) : (x, x), Tuple{Type{Int}})
+    end))
+    ir.argtypes[1] = Tuple{}
+    @test Core.OpaqueClosure(ir)(true, Int) === isa(Base.inferencebarrier((Int,)), Tuple{Type{Int}})
+end
+
 # `isa` must not be lifted when its second argument may not be a type, since it throws then
 lift_isa_nontype(b::Bool, e::Bool) = isa(b ? 1 : 3.0, e ? Union{Int, String} : 1)
 let src = code_typed1(lift_isa_nontype, (Bool, Bool))
