@@ -767,6 +767,22 @@ end
     end
 end
 
+@testset "BufferStream readline while its condition is locked" begin
+    # A reader that waits for the lock of the condition must not hold the iolock, or a task
+    # on the same thread that needs the iolock blocks the thread forever.
+    s = Base.BufferStream()
+    reader = @lock s.cond begin
+        reader = @async readline(s)
+        while !istaskstarted(reader)
+            yield()
+        end
+        close(Timer(0)) # takes the iolock
+        reader
+    end
+    write(s, "abc\n")
+    @test fetch(reader) == "abc"
+end
+
 @test flush(IOBuffer()) === nothing # should be a no-op
 
 # pr #19461
