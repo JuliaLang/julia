@@ -2462,6 +2462,14 @@ let x, y, x
     @test repr(UnionAll(z, UnionAll(x, UnionAll(y, Tuple{z,y,x})))) == "Tuple{a, a2, a1} where {a, a1, a2}"
 end
 
+# a name is not repeated in a `where` clause, even if the outer variable occurs only in a bound (#50246)
+let x = TypeVar(:a), y = TypeVar(:b, Ref{x}), z = TypeVar(:a), w = TypeVar(:b, Ref{z})
+    T = UnionAll(x, UnionAll(y, UnionAll(z, UnionAll(w, Tuple{y,w}))))
+    @test repr(T) == "Tuple{b, b1} where {a, b<:Ref{a}, a1, b1<:Ref{a1}}"
+    @test sprint((io, T) -> Base.show_tuple_as_call(io, :f, T; hasfirst=false), T) ==
+        "(::b, ::b1) where {a, b<:Ref{a}, a1, b1<:Ref{a1}}"
+end
+
 let x = TypeVar(:_, Number), y = TypeVar(:_, Number)
     @test repr(UnionAll(x, UnionAll(y, Pair{x,y}))) == "Pair{_1, _2} where {_1<:Number, _2<:Number}"
     @test repr(UnionAll(y, UnionAll(x, Pair{x,y}))) == "Pair{_2, _1} where {_1<:Number, _2<:Number}"

@@ -42,7 +42,7 @@ let err = try
     errstr = String(take!(io))
     @test occursin("  ambig(x, y::Integer)\n    @ $curmod_str", errstr)
     @test occursin("  ambig(x::Integer, y)\n    @ $curmod_str", errstr)
-    @test occursin("Possible fix, define\n  ambig(::Integer, ::Integer)", errstr)
+    @test occursin("Possible fix, define\n  $(curmod_prefix)ambig(::Integer, ::Integer)", errstr)
 end
 
 @test_warn "declares type variable S but does not use it" @eval ambig_with_bounds(x, ::Int, ::T) where {T<:Integer,S} = 0
@@ -55,7 +55,55 @@ let err = try
     io = IOBuffer()
     Base.showerror(io, err)
     lines = split(String(take!(io)), '\n')
-    @test lines[end-1] == "  ambig_with_bounds(::$Int, ::$Int, ::T) where T<:Integer"
+    @test lines[end-1] == "  $(curmod_prefix)ambig_with_bounds(::$Int, ::$Int, ::T) where T<:Integer"
+end
+
+# The suggested definition can be copied (#43519, #53123, #50246)
+module AmbigHint
+    export ambig_exported, AmbigExported
+    struct P{A} end
+    struct AmbigExported end
+    ambig_exported(x::Integer, y) = 1
+    ambig_exported(x, y::Int) = 1
+    ==(x::Integer, y) = 1
+    ==(x, y::Int) = 1
+    AmbigExported(x::Integer, y) = 1
+    AmbigExported(x, y::Int) = 1
+    (::AmbigExported)(x::Integer, y) = 1
+    (::AmbigExported)(x, y::Int) = 1
+    g(x::S, y) where {A, S<:P{A}} = 1
+    g(x, y::S) where {A, S<:P{A}} = 1
+    h(x::AbstractVector{S}, y) where {S<:Number} = 1
+    h(x, y::AbstractVector{S}) where {S<:Integer} = 1
+    const U = Union{Number, Matrix{Tuple{Float64, Float64}}, Vector{Tuple{Float64, Float64}}}
+    k(x::U, y, z...) = 1
+    k(x, y::U, z::U...) = 1
+end
+module AmbigHintUser
+    using ..AmbigHint
+end
+@testset "suggested definition for $f" for (f, args, suggestion) in Any[
+        (AmbigHint.ambig_exported, (1, 1), "$AmbigHint.ambig_exported(::Integer, ::$Int)"),
+        (AmbigHint.AmbigExported, (1, 1), "$AmbigHint.AmbigExported(::Integer, ::$Int)"),
+        (AmbigHint.AmbigExported(), (1, 1), nothing),
+        (AmbigHint.:(==), (1, 1), "$AmbigHint.:(==)(::Integer, ::$Int)"),
+        (AmbigHint.g, (AmbigHint.P{1}(), AmbigHint.P{2}()), nothing),
+        (AmbigHint.h, ([1.0], [1]), nothing),
+        (AmbigHint.k, (1, 1, 1), nothing)]
+    err = try
+        f(args...)
+    catch e
+        e
+    end::MethodError
+    truncated = Ref(false)
+    # the context that the REPL uses, in a module that sees the exported names
+    str = sprint(showerror, err; context=(:displaysize => (24, 80), :module => AmbigHintUser,
+                                          :stacktrace_types_limited => truncated))
+    hint = split(split(str, "Possible fix, define\n  ")[2], '\n')[1]
+    suggestion === nothing || @test hint == suggestion
+    @test !occursin('…', hint)
+    Core.eval(AmbigHintUser, Meta.parse("$hint = :resolved"))
+    @test invokelatest(f, args...) === :resolved
 end
 
 ## Other ways of accessing functions
