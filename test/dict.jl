@@ -1350,23 +1350,21 @@ import Base.PersistentDict
     @testset "HAMT HashState" begin
         key = :key
         h = Base.HAMT.HashState(key)
-        h1 = Base.HAMT.HashState(key, objectid(key), 0, 0)
+        h1 = Base.HAMT.HashState(key, objectid(key), 0)
         h2 = Base.HAMT.HashState(h, key) # reconstruct
         @test h.hash == h1.hash
         @test h.hash == h2.hash
 
-        hs = Base.HAMT.next(h1)
-        @test hs.depth == 1
-        recompute_depth = (Base.HAMT.MAX_SHIFT ÷ Base.HAMT.BITS_PER_LEVEL) + 1
-        for i in 2:recompute_depth
+        # the levels before the last one use every bit of the hash
+        hs = h1
+        bits = UInt(0)
+        while !Base.HAMT.islastlevel(hs)
+            bits |= Base.HAMT.BitmapIndex(hs).x << hs.shift
             hs = Base.HAMT.next(hs)
-            @test hs.depth == i
         end
-        @test hs.depth == recompute_depth
-        @test hs.shift == 0
+        @test bits == objectid(key)
         hsr = Base.HAMT.HashState(hs, key)
         @test hs.hash == hsr.hash
-        @test hs.depth == hsr.depth
         @test hs.shift == hsr.shift
 
         @test Core.Compiler.is_removable_if_unused(Base.infer_effects(Base.HAMT.init_hamt, (Type{Vector{Any}},Type{Int},Vector{Any},Int)))
@@ -1389,6 +1387,45 @@ import Base.PersistentDict
             push!(versions, (dict, copy(ref)))
         end
         @test all(((d, r),) -> Dict{Any, Int}(d) == r, versions)
+    end
+    @testset "different keys with the same objectid" begin
+        # `objectid` does not depend on the type of the value in an inline `Union` field
+        T = NamedTuple{(:a, :b, :c, :d, :e, :f), NTuple{6, Union{Int, UInt}}}
+        keys = Any[T(t) for t in Iterators.product(ntuple(_ -> (1, UInt(1)), 6)...)]
+        @test allequal(objectid, keys)
+        dict = PersistentDict{Any, Int}(1 => 0)
+        ref = IdDict{Any, Int}(1 => 0)
+        same() = length(dict) == length(ref) && all(((k, v),) -> dict[k] === v, ref) &&
+            IdDict{Any, Int}(dict) == ref
+        for (i, k) in enumerate(keys)
+            @test !haskey(dict, k)
+            @test Base.delete(dict, k) == dict
+            dict = PersistentDict(dict, k => i)
+            ref[k] = i
+            @test same()
+        end
+        full = dict
+        for (i, k) in enumerate(keys) # replace
+            dict = PersistentDict(dict, k => -i)
+            ref[k] = -i
+        end
+        @test same()
+        for k in reverse(keys)
+            dict = Base.delete(dict, k)
+            delete!(ref, k)
+            @test !haskey(dict, k)
+            @test same()
+        end
+        @test all(((i, k),) -> full[k] == i, enumerate(keys))
+        @test !isempty(dict)
+        @test isempty(Base.delete(dict, 1))
+
+        # a dict with only such keys
+        a, b = keys
+        dict = PersistentDict{Any, Int}(a => 1, b => 2)
+        @test !isempty(Base.delete(dict, a))
+        @test only(Base.delete(dict, a)) === (b => 2)
+        @test isempty(Base.delete(Base.delete(dict, a), b))
     end
     @testset "basics" begin
         dict = PersistentDict{Int, Int}()
