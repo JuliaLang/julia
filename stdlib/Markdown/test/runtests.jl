@@ -2372,6 +2372,23 @@ end
     end
 end
 
+@testset "nested blocks have the flavor of the document" begin
+    # the flavors differ in interpolation, math, dashes, strikethrough and tables
+    text = "a \$x -- ~~b~~ and \$c\$\n\n| d |\n|---|\n| e |"
+    for flavor in (:common, :github, :julia)
+        for (first, rest) in ("- " => "  ", "1. " => "   ", "[^1]: " => "    ",
+                              "> " => "> ", "!!! note\n    " => "    ")
+            nested = first * replace(text, "\n" => "\n" * rest)
+            block = only(Markdown.parse(nested; flavor).content)
+            content = block isa Markdown.List ? only(block.items) :
+                      block isa Footnote ? block.text : block.content
+            @test MD(content) == Markdown.parse(text; flavor)
+        end
+    end
+    @test Markdown.html(Markdown.parse("- a\n  - b \$x -- c"; flavor = :common)) ==
+        "<ul>\n<li>a<ul>\n<li>b \$x -- c</li>\n</ul></li>\n</ul>\n"
+end
+
 # a package adding a broad `similar` method must not invalidate showing a list
 let script = """
         using Markdown
