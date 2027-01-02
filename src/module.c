@@ -1366,9 +1366,6 @@ JL_DLLEXPORT int jl_is_imported(jl_module_t *m, jl_sym_t *var)
     return b && jl_binding_kind(bpart) == PARTITION_KIND_IMPORTED;
 }
 
-extern _Atomic(const char *) jl_filename;
-extern _Atomic(int) jl_lineno;
-
 static char const dep_message_prefix[] = "_dep_message_";
 
 static void jl_print_dep_message_value(jl_value_t *dep_message) JL_CANSAFEPOINT
@@ -2353,9 +2350,10 @@ void jl_binding_deprecation_warning(jl_binding_t *b)
     jl_binding_dep_message(b, jl_current_task->world_age);
 
     if (jl_options.depwarn != JL_OPTIONS_DEPWARN_ERROR) {
-        if (jl_atomic_load_relaxed(&jl_lineno) != 0) {
-            jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), jl_atomic_load_relaxed(&jl_lineno));
-        }
+        const char *file;
+        int line;
+        if (jl_user_codeloc(&file, &line))
+            jl_printf(JL_STDERR, "  likely near %s:%d\n", file, line);
     }
 
     if (jl_options.depwarn == JL_OPTIONS_DEPWARN_ERROR) {
