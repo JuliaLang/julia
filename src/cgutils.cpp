@@ -447,6 +447,7 @@ static bool type_is_permalloc(jl_value_t *typ)
     if (jl_is_datatype(typ) && jl_is_datatype_singleton((jl_datatype_t*)typ))
         return true;
     return typ == (jl_value_t*)jl_symbol_type ||
+        typ == (jl_value_t*)jl_bool_type ||
         typ == (jl_value_t*)jl_int8_type ||
         typ == (jl_value_t*)jl_uint8_type;
 }

@@ -327,6 +327,77 @@ define void @refine_invariant_load({} addrspace(10)* %a) {
     ret void
 }
 
+@const1 = external global ptr, !julia.constgv !18
+@const2 = external global ptr, !julia.constgv !18
+
+; A choice between constants is permanently rooted, so it needs no root and no write barrier.
+define void @select_of_constants(ptr addrspace(10) %p, i1 %c) {
+; CHECK-LABEL: @select_of_constants
+; CHECK-NOT: %gcframe
+; CHECK-NOT: call void @ijl_gc_queue_root
+; CHECK: ret void
+top:
+    %pgcstack = call ptr @julia.get_pgcstack()
+    br label %L1
+
+L1:
+    %v1 = load ptr, ptr @const1, !tbaa !4
+    %v2 = load ptr, ptr @const2, !tbaa !4
+    %s = select i1 %c, ptr %v1, ptr %v2
+    %v = addrspacecast ptr %s to ptr addrspace(10)
+    store ptr addrspace(10) %v, ptr addrspace(10) %p
+    call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %p, ptr addrspace(10) %v)
+    call void @jl_safepoint()
+    call void @one_arg_boxed(ptr addrspace(10) %v)
+    ret void
+}
+
+define void @phi_of_constants(ptr addrspace(10) %p, i1 %c) {
+; CHECK-LABEL: @phi_of_constants
+; CHECK-NOT: %gcframe
+; CHECK-NOT: call void @ijl_gc_queue_root
+; CHECK: ret void
+top:
+    %pgcstack = call ptr @julia.get_pgcstack()
+    %v1 = load ptr, ptr @const1, !tbaa !4
+    br i1 %c, label %L1, label %L2
+
+L1:
+    %v2 = load ptr, ptr @const2, !tbaa !4
+    br label %L2
+
+L2:
+    %s = phi ptr [ %v1, %top ], [ %v2, %L1 ]
+    %v = addrspacecast ptr %s to ptr addrspace(10)
+    store ptr addrspace(10) %v, ptr addrspace(10) %p
+    call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %p, ptr addrspace(10) %v)
+    call void @jl_safepoint()
+    call void @one_arg_boxed(ptr addrspace(10) %v)
+    ret void
+}
+
+; But an untracked argument may point to any object.
+define void @select_of_constant_and_argument(ptr addrspace(10) %p, i1 %c, ptr %a) {
+; CHECK-LABEL: @select_of_constant_and_argument
+; OPAQUE: %gcframe = alloca ptr addrspace(10), i32 3
+; CHECK: call void @ijl_gc_queue_root
+; CHECK: store ptr addrspace(10) %v, ptr %gc_slot_addr_0
+; CHECK-NEXT: call void @jl_safepoint()
+top:
+    %pgcstack = call ptr @julia.get_pgcstack()
+    br label %L1
+
+L1:
+    %v1 = load ptr, ptr @const1, !tbaa !4
+    %s = select i1 %c, ptr %v1, ptr %a
+    %v = addrspacecast ptr %s to ptr addrspace(10)
+    store ptr addrspace(10) %v, ptr addrspace(10) %p
+    call void (ptr addrspace(10), ...) @julia.object_write_barrier(ptr addrspace(10) %p, ptr addrspace(10) %v)
+    call void @jl_safepoint()
+    call void @one_arg_boxed(ptr addrspace(10) %v)
+    ret void
+}
+
 attributes #0 = { argmemonly norecurse nounwind readonly }
 attributes #1 = { inaccessiblememonly norecurse nounwind }
 
