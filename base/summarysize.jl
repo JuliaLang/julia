@@ -145,7 +145,8 @@ end
 function (ss::SummarySize)(obj::String)
     key = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), obj)
     in!(key, ss.seen) && return 0
-    return (ss.count ? 1 : (Core.sizeof(Int) + Core.sizeof(obj)))
+    # the data comes after its length and is followed by a NUL byte (see jl_alloc_string)
+    return (ss.count ? 1 : (Core.sizeof(Int) + Core.sizeof(obj) + 1))
 end
 
 function (ss::SummarySize)(obj::DataType)
