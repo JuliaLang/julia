@@ -4783,3 +4783,8 @@ for T in (Tuple{Ref{A},B} where {A,B<:A}, Tuple{Ref{<:A},B} where {A,B<:A}, Tupl
 end
 # as an invariant parameter, `A` can't become diagonal, either
 @test (Vector{Tuple{B} where B<:A} where A).body.parameters[1] isa DataType
+
+# a variable in a lower bound can't be replaced by its upper bound
+@test ((Ref(1),),) isa Tuple{Tuple{Ref{>:T}} where T<:Real}
+# as a lower bound, `V` allows `L` to be abstract, but `Int` doesn't
+@test ((1, 'a', 1),) isa Tuple{Tuple{L,L,V} where {V<:Int,L>:V}}

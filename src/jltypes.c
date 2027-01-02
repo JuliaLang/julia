@@ -3513,7 +3513,8 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 {
     may_substitute_ub_ctx_t *ctx = (may_substitute_ub_ctx_t*)ctx_;
     if (v == (jl_value_t*)ctx->var) {
-        // treat as invariant inside vararg, for the sake of this algorithm
+        // treat as invariant inside vararg, for the sake of this algorithm. In a lower bound,
+        // a larger type allows less: `Ref{Int}` is in `Ref{>:T} where T<:Real`, not in `Ref{>:Real}`
         if ((pos & (JL_WALK_INVARIANT | JL_WALK_LB)) || ((pos & JL_WALK_VARARG) && !jl_is_concrete_type(ctx->var->ub)))
             return 1;
         ctx->cov_count++;
@@ -3529,9 +3530,7 @@ static int may_substitute_ub_visit(jl_value_t *v, int pos, jl_typeenv_t *binders
 
 // Check whether `var` may be replaced with its upper bound `ub` in `v where var<:ub`
 // Conditions:
-//  * `var` does not appear in invariant position
-//  * `var` does not appear in the lower bound of another variable (a larger lower
-//    bound makes the type smaller)
+//  * `var` does not appear in invariant position or in the lower bound of another variable
 //  * `var` appears at most once (in covariant position) and not in a `Vararg`
 //    unless the upper bound is concrete (diagonal rule)
 //  * no variable in the upper bound becomes diagonal, if `var` appears outside of other bounds
