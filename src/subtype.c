@@ -2461,7 +2461,11 @@ static int subtype_tuple_varargs(
         int y_same = vy > 1 || (lasty && obviously_egal(yp0, lasty));
         // keep track of number of consecutive identical subtyping
         x_reps = y_same && x_same ? x_reps + 1 : 1;
-        if (x_reps > 2) {
+        // If the length isn't limited, there can be an argument for each component of a union on the
+        // left. If a member of a union on the right was picked, it has to fit for all of them.
+        int all = e->Runions.depth > 0 && (!xp1 || (xlv && !xlv->existential)) &&
+            !jl_has_free_typevars(xp0) && !jl_has_free_typevars(yp0);
+        if (x_reps > 2 && !all) {
             // an identical type on the left doesn't need to be compared to the same
             // element type on the right more than twice.
         }
@@ -2469,7 +2473,8 @@ static int subtype_tuple_varargs(
             !jl_has_free_typevars(xp0) && !jl_has_free_typevars(yp0)) {
             // fast path for repeated elements
         }
-        else if ((e->Runions.depth == 0 ? !jl_has_free_typevars(xp0) : jl_is_concrete_type(xp0)) && !jl_has_free_typevars(yp0)) {
+        else if (all ||
+            ((e->Runions.depth == 0 ? !jl_has_free_typevars(xp0) : jl_is_concrete_type(xp0)) && !jl_has_free_typevars(yp0))) {
             // fast path for separable sub-formulas
             if (!jl_subtype(xp0, yp0))
                 return 0;
