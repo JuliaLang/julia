@@ -443,6 +443,48 @@ let a = []
 end
 """) == 6
 
+# All passes have to look into the value, and must not take the label for a variable
+@testset "break value: $body" for (body, result) in [
+        "(() -> @label l begin; break l (y = (T, x); y); end)()"                 => (Int, 3)
+        "(() -> @label x begin; x > 3 && break x; break x x; end)()"             => 3
+        "(g(::(@label S begin; break S Int; end), y::S) where {S} = y; g(1, x))" => 3
+    ], run in (jl_eval, fl_eval)
+    @test run(@newmod(), "f(x::T) where {T} = $body; f(3)") == result
+end
+
+# As above, but JuliaLowering needs the fix for issue #37690 to see that `y` needs a box
+@test fl_eval(@newmod(), """
+let
+    g = @label l begin; break l (() -> y); end
+    y = 5
+    g()
+end
+""") == 5
+
+# In a macro, the labels and the variables in the value are hygienic, and a label can be escaped
+let mod = @newmod()
+    fl_eval(mod, raw"""
+    macro exit(l, val)
+        :(break $(esc(l)) $(esc(val)))
+    end
+    macro loop(ex)
+        :(@label l for i in 1:3
+            i == 1 && continue l
+            $(esc(ex))
+            @exit(l, (y = i; y))
+        end)
+    end
+    """)
+    @test fl_eval(mod, """
+    let y = 0
+        @label l begin
+            z = @loop(y += 1)
+            z = @loop(break l (y, z))
+        end
+    end
+    """) == (1, 2)
+end
+
 # `break` in `while` condition
 @test jl_eval(test_mod, """
 let
