@@ -644,19 +644,53 @@ end
         end
         valid_as_lattice(ti, true) || return Bottom
         if widev <: Tuple
-            new_fields = Vector{Any}(undef, length(v.fields))
-            for i = 1:length(new_fields)
-                vfi = v.fields[i]
-                if isvarargtype(vfi)
-                    new_fields[i] = vfi
-                else
-                    nfi = new_fields[i] = tmeet(lattice, vfi, widenconst(getfield_tfunc(lattice, t, Const(i))))
+            vfields = v.fields
+            has_va = !isempty(vfields) && isvarargtype(vfields[end])
+            new_fields = nothing
+            if isa(ti, DataType) && ti.name === Tuple.name
+                nti = length(ti.parameters)
+                ti_has_va = nti > 0 && isvarargtype(ti.parameters[end])
+                if !ti_has_va || has_va
+                    nfixed = nti - (ti_has_va ? 1 : 0)
+                    new_fields = Vector{Any}(undef, nfixed)
+                    for i = 1:nfixed
+                        vfi = (!has_va || i < length(vfields)) ? vfields[i] : unwrapva(vfields[end])
+                        nfi = new_fields[i] = tmeet(lattice, vfi, ti.parameters[i])
+                        if nfi === Bottom
+                            return Bottom
+                        end
+                    end
+                    if ti_has_va
+                        tva = ti.parameters[end]
+                        va_el = tmeet(lattice, unwrapva(vfields[end]), unwrapva(tva))
+                        if va_el === Bottom
+                            if isdefined(tva, :N) && isa(tva.N, Int) && tva.N > 0
+                                return Bottom
+                            end
+                        else
+                            va_t = widenconst(va_el)
+                            new_va = isdefined(tva, :N) ? Vararg{va_t, tva.N} : Vararg{va_t}
+                            push!(new_fields, new_va)
+                        end
+                    end
+                end
+            elseif !has_va
+                new_fields = Vector{Any}(undef, length(vfields))
+                for i = 1:length(new_fields)
+                    nfi = new_fields[i] = tmeet(lattice, vfields[i], widenconst(getfield_tfunc(lattice, ti, Const(i))))
                     if nfi === Bottom
                         return Bottom
                     end
                 end
             end
-            return tuple_tfunc(lattice, new_fields)
+            if new_fields !== nothing
+                res = tuple_tfunc(lattice, new_fields)
+                if widenconst(res) <: ti
+                    return res
+                elseif isa(res, PartialStruct)
+                    return PartialStruct(lattice, ti, _getundefs(res), res.fields)
+                end
+            end
         end
         v = widev
     elseif isa(v, PartialOpaque)

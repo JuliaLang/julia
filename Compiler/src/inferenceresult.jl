@@ -15,7 +15,7 @@ function get_nospecializeinfer_argtypes(argtypes::Vector{Any}, cache_argtypes::V
     new_argtypes = Vector{Any}(undef, length(cache_argtypes))
     for i = 1:length(cache_argtypes)
         i_arg = min(i - 1, nargs - 1) # 0-indexed, 0 is the function slot
-        if i_arg > 0 && !iszero(method.nospecialize & (1 << (i_arg - 1)))
+        if 0 < i_arg <= 8 * sizeof(method.nospecialize) && !iszero(method.nospecialize & (Int32(1) << (i_arg - 1)))
             new_argtypes[i] = cache_argtypes[i]
         else
             new_argtypes[i] = argtypes[i]
