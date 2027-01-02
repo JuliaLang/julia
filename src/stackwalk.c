@@ -41,6 +41,9 @@ int jl_unw_get(void *context) { return -1; }
 #ifdef JL_USE_FRAMEHOP
 typedef fh_context jl_unw_here_t;
 static int jl_unw_init_here(bt_cursor_t *cursor, jl_unw_here_t *context, int may_alloc) JL_NOTSAFEPOINT;
+#elif !defined(_OS_WINDOWS_) && !defined(JL_DISABLE_LIBUNWIND)
+typedef unw_context_t jl_unw_here_t;
+#define jl_unw_init_here(cursor, context, may_alloc) (unw_init_local(cursor, context) == 0)
 #else
 typedef bt_context_t jl_unw_here_t;
 #define jl_unw_init_here(cursor, context, may_alloc) jl_unw_init(cursor, context, 0)
@@ -998,15 +1001,36 @@ static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *
 #elif !defined(JL_DISABLE_LIBUNWIND)
 // stacktrace using libunwind
 
+#if defined(_OS_LINUX_) && defined(_CPU_ARM_) && !defined(LLVMLIBUNWIND)
+// On ARM Linux, unw_init_local2 with UNW_INIT_SIGNAL_FRAME takes a `ucontext_t` since
+// libunwind 1.8.4 (https://github.com/libunwind/libunwind/blob/v1.8.4/src/arm/Ginit_local.c).
+// Before that, it took an `unw_context_t`, as unw_init_local still does.
+#  if UNW_VERSION > UNW_VERSION_CODE(1, 8) || \
+      (UNW_VERSION == UNW_VERSION_CODE(1, 8) && UNW_VERSION_EXTRA + 0 >= 4)
+#    define JL_UNW_ARM_SIGNAL_UCONTEXT 1
+#  endif
+#endif
+
 static int jl_unw_init(bt_cursor_t *cursor, bt_context_t *context, int from_signal_handler)
 {
+#if defined(_OS_LINUX_) && defined(_CPU_ARM_)
+    // `unw_context_t` starts with 16 `unsigned long`, which have the same layout as the
+    // `arm_r0` to `arm_pc` fields in `sigcontext`.
+    unw_context_t *uc = (unw_context_t*)&context->uc_mcontext.arm_r0;
+#else
+    unw_context_t *uc = context;
+#endif
 #if !defined(LLVMLIBUNWIND)
-    if (from_signal_handler)
-        return unw_init_local2(cursor, context, UNW_INIT_SIGNAL_FRAME) == 0;
+    if (from_signal_handler) {
+#ifdef JL_UNW_ARM_SIGNAL_UCONTEXT
+        uc = (unw_context_t*)context;
+#endif
+        return unw_init_local2(cursor, uc, UNW_INIT_SIGNAL_FRAME) == 0;
+    }
 #else
     (void)from_signal_handler;
 #endif
-    return unw_init_local(cursor, context) == 0;
+    return unw_init_local(cursor, uc) == 0;
 }
 
 static int jl_unw_step(bt_cursor_t *cursor, int from_signal_handler, uintptr_t *ip, uintptr_t *sp)
