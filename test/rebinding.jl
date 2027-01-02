@@ -554,8 +554,9 @@ end
 # Code cached in one image for the methods of another must be invalidated, before its
 # first call, when a dependency binding or a directly referenced `Main` binding changes.
 # The scans belong to the image that defines the methods: its load defers the one of
-# `read_source` and performs the one of `read_main`. Change `Main` first so that a
-# dependency replacement cannot install a missing `Main` edge for us.
+# `read_source` and performs the one of `read_main`. `read_own` only names a binding of
+# its own image, so its scan is left to the image that has code for it (#65828). Change
+# `Main` first so that a dependency replacement cannot install a missing `Main` edge for us.
 let test_code =
     """
     using Test
@@ -565,6 +566,7 @@ let test_code =
         write(joinpath(load_path, "DeferredBackedgesSource.jl"),
               "module DeferredBackedgesSource
                  const value = 1
+                 read_own() = value
                end")
         Base.compilecache(Base.PkgId("DeferredBackedgesSource"))
         write(joinpath(load_path, "DeferredBackedgesEarlier.jl"),
@@ -576,7 +578,8 @@ let test_code =
         Base.compilecache(Base.PkgId("DeferredBackedgesEarlier"))
         write(joinpath(load_path, "DeferredBackedgesLater.jl"),
               "module DeferredBackedgesLater
-                 import DeferredBackedgesEarlier
+                 import DeferredBackedgesSource, DeferredBackedgesEarlier
+                 precompile(DeferredBackedgesSource.read_own, ())
                  precompile(DeferredBackedgesEarlier.read_source, ())
                  precompile(DeferredBackedgesEarlier.read_main, ())
                end")
@@ -585,22 +588,27 @@ let test_code =
         invokelatest() do
             RU = Base.Compiler.ReinferUtils
             @test RU.image_deps_unreplaced(RU.external_blob_index(DeferredBackedgesLater))
+            own_ci = check_presence(Base.method_instance(DeferredBackedgesSource.read_own, ()), nothing)
             source_ci = check_presence(Base.method_instance(DeferredBackedgesEarlier.read_source, ()), nothing)
             main_ci = check_presence(Base.method_instance(DeferredBackedgesEarlier.read_main, ()), nothing)
-            @test source_ci isa Core.CodeInstance
-            @test main_ci isa Core.CodeInstance
-            for ci in (source_ci, main_ci)
+            for (ci, definer) in ((own_ci, DeferredBackedgesSource),
+                                  (source_ci, DeferredBackedgesEarlier),
+                                  (main_ci, DeferredBackedgesEarlier))
+                @test ci isa Core.CodeInstance
                 @test RU.external_blob_index(ci) == RU.external_blob_index(DeferredBackedgesLater)
-                @test RU.external_blob_index(Base.get_ci_mi(ci).def) == RU.external_blob_index(DeferredBackedgesEarlier)
+                @test RU.external_blob_index(Base.get_ci_mi(ci).def) == RU.external_blob_index(definer)
             end
+            @test !Base.has_image_globalref(Base.get_ci_mi(own_ci).def)
             @test !isdefined(Main, :deferred_backedges_main_value)
             main_world = Base.get_world_counter()
             Core.eval(Main, :(const deferred_backedges_main_value = 7))
             @test main_ci.max_world <= main_world
-            @test source_ci.max_world == typemax(UInt)
+            @test own_ci.max_world == source_ci.max_world == typemax(UInt)
             source_world = Base.get_world_counter()
             Core.eval(DeferredBackedgesSource, :(const value = 2))
+            @test own_ci.max_world <= source_world
             @test source_ci.max_world <= source_world
+            @test invokelatest(DeferredBackedgesSource.read_own) === 2
             @test invokelatest(DeferredBackedgesEarlier.read_source) === 2
             @test invokelatest(DeferredBackedgesEarlier.read_main) === 7
         end

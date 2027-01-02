@@ -218,6 +218,11 @@ invalidate_code_for_globalref!(gr::GlobalRef, invalidated_bpart::Core.BindingPar
 # Not every access records an edge (one inference left on the runtime path does not), so this
 # source scan is what covers them, and it must ask the same question the edge check asks:
 # `binding_changed_since_require_world`, not just "was this binding repartitioned".
+#
+# If no binding was replaced, a method of the image that is being loaded only needs the backedges from
+# bindings of other images (`image_backedges_only`). Those within the image were saved with it if it has
+# code for the method, else they are not needed yet. This does not hold for a method of an earlier image:
+# if that has no code for the method, nothing scanned it, so it needs the backedges from all bindings.
 function scan_new_method!(method::Method, world::UInt, image_backedges_only::Bool)
     isdefined(method, :source) || return
     isa(method.source, MaybeCompressed) || return
@@ -250,12 +255,12 @@ names_main(method::Method) = method.module === Core.Main || !isa(method.source, 
     ccall(:jl_method_has_root, Cint, (Any, Any), method, Core.Main) != 0
 
 # Return whether the scan can be deferred, scanning methods that reference `Main` now.
-function defers_image_scan(method::Method, world::UInt)
+function defers_image_scan(method::Method, world::UInt, image_backedges_only::Bool)
     isdefined(method, :source) || return false
     isa(method.source, MaybeCompressed) || return false
-    has_image_globalref(method) || return false
+    image_backedges_only && !has_image_globalref(method) && return false
     names_main(method) || return true
-    _scan_method_source!(method, world, true)
+    _scan_method_source!(method, world, image_backedges_only)
     return false
 end
 
@@ -266,7 +271,7 @@ end
 function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::UInt)
     deferred = Method[]
     for item in internal_methods
-        if item isa Method && defers_image_scan(item, world)
+        if item isa Method && defers_image_scan(item, world, true)
             push!(deferred, item)
         end
     end
@@ -277,7 +282,7 @@ function defer_image_scans!(internal_methods::Vector{Any}, image::UInt, world::U
         method isa Method || continue
         (method.did_scan_source & 0x1) == 0x0 || continue
         external_blob_index(method) == image && continue
-        defers_image_scan(method, world) || continue
+        defers_image_scan(method, world, false) || continue
         earlier === nothing && (earlier = IdSet{Method}())
         method in earlier && continue
         push!(earlier, method)
