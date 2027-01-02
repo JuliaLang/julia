@@ -2190,6 +2190,14 @@ end
     @test_throws TypeError range(; length=5.5)
 end
 
+@testset "issue #46245: error for floating-point step with unsuitable endpoints" begin
+    err = ArgumentError("cannot construct range from start::Missing, step::Float64 and stop::Missing")
+    @test_throws err missing:0.1:missing
+    @test_throws err range(missing, missing; step=0.1)
+    err = ArgumentError("cannot construct range from start::ComplexF64, step::Float32 and stop::ComplexF64")
+    @test_throws err 1.0im:0.1f0:2.0im
+end
+
 @testset "issue #23300#issuecomment-371575548" begin
     for (start, stop) in ((-5, 5), (-5.0, 5), (-5, 5.0), (-5.0, 5.0))
         @test @inferred(range(big(start), stop=big(stop), length=11)) isa LinRange{BigFloat}
