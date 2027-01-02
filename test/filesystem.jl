@@ -1,5 +1,30 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
+@testset "open flags of Linux" begin
+    if Sys.islinux()
+        (; JL_O_DIRECT, JL_O_DIRECTORY, JL_O_NOATIME, JL_O_PATH, JL_O_TMPFILE) = Base.Filesystem
+        # not every file system supports these two
+        @test JL_O_DIRECT != 0
+        @test JL_O_TMPFILE & JL_O_DIRECTORY == JL_O_DIRECTORY != JL_O_TMPFILE
+        mktemp() do path, io
+            write(path, "abc")
+            for flag in (JL_O_NOATIME, JL_O_PATH)
+                file = Base.Filesystem.open(path, flag)
+                F_GETFL = 3
+                flags = ccall(:fcntl, Cint, (RawFD, Cint, Cint...), fd(file), F_GETFL)
+                @test flags & flag == flag != 0
+                @test filesize(file) == 3
+                if flag == JL_O_PATH
+                    @test_throws Base.IOError read!(file, zeros(UInt8, 3))
+                else
+                    @test read!(file, zeros(UInt8, 3)) == b"abc"
+                end
+                close(file)
+            end
+        end
+    end
+end
+
 mktempdir() do dir
 
     # Create test file
