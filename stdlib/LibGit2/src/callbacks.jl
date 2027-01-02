@@ -33,10 +33,19 @@ Return `true` if the `private_key` file requires a passphrase, `false` otherwise
 function is_passphrase_required(private_key::AbstractString)
     !isfile(private_key) && return false
 
-    # In encrypted private keys, the second line is "Proc-Type: 4,ENCRYPTED"
     return open(private_key) do f
-        readline(f)
-        readline(f) == "Proc-Type: 4,ENCRYPTED"
+        header = readline(f)
+        if header == "-----BEGIN OPENSSH PRIVATE KEY-----"
+            # The key is encrypted unless its cipher is "none". The strings are the Base64
+            # encodings of "openssh-key-v1\0" and of "openssh-key-v1\0\0\0\0\4none\0".
+            data = readline(f)
+            return startswith(data, "b3BlbnNzaC1rZXktdjEA") &&
+                !startswith(data, "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUA")
+        elseif header == "-----BEGIN ENCRYPTED PRIVATE KEY-----" # PKCS #8
+            return true
+        else # In other encrypted private keys, the second line is "Proc-Type: 4,ENCRYPTED"
+            return readline(f) == "Proc-Type: 4,ENCRYPTED"
+        end
     end
 end
 
