@@ -850,6 +850,20 @@ isgraphemebreak(c1::AbstractChar, c2::AbstractChar) =
           (UInt32, UInt32, Ref{Int32}), c1, c2, state)
 end
 
+# For emoji sequences, in which zero-width joiners combine several emoji into one character: whether
+# `c` is a printable emoji (Extended_Pictographic in UAX #29) or, if `after_emoji`, a printable
+# character that extends the emoji before it, such as a skin tone or a variation selector.
+# utf8proc has these properties only in the bit fields of a C struct, but by rule GB11 they are what
+# a joiner must follow for there to be no grapheme break before the next emoji.
+function is_emoji_or_extend(c::AbstractChar, after_emoji::Bool)
+    (isascii(c) || isoverlong(c) || !isprint(c)) && return false
+    emoji, joiner = '\U1f600', '\u200d'
+    state = Ref{Int32}(0)
+    isgraphemebreak!(state, after_emoji ? emoji : '\0', c)
+    isgraphemebreak!(state, c, joiner)
+    return !isgraphemebreak!(state, joiner, emoji)
+end
+
 struct GraphemeIterator{S<:AbstractString}
     s::S # original string (for generation of SubStrings)
 end

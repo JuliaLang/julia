@@ -100,6 +100,40 @@
         @test string(unescape_string(string("\\x",string(i,base=16,pad=3),p))) == hp
     end
 
+    @testset "zero-width joiners in emoji sequences (#46982)" begin
+        for s in ("\U1f3f3\ufe0f\u200d\u26a7\ufe0f",       # transgender flag
+                  "\U1f468\u200d\U1f469\u200d\U1f467",     # family
+                  "\U1f468\U1f3fb\u200d\U1f91d\u200d\U1f468\U1f3fd") # skin tones
+            for str in (s, "a$(s)b", s^2, SubString("x$(s)x", 2, 1 + lastindex(s)), GenericString(s))
+                @test escape_string(str) == str
+                @test repr(str) == "\"$str\""
+                @test Meta.parse(repr(str)) == str
+            end
+            @test isascii(escape_string(s; ascii=true))
+            @test unescape_string(escape_string(s; ascii=true)) == s
+        end
+        # joiners are escaped everywhere else
+        for (s, escaped) in (
+                "\u200d"                       => "\\u200d",
+                "a\u200db"                     => "a\\u200db",
+                "\U1f468\u200d"                => "\U1f468\\u200d",
+                "\u200d\U1f469"                => "\\u200d\U1f469",
+                "\U1f468\u200da"               => "\U1f468\\u200da",
+                "a\ufe0f\u200d\U1f469"         => "a\ufe0f\\u200d\U1f469",
+                "\U1f468\u200d\ufe0f\U1f469"   => "\U1f468\\u200d\ufe0f\U1f469",
+                "\U1f468\u200d\u200d\U1f469"   => "\U1f468\\u200d\\u200d\U1f469",
+                "\U1f468\n\u200d\U1f469"       => "\U1f468\\n\\u200d\U1f469",
+                "\U1f468\u200d\xf0\x9f"        => "\U1f468\\u200d\\xf0\\x9f",
+                "\u0915\u094d\u200d\u0937"     => "\u0915\u094d\\u200d\u0937")
+            @test escape_string(s) == escaped
+            @test unescape_string(escaped) == s
+        end
+        # an emoji not in Unicode yet is not printable
+        @test escape_string("\U1f468\u200d\U1fffd\u200d\U1f468") == "\U1f468\\u200d\\U1fffd\\u200d\U1f468"
+        @test escape_string("\U1f468\u200d\U1f469", "\u200d") == "\U1f468\\\u200d\U1f469"
+        @test escape_string("a\u200db"; keep="\u200d") == "a\u200db"
+    end
+
     @testset "unescape_string" begin
         @test "\0" == unescape_string("\\0")
         @test "\1" == unescape_string("\\1")
