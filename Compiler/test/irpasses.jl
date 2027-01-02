@@ -2608,6 +2608,114 @@ end
     @test inserted_phi_collatz(6, Val(true)) == 8
 end
 
+# Folding a branch can show that a block is dead after compaction has passed that block.
+# The block after `@label again` is compacted while the branch back to it still seems possible
+function compact_dead_phi(x::Int, n::Int)
+    a = Ref(false)
+    a[] || @goto check
+    @label again
+    w = n > 1 ? x : nothing
+    w = n > 4 ? w : 2.0
+    w isa Int && (x += w) # the only use of the last `φ` for `w` is a `π`
+    @label check
+    a[] && @goto again
+    return x
+end
+# A dead loop that compaction has not reached yet, in which `again` leads back to itself
+function compact_dead_loop(x::Bool)
+    a = Ref(false)
+    a[] && @goto inside
+    a[] || @goto done
+    @label again
+    if x
+        @label done
+        return
+    end
+    @label inside
+    @goto again
+end
+# Here `v` is undefined on the edge that goes away
+function compact_dead_undef(x::Int, n::Int)
+    a = Ref(false)
+    if x > n
+        v = x
+        @label merge
+        return v
+    end
+    a[] && @goto merge
+    return 0
+end
+for (f, args) in ((compact_dead_phi, (Int, Int)), (compact_dead_loop, (Bool,)),
+                  (compact_dead_undef, (Int, Int)))
+    ir = try
+        Compiler.__set_check_ssa_counts(true)
+        only(Base.code_ircode(f, args))[1]
+    finally
+        Compiler.__set_check_ssa_counts(false)
+    end
+    Compiler.verify_ir(ir)
+end
+# The edge that goes away leads back to a block with a `π` before its `φ`
+let ir = make_ircode(Any[
+        # block 1
+        nothing,
+        # block 2
+        PiNode(Argument(2), Bool),
+        PhiNode(Int32[1, 4], Any[1, 2]),
+        GotoIfNot(true, 2),
+        # block 3
+        ReturnNode(SSAValue(3)),
+    ]; slottypes=Any[Any, Any], ssavaluetypes=Any[Nothing, Bool, Int, Any, Any])
+    ir = Compiler.compact!(ir, true)
+    Compiler.verify_ir(ir)
+    phi = only(filter(stmt -> isa(stmt, PhiNode), ir.stmts.stmt))
+    @test phi.values == Any[1]
+end
+# Block 3 turns out to be dead after compaction has passed it. The `φᶜ` must not refer to it, and
+# the `unreachable` that takes the place of its last `ϒ` must stay, although nothing uses it.
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(8),
+        # block 2
+        GotoIfNot(false, 5),
+        # block 3
+        UpsilonNode(1),
+        UpsilonNode(2),
+        # block 4
+        UpsilonNode(3),
+        GotoIfNot(true, 3),
+        # block 5
+        ReturnNode(0),
+        # block 6
+        PhiCNode(Any[SSAValue(3), SSAValue(4), SSAValue(5)]),
+        ReturnNode(SSAValue(8)),
+    ]; ssavaluetypes=Any[Any, Any, Int, Int, Int, Any, Any, Int, Any], verify=false)
+    ir[SSAValue(4)][:flag] |= Compiler.IR_FLAGS_REMOVABLE
+    ir = Compiler.compact!(ir, true)
+    Compiler.verify_ir(ir)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(3)
+    @test ir[SSAValue(last(ir.cfg.blocks[3].stmts))][:stmt] === ReturnNode()
+end
+# An `ϒ` that was inserted before compacting is in the block that it was inserted into
+let ir = make_ircode(Any[
+        # block 1
+        EnterNode(4),
+        # block 2
+        Expr(:leave, SSAValue(1)),
+        # block 3
+        ReturnNode(0),
+        # block 4
+        PhiCNode(Any[]),
+        ReturnNode(SSAValue(4)),
+    ])
+    upsilon = Compiler.NewInstruction(UpsilonNode(1), Int)
+    push!(ir[SSAValue(4)][:stmt].values, Compiler.insert_node!(ir, SSAValue(2), upsilon))
+    ir = Compiler.compact!(ir, true)
+    phic = only(filter(stmt -> isa(stmt, PhiCNode), ir.stmts.stmt))
+    @test ir[only(phic.values)][:stmt] === UpsilonNode(1)
+end
+
 # JuliaLang/julia#65450: when SROA forwards the stored value to a field read, it must keep
 # the type inference narrowed the read to, even if the stored value has a wider type
 getfield_objects_narrowed65450(src::CodeInfo) = all(src.code) do @nospecialize stmt

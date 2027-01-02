@@ -298,6 +298,9 @@ let cases = Pair{String,Compiler.IRCode}[
         "φ node 4 takes a value over the exception edge from block 1" =>
             make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
                 PhiNode(Int32[1], Any[2]), ReturnNode(SSAValue(4))]; verify=false),
+        "Block 4 has the PhiC node 4, but block 4 leads there without an exception" =>
+            make_ircode(Any[EnterNode(4), Expr(:leave, SSAValue(1)), ReturnNode(1),
+                PhiCNode(Any[]), GotoNode(4)]; verify=false),
         # a non-φ statement among the φ nodes is checked like an operand
         "Left over slot detected in converted IR" =>
             make_ircode(Any[GotoIfNot(true, 3), GotoNode(3), PhiNode(Int32[1, 2], Any[1, 2]),
@@ -1112,9 +1115,25 @@ function catch_loop_header_undef(n)
     end
     return y
 end
-for (f, argtypes) in ((catch_loop_header, (Base.RefValue{Int},)), (catch_loop_header_undef, (Int,)))
+# a loop that never repeats
+function catch_loop_header_dead(x)
+    try
+        error()
+    catch
+        while Ref(false)[]
+            x += 1
+        end
+    end
+    return x
+end
+for (f, argtypes) in ((catch_loop_header, (Base.RefValue{Int},)), (catch_loop_header_undef, (Int,)),
+                      (catch_loop_header_dead, (Int,)))
     ir = first(only(Base.code_ircode(f, argtypes)))
     @test (Compiler.verify_ir(ir); true)
+end
+# only `x` changes in the loop, so `r` needs no `φ`
+let ir = first(only(Base.code_ircode(catch_loop_header, (Base.RefValue{Int},))))
+    @test count(stmt -> isa(stmt, PhiNode), ir.stmts.stmt) == 1
 end
 @test catch_loop_header(Ref(0)) == 4
 @test catch_loop_header_undef(2) == 2
