@@ -768,6 +768,29 @@ end
 @test !Compiler.type_more_complex(Tuple{Vararg{Tuple{}}}, Tuple{Vararg{Tuple}}, Core.svec(), 0, 0, 0)
 @test  Compiler.type_more_complex(Tuple{Vararg{Tuple}}, Tuple{Vararg{Tuple{}}}, Core.svec(), 0, 0, 0)
 
+# issue #59918: the parameters of a `Tuple` type can be values
+let c = Tuple{Ref{Int}, 2}
+    for (t, r) in (Tuple{Ref{Ref{Int}}, 2} => Tuple{Ref, 2},
+                   Tuple{Ref{Ref{Int}}, 1} => Tuple{Ref, 1}, # smaller integers are not more complex
+                   Tuple{Ref{Ref{Int}}, 3} => Tuple{Ref, Any},
+                   Tuple{Ref{Ref{Int}}, :a} => Tuple{Ref, Any},
+                   Tuple{Ref{Ref{Int}}, Complex{Int}} => Tuple{Ref, Complex},
+                   Tuple{Ref{Ref{Int}}, Vararg{3}} => Tuple{Ref, Vararg{Any}},
+                   Tuple{Ref{Ref{Int}}, 2, 2} => Tuple{Ref, Vararg{Any}})
+        @test t <: r
+        @test Compiler.limit_type_size(t, c, Union{}, 100, 0) == r
+        @test Compiler.limit_type_size(Type{t}, Type{c}, Union{}, 100, 0) == Type{<:r}
+    end
+    @test Compiler.limit_type_size(Tuple{Ref{Ref{Int}}, 2}, Tuple{Ref{Int}, n} where n, Union{}, 100, 0) == Tuple{Ref, Any}
+end
+f59918(::Type{Tuple{T, n}}, k) where {T, n} = k == 0 ? T : f59918(Tuple{Vector{T}, n}, k - 1)
+@test Type{Vector{Vector{Int}}} <: Base.infer_return_type(k -> f59918(Tuple{Int, 0}, k), (Int,)) <: Type
+g59918(::Type{Tuple{T, n}}, k) where {T, n} = k == 0 ? n : g59918(Tuple{Vector{T}, n + 1}, k - 1)
+@test Base.infer_return_type(k -> g59918(Tuple{Int, 1}, k), (Int,)) == Any
+h59918(::Type{T}, k) where {T} = k == 0 ? T :
+    h59918(Tuple{T, Tuple{Int, 1}, Tuple{Int, 2}, Tuple{Int, 3}, Tuple{Vector{Int}, 4}}, k - 1)
+@test Base.infer_return_type(k -> h59918(Tuple{Int}, k), (Int,)) <: Type
+
 # issue #51694
 @test Compiler.type_more_complex(
        Base.Generator{Base.Iterators.Flatten{Vector{Bool}}, typeof(identity)},
@@ -881,6 +904,8 @@ tuplemerge_test(Tuple{ComplexF64, ComplexF64, ComplexF32}, Tuple{Vararg{Union{Co
     Tuple{Vararg{Complex}}, false)
 tuplemerge_test(Tuple{}, Tuple{Complex, Vararg{Union{ComplexF32, ComplexF64}}},
     Tuple{Vararg{Complex}})
+tuplemerge_test(Tuple{Int, 1}, Tuple{String, 2}, Tuple{Union{Int, String}, Any}) # issue #59918
+tuplemerge_test(Tuple{Int, 1}, Tuple{Int}, Tuple)
 @test Compiler.tmerge(Tuple{}, Union{Nothing, Tuple{ComplexF32, ComplexF32}}) ==
     Union{Nothing, Tuple{}, Tuple{ComplexF32, ComplexF32}}
 @test Compiler.tmerge(Tuple{}, Union{Nothing, Tuple{ComplexF32}, Tuple{ComplexF32, ComplexF32}}) ==
