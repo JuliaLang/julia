@@ -597,10 +597,18 @@ first_linenode(lnn::LineNumberNode) = lnn
 # well-formed syntax after expansion is done.
 #
 # Most of the complexity here is LineNumberNode absorption logic: linenodes are
-# always considered provenance if unquoted, then removed in certain forms.  If
-# `src` is not a linenode, it is assumed to be a better provenance source, so
-# linenodes in `e` are not used for provenance, but still removed (exception:
-# macrocall's linenode takes priority).
+# always considered provenance of the code after them, then removed in certain
+# forms.  Linenodes in quoted code only count within the quoted code.  Code
+# without a linenode is located at `src`.
+
+# Source of the code after `lnn`, if `src` is that of the code before.  If `src` is
+# a Syntax, the Expr is interpolated there.  Keep this location too: the textref
+# is `[:interpolated src]` with `lnn` as its source.
+function _linenode_source(src::SourceAttrType, lnn::LineNumberNode)
+    src isa Syntax || return lnn
+    at = head(src) === :interpolated ? src[1] : src
+    @mknode(at; head=:interpolated, source=lnn, children=Syntax[at])
+end
 
 function _first_linenode(e::Expr)
     if e.head === :macrocall
@@ -626,7 +634,7 @@ _unescape_lnn(@nospecialize(e)) =
 
 # Linenodes usually apply to the following form, but some forms contain the
 # relevant line node as an argument.
-function _get_inner_lnn(e::Expr, default::LineNumberNode)
+function _get_inner_lnn(e::Expr, default::SourceAttrType)
     if e.head === :struct || e.head === :macrocall
         something(_first_linenode(e), default)
     elseif (e.head === :quote || e.head === :inert) &&
@@ -668,23 +676,26 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
         @mknode(;head=:identifier, value=String(e), source=src, context)
     elseif e isa QuoteNode
         v = e.value
-        src = src isa LineNumberNode && v isa Expr ?
-            something(first_linenode(v), src) : src
-        cid, _ = _expr_to_syntax(v, context, src, true)
+        # If there are no linenodes in `v`, line 0 keeps `syntax_to_expr` from adding any
+        v_src = v isa Expr ? _linenode_source(src, first_linenode(v)) : src
+        cid, _ = _expr_to_syntax(v, context, v_src, true)
         @mknode(;head=:inert, source=src, children=Syntax[cid], context)
     elseif e isa Expr
         h = e.head
         if h === :value || h === :identifier
             error("expr heads :value and :identifier are reserved")
         end
-        src = old_src = src isa LineNumberNode ? _get_inner_lnn(e, src) : src
+        outer_src = src
+        inner_src = _get_inner_lnn(e, src)
+        src = old_src = inner_src isa LineNumberNode ?
+            _linenode_source(src, inner_src) : src
         cs = Syntax[]
         rm_linenodes = h in (:block, :toplevel)
         quoted |= h in (:quote, :inert)
         for arg in e.args
             if rm_linenodes && (lnn = quoted ? arg : _unescape_lnn(arg);
                                 lnn isa LineNumberNode)
-                src isa LineNumberNode && (src = lnn)
+                src = _linenode_source(src, lnn)
             else
                 cid, src = _expr_to_syntax(arg, context, src, quoted)
                 push!(cs, cid)
@@ -692,11 +703,10 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
         end
         if h === :macrocall
             length(cs) >= 2 || error("macrocall Expr requires a name and location around $(_first_linenode(e))")
-            @mknode(;head=h, source=something(_first_linenode(e), old_src),
-                    children=deleteat!(cs, 2), context)
-        else
-            @mknode(;head=h, source=old_src, children=cs, context)
+            deleteat!(cs, 2)
         end
+        h in (:quote, :inert) && (src = outer_src)
+        @mknode(;head=h, source=old_src, children=cs, context)
     elseif (e isa Core.SSAValue || e isa Core.SlotNumber) && !quoted
         error("SSAValue and SlotNumber objects should not occur in an AST")
     elseif e isa GlobalRef
@@ -707,9 +717,9 @@ function _expr_to_syntax(@nospecialize(e), context::SyntaxContext,
         # We may want additional special cases for other types where
         # `Base.isa_ast_node(e)`, but `:value` should be fine for most, since
         # most are produced in or after lowering
-        if e isa LineNumberNode && src isa LineNumberNode
+        if e isa LineNumberNode
             # linenode outside of block or toplevel
-            src = e
+            src = _linenode_source(src, e)
         end
         @mknode(;head=:value, value=e, source=src, context)
     end

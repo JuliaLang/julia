@@ -15,6 +15,123 @@ function test_byte_precise(di::Core.DebugInfo, nstmts::Int)
     end
 end
 
+@testset "Interpolated Exprs with linenodes" begin
+    mod = Module()
+    # (func, file, line) of the frames from the caller of `error` to `name`
+    function thrown_frames(name, args...)
+        frames = try
+            Base.invokelatest(@invokelatest(getglobal(mod, name)), args...)
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        i = findfirst(x->x.func===name, frames)
+        return [(x.func, x.file, x.line) for x in frames[2:i]]
+    end
+    method_loc(name) = let m = only(methods(@invokelatest(getglobal(mod, name))))
+        (m.file, m.line)
+    end
+    function setvar(name, val)
+        Core.eval(mod, Expr(:global, name))
+        @invokelatest setglobal!(mod, name, val)
+    end
+    mexp = Symbol("macro expansion")
+    def_jl = Symbol("def.jl")
+    ex = setvar(:ex, JuliaSyntax.parseall(Expr, """
+        begin
+            function whole(x)                 # 2
+                y = x
+                error(y)
+            end
+            whole_kw(x; k=1) = error(x)       # 6
+            function whole_closure(x)
+                map(x) do y
+                    error(y)                  # 9
+                end
+            end
+            struct Whole
+                Whole(x) = error(x)           # 13
+            end
+            @generated function whole_gen(x)
+                quote
+                    error(x)                  # 17
+                end
+            end
+        end
+        """; filename="def.jl").args[end])
+    setvar(:exs, filter(x->x isa Expr, ex.args))
+    setvar(:some_code, JuliaSyntax.parseall(Expr, """
+        begin
+            y = 1
+            z = y
+            error(z)                          # 4
+        end
+        """; filename="def.jl").args[end])
+    setvar(:no_linenode, :(error(1)))
+
+    # Methods in the Expr are located there, as with `eval(ex)`
+    for code in ("@eval \$ex", "@eval begin; \$(exs...); end", "eval(ex)")
+        JuliaLowering.include_string(mod, code, "eval.jl")
+        @test method_loc(:whole) == (def_jl, 2)
+        @test thrown_frames(:whole, 1) == [(:whole, def_jl, 4)]
+        @test method_loc(:whole_kw) == (def_jl, 6)
+        @test all(==((def_jl, 6)), [x[2:3] for x in thrown_frames(:whole_kw, 1)])
+        @test thrown_frames(:whole_closure, [1])[1][2:3] == (def_jl, 9)
+        @test method_loc(:Whole) == (def_jl, 13)
+        @test thrown_frames(:Whole, 1) == [(:Whole, def_jl, 13)]
+        @test thrown_frames(:whole_gen, 1)[1][2:3] == (def_jl, 17)
+    end
+
+    # If it is only a part of a method, both locations are shown, unless they are
+    # on the same line
+    for file in ("eval.jl", "def.jl")
+        JuliaLowering.include_string(mod, """
+            @eval function part(x)
+                y = x
+                \$some_code                    # 3
+            end
+            @eval part_first(x) =
+                \$some_code                    # 6
+            @eval function part_no_linenode(x)
+                y = x
+                \$no_linenode                  # 9
+            end
+            @eval part_same_line(x) = \$(:(begin; y = x; error(y); end))   # 11
+            """, file)
+        file = Symbol(file)
+        @test method_loc(:part) == (file, 1)
+        @test thrown_frames(:part, 1) == [(mexp, def_jl, 4), (:part, file, 3)]
+        @test thrown_frames(:part_first, 1) == [(mexp, def_jl, 4), (:part_first, file, 6)]
+        @test thrown_frames(:part_no_linenode, 1) == [(:part_no_linenode, file, 9)]
+        @test thrown_frames(:part_same_line, 1) == [(:part_same_line, file, 11)]
+    end
+
+    # Quoted code keeps its linenodes, or stays without them
+    quoted = setvar(:quoted, JuliaSyntax.parseall(Expr, """
+        quote
+            a
+            b
+        end
+        """; filename="def.jl").args[end])
+    quotenode = setvar(:quotenode, QuoteNode(Expr(:block, :a, :b)))
+    JuliaLowering.include_string(mod, """
+        @eval get_quoted() = \$quoted
+        @eval get_quotenode() = \$quotenode
+        """, "eval.jl")
+    @test @invokelatest(mod.get_quoted()) == quoted.args[1]
+    @test @invokelatest(mod.get_quotenode()) == quotenode.value
+
+    # Errors in lowering show the bad code and its linenode
+    setvar(:invalid, Expr(:block, LineNumberNode(123, "def.jl"), Expr(:(=), 1, 2)))
+    err = try
+        JuliaLowering.include_string(mod, "@eval \$invalid", "eval.jl")
+    catch e
+        e
+    end
+    @test occursin("def.jl:123", sprint(showerror, err))
+    @test occursin("Expression: 1", sprint(showerror, err))
+end
+
 @testset "SourceByteTable roundtrip" begin
     st_thunk = jl_lower(test_mod, JuliaSyntax.parsestmt(SyntaxTree, "1 + 2 - \n 3"); edition=JL_NEW_EDITION)
     st = st_thunk[1]
@@ -300,16 +417,14 @@ end
     parse_at(str, filename, first_line) =
         JuliaSyntax.parsestmt(SyntaxTree, str; filename, first_line)
 
-    # `Expr` into `Syntax`: a macrocall has the location of its LineNumberNode,
-    # and its arguments have that of the interpolation.
+    # `Expr` into `Syntax`: a macrocall and its arguments have the location of its
+    # LineNumberNode.
     JuliaLowering.eval(test_mod, :(interp_x = 1))
     interp_expr(ex) = JuliaLowering.expr_to_est(ex, parse_at("ex", "caller.jl", 100))
     let ex = Expr(:macrocall, GlobalRef(GC, Symbol("@preserve")),
                   LineNumberNode(200, Symbol("callee.jl")), :interp_x, :(error("foo")))
-        @test thrown_frames(interp_expr(ex)) == [
-            (Symbol("macro expansion"), Symbol("caller.jl"), 100)
-            (Symbol("top-level scope"), Symbol("callee.jl"), 200)
-        ]
+        @test thrown_frames(interp_expr(ex)) ==
+            [(Symbol("top-level scope"), Symbol("callee.jl"), 200)]
     end
     let ex = Expr(:macrocall, GlobalRef(Base, Symbol("@generated")),
                   LineNumberNode(200, Symbol("callee.jl")), :(f_interp_gen(x) = :(x)))
