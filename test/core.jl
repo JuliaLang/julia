@@ -818,6 +818,9 @@ let ft = Base.inferencebarrier(fieldtype)
         @test_throws BoundsError ft(Tuple{Int,String}, -2^32 + 1)
         @test ft(Tuple{Int,Vararg{String}}, 2^32 + 1) === String
     end
+    @test ft(Union{Type, NamedTuple{(:name,), Tuple{Int}}}, :name) === Int
+    @test ft(Union{Type{T} where T<:Real, Tuple{Float64}}, 1) === Float64
+    @test_throws TypeError ft(Union{Type{T} where T<:Real, Type{String}}, :name)
 end
 
 # issue #22624, more circular definitions
