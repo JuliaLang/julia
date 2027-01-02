@@ -17,6 +17,20 @@ const PIO16_LO = 0x1.1a62633145c07p-57
     return t - MAGIC_ROUND_CONST(T), Int64(reinterpret(Signed, t) - reinterpret(Signed, MAGIC_ROUND_CONST(T)))
 end
 
+# x*y + z, rounded once like fma(x, y, z), for a z that nearly cancels x*y: z plus the rounded
+# product must be exact. Without a hardware fma, where fma is a slow software emulation, the rounding
+# error of the product comes from two_mul and is added last; for Float32, the product and the sum are
+# exact in Float64.
+@assume_effects :consistent @inline function fma_cancel(x::Float64, y::Float64, z::Float64)
+    Core.Intrinsics.have_fma(Float64) && return fma_float(x, y, z)
+    p, e = two_mul(x, y)
+    return (z + p) + e
+end
+@assume_effects :consistent @inline function fma_cancel(x::Float32, y::Float32, z::Float32)
+    Core.Intrinsics.have_fma(Float32) && return fma_float(x, y, z)
+    return Float32(Float64(x)*Float64(y) + Float64(z))
+end
+
 ## Payne-Hanek
 
 # Bits of 1/2π, after a zero word that lets paynehanek read the word before the first one
@@ -117,12 +131,12 @@ end
 # finite a. Float16 and Float32 return (z, n), with z in Float32 and Float64 respectively; Float64
 # returns (rh, rl, n), with the reduced angle π/16*z = rh + rl in radians.
 
-# Radians, Float16 (in Float32). 16/π ≈ Float32(INV_PIO16) + 2.0546042f-7, and the fma subtracts n
-# from the exact product of a with the first part, so only the small remainder is rounded.
+# Radians, Float16 (in Float32). 16/π ≈ Float32(INV_PIO16) + 2.0546042f-7, and fma_cancel subtracts
+# n from the exact product of a with the first part, so only the small remainder is rounded.
 @inline function rem_pio16(a::Float16)
     af = Float32(a)
     id, n = roundmul(af, Float32(INV_PIO16))
-    return muladd(af, 2.0546042f-7, fma(af, Float32(INV_PIO16), -id)), n
+    return muladd(af, 2.0546042f-7, fma_cancel(af, Float32(INV_PIO16), -id)), n
 end
 
 # Radians, Float32 (in Float64). For a < 2^26, 16/π is split so that the high part times a is exact.
@@ -140,21 +154,21 @@ end
 end
 
 # Radians, Float64. For a < 2^30, π/16 = PIO16_HI + PIO16_LO + P3: n*PIO16_HI is subtracted
-# exactly with an fma and n*PIO16_LO with Fast2Sum, keeping its rounding error and n*P3 in rl.
+# exactly with fma_cancel and n*PIO16_LO with Fast2Sum, keeping its rounding error and n*P3 in rl.
 # Larger arguments use Payne-Hanek.
 @inline function rem_pio16(a::Float64)
     n, k = roundmul(a, INV_PIO16)
-    rh0 = fma(-n, PIO16_HI, a) # exact
-    t = n*PIO16_LO
+    rh0 = fma_cancel(-n, PIO16_HI, a) # exact
+    t, te = two_mul(n, PIO16_LO)
     rh = rh0 - t
-    rl = ((rh0 - rh) - t) - fma(n, -0x1.f1976b7ed8fbcp-113, fma(n, PIO16_LO, -t))
+    rl = ((rh0 - rh) - t) - muladd(n, -0x1.f1976b7ed8fbcp-113, te)
     return rh, rl, k
 end
 @inline function rem_pio16_large(a::Float64)
     n, z_hi, z_lo = paynehanek(a)
     # π/16*(z_hi + z_lo) as hi + lo
-    rh = z_hi*PIO16_HI
-    return rh, fma(z_hi, PIO16_HI, -rh) + muladd(z_lo, PIO16_HI, z_hi*PIO16_LO), n
+    rh, e = two_mul(z_hi, PIO16_HI)
+    return rh, e + muladd(z_lo, PIO16_HI, z_hi*PIO16_LO), n
 end
 
 trig16_limit_hi(::typeof(rem_pio16), ::Float32) = Float32(0x1p26)
@@ -177,8 +191,8 @@ end
 # π/16*k + rh + rl, rounded to Float64
 @inline function add_kpio16(rh::Float64, rl::Float64, k::Int64)
     kf = Float64(k)
-    kh = kf*PIO16_HI
-    return add22condh(rh, rl, kh, muladd(kf, PIO16_LO, fma(kf, PIO16_HI, -kh)))
+    kh, e = two_mul(kf, PIO16_HI)
+    return add22condh(rh, rl, kh, muladd(kf, PIO16_LO, e))
 end
 
 function rem2pi(x::Float64, ::RoundingMode{:Nearest})

@@ -1183,6 +1183,32 @@ end
     end
 end
 
+@testset "Float64 trig functions don't need fma" begin
+    # On CPUs without a hardware fma, `fma` calls the slow `Base.fma_emulated`
+    emulates_fma(f, types...) = occursin("fma_emulated", sprint(show, code_typed(f, types)))
+    @test emulates_fma(fma, Float64, Float64, Float64)
+    for (rem16, fs) in (Base.Math.rem_pio16 => (sin, cos, sincos, tan),
+                        Base.Math.rem_pi16 => (sinpi, cospi, sincospi, tanpi),
+                        Base.Math.rem_deg16 => (sind, cosd, sincosd, tand)), f in fs
+        @test !emulates_fma(f, Float64)
+        @test !emulates_fma(Base.Math.trig16_slow, typeof(f), typeof(rem16), Float64)
+    end
+    @test !emulates_fma(Base.Math.rem_pio16_large, Float64)
+    @test !emulates_fma(rem2pi, Float64, RoundingMode{:Nearest})
+end
+
+@testset "accuracy of Float64 trig functions near multiples of π/16" begin
+    # These need the exact rounding errors of the products in the reductions and the kernel
+    ulps(r, ref) = Float64(abs(r - ref) / eps(Float64(ref)))
+    ks = [1:64; 2.0 .^ (7:32); 2.0 .^ (7:32) .+ 1]
+    for f in (sin, cos, tan)
+        @test maximum(ulps(f(x), f(big(x))) for k in ks for x in nextfloat.(k*(π/16), -2:2)) < 0.53
+    end
+    for f in (sinpi, cospi, tanpi)
+        @test maximum(ulps(f(x), f(big(x))) for k in 1:2:63 for d in 2.0 .^ (-45:-5) for x in (k/16 - d, k/16 + d)) < 0.53
+    end
+end
+
 @testset "atan #23383" begin
     for T in (Float32, Float64)
         @test atan(T(NaN)) === T(NaN)

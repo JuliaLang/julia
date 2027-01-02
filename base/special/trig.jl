@@ -91,12 +91,19 @@ end
     return muladd(sz, c0, muladd(-omc, s0, s0)), muladd(-sz, s0, muladd(-omc, c0, c0))
 end
 
+# x*y + z as an unevaluated sum hi + lo, for |x*y| <= |z|/2 or z == 0, so that z - hi is exact
+# (Sterbenz). hi doesn't use muladd: LLVM would merge its product with the one in the fallback of
+# fma_cancel, which cannot be fused, before it knows whether there is a hardware fma.
+@assume_effects :consistent @inline function muladd_hilo(x::Float64, y::Float64, z::Float64)
+    hi = Core.Intrinsics.have_fma(Float64) ? fma_float(x, y, z) : x*y + z
+    return hi, fma_cancel(x, y, z - hi)
+end
+
 # For Float64: returns sin(π n/16 + r) and cos(π n/16 + r) for r = rh + rl with |r| <= π/32,
-# each as an unevaluated sum hi + lo. The high part sin(π n/16) + cos(π n/16)*rh is rounded once
-# by an fma, and a second fma gives its rounding error: sin(π n/16) - sh is exact (Sterbenz),
-# since |cos(π n/16)*rh| <= 0.494|sin(π n/16)| unless sin(π n/16) == 0, and similarly for cos.
-# The other terms are below 2^-7, so they only need Float64 accuracy and are combined with as few
-# operations as possible.
+# each as an unevaluated sum hi + lo. The high part sin(π n/16) + cos(π n/16)*rh and its rounding
+# error come from muladd_hilo, since |cos(π n/16)*rh| <= 0.494|sin(π n/16)| unless
+# sin(π n/16) == 0, and similarly for cos. The other terms are below 2^-7, so they only need Float64
+# accuracy and are combined with as few operations as possible.
 @inline function sincos16_kernel_hilo(rh::Float64, rl::Float64, n::Int64)
     s0h, s0l = sinpi16_table_hilo(n)
     c0h, c0l = sinpi16_table_hilo(n + 8)
@@ -108,12 +115,12 @@ end
                    muladd(r2, 0.008333333333303527, -0.16666666666666663))
     Q = muladd(r4, muladd(r2, 2.4794226240351404e-5, -0.0013888888211012165),
                    muladd(r2, 0.04166666666642064, -0.4999999999999997))
-    sr = fma(rh*r2, P, rl) # sin(r) - rh
-    cr = r2*Q              # cos(r) - 1
-    sh = fma(c0h, rh, s0h)
-    sl = fma(c0h, sr, fma(s0h, cr, fma(c0l, rh, s0l) + fma(c0h, rh, s0h - sh)))
-    ch = fma(-s0h, rh, c0h)
-    cl = fma(-s0h, sr, fma(c0h, cr, fma(-s0l, rh, c0l) + fma(-s0h, rh, c0h - ch)))
+    sr = muladd(rh*r2, P, rl) # sin(r) - rh
+    cr = r2*Q                 # cos(r) - 1
+    sh, se = muladd_hilo(c0h, rh, s0h)
+    sl = muladd(c0h, sr, muladd(s0h, cr, muladd(c0l, rh, s0l) + se))
+    ch, ce = muladd_hilo(-s0h, rh, c0h)
+    cl = muladd(-s0h, sr, muladd(c0h, cr, muladd(-s0l, rh, c0l) + ce))
     return sh, sl, ch, cl
 end
 @inline function sincos16_kernel(rh::Float64, rl::Float64, n::Int64)
@@ -131,7 +138,7 @@ end
     ce = (ch - c) + cl
     ic = inv(c)
     q = s*ic
-    return ifelse(iszero(c), q, muladd(fma(-q, c, s) + muladd(-q, ce, se), ic, q))
+    return ifelse(iszero(c), q, muladd(fma_cancel(-q, c, s) + muladd(-q, ce, se), ic, q))
 end
 @inline function tan16(z::Union{Float32, Float64}, n::Int64)
     si, co = sincos16_kernel(z, n)
@@ -162,8 +169,8 @@ end
     t = 16*a
     n = round(t)
     z = t - n
-    rh = PIO16_HI*z
-    return rh, muladd(PIO16_LO, z, fma(PIO16_HI, z, -rh)), unsafe_trunc(Int64, n)
+    rh, e = two_mul(PIO16_HI, z)
+    return rh, muladd(PIO16_LO, z, e), unsafe_trunc(Int64, n)
 end
 
 # Degrees: 11.25 is exact, and for a < 2^48 (all finite Float16) both n*11.25 and a - n*11.25
@@ -186,8 +193,8 @@ end
 @inline function rem_deg16(a::Float64)
     fn, k = roundmul(a, 4/45)
     d = a - 11.25*fn
-    rh = 0x1.1df46a2529d39p-6*d
-    return rh, muladd(0x1.5c1d8becdd291p-62, d, fma(0x1.1df46a2529d39p-6, d, -rh)), k
+    rh, e = two_mul(0x1.1df46a2529d39p-6, d)
+    return rh, muladd(0x1.5c1d8becdd291p-62, d, e), k
 end
 
 # The reductions above and rem_pio16 are valid for trig16_limit_lo(rem16, a) < a <
@@ -272,8 +279,8 @@ trig16_nan(::Union{typeof(sincos), typeof(sincospi), typeof(sincosd)}, x) = (x, 
 trig16_limit_lo(::Union{typeof(rem_pi16), typeof(rem_deg16)}, ::Float64) = 0x1p-1000
 @inline function mul_small(c_hi::Float64, c_lo::Float64, x::Float64)
     s = abs(x)*0x1p200
-    p = c_hi*s
-    r = fma(c_hi, s, -p) + c_lo*s
+    p, e = two_mul(c_hi, s)
+    r = e + c_lo*s
     y = p*0x1p-200
     cx = y >= floatmin(Float64) ? (p + r)*0x1p-200 : y + ((p - y*0x1p200) + r)*0x1p-200
     return copysign(cx, x)

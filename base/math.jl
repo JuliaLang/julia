@@ -25,7 +25,7 @@ using .Base: sign_mask, exponent_mask, exponent_one,
             significand_bits, exponent_bits, exponent_bias,
             exponent_raw_max, clamp, clamp!, two_mul
 
-using Core.Intrinsics: sqrt_llvm, min_float, max_float
+using Core.Intrinsics: sqrt_llvm, min_float, max_float, fma_float
 
 using .Base: IEEEFloat
 
