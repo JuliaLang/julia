@@ -112,10 +112,11 @@ end
 
 const CSI = "\x1b["
 
-cmove_up(t::UnixTerminal, n) = write(t.out_stream, "$(CSI)$(n)A")
-cmove_down(t::UnixTerminal, n) = write(t.out_stream, "$(CSI)$(n)B")
-cmove_right(t::UnixTerminal, n) = write(t.out_stream, "$(CSI)$(n)C")
-cmove_left(t::UnixTerminal, n) = write(t.out_stream, "$(CSI)$(n)D")
+# A count of 0 stands for the default, which is 1, so moving by 0 must not write anything.
+cmove_up(t::UnixTerminal, n) = n > 0 ? write(t.out_stream, "$(CSI)$(n)A") : 0
+cmove_down(t::UnixTerminal, n) = n > 0 ? write(t.out_stream, "$(CSI)$(n)B") : 0
+cmove_right(t::UnixTerminal, n) = n > 0 ? write(t.out_stream, "$(CSI)$(n)C") : 0
+cmove_left(t::UnixTerminal, n) = n > 0 ? write(t.out_stream, "$(CSI)$(n)D") : 0
 cmove_line_up(t::UnixTerminal, n) = (cmove_up(t, n); cmove_col(t, 1))
 cmove_line_down(t::UnixTerminal, n) = (cmove_down(t, n); cmove_col(t, 1))
 cmove_col(t::UnixTerminal, n) = (write(t.out_stream, '\r'); n > 1 && cmove_right(t, n-1))
