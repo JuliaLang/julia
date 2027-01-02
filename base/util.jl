@@ -151,10 +151,10 @@ See also [`print`](@ref), [`println`](@ref), [`show`](@ref).
 Return a julia command similar to the one of the running process.
 Propagates any of the `--cpu-target`, `--sysimage`, `--compile`, `--sysimage-native-code`,
 `--compiled-modules`, `--pkgimages`, `--inline`, `--check-bounds`, `--optimize`, `--min-optlevel`, `-g`,
-`--code-coverage`, `--code-coverage-mode`, `--track-allocation`, `--color`, `--startup-file`,
-and `--depwarn` command line arguments that are not at their default values.
+`--code-coverage`, `--code-coverage-mode`, `--track-allocation`, `--color`, `--startup-file`, `--quiet`,
+`--compress-sysimage`, and `--depwarn` command line arguments that are not at their default values.
 
-Among others, `--math-mode`, `--warn-overwrite`, and `--trace-compile` are notably not propagated currently.
+Among others, `--banner`, `--math-mode`, `--warn-overwrite`, and `--trace-compile` are notably not propagated currently.
 
 Unless set to `nothing`, the `cpu_target` keyword argument can be used to override the CPU target set for the running process.
 
@@ -169,6 +169,12 @@ To get the julia command without propagated command line arguments, `julia_cmd()
 !!! compat "Julia 1.9"
     The keyword argument `cpu_target` was added in 1.9.
     The flag `--pkgimages` was added in Julia 1.9.
+
+!!! compat "Julia 1.13"
+    The flag `--compress-sysimage` was added in Julia 1.13.
+
+!!! compat "Julia 1.14"
+    The flag `--quiet` was added in Julia 1.14.
 """
 function julia_cmd(julia=joinpath(Sys.BINDIR, julia_exename()); cpu_target::Union{Nothing,String} = nothing)
     opts = JLOptions()
