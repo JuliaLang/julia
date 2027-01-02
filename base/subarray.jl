@@ -230,7 +230,8 @@ function view(A::AbstractArray, I::Vararg{Any,M}) where {M}
     J = map(i->unalias(A,i), to_indices(A, I))
     @boundscheck checkbounds(A, J...)
     J′ = rm_singleton_indices(ntuple(Returns(true), Val(ndims(A))), J...)
-    unsafe_view(_maybe_reshape_parent(A, index_ndims(J′...)), J′...)
+    A′ = _maybe_first_dim(A, J′...)
+    unsafe_view(_maybe_reshape_parent(A′, index_ndims(J′...)), J′...)
 end
 
 # Ranges implement getindex to return recomputed ranges; use that for views, too (when possible)

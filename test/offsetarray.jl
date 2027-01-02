@@ -939,6 +939,36 @@ end
     @test v[Base.IdentityUnitRange(2:3)] == OffsetArray(2:3, 2:3)
 end
 
+@testset "arrays of CartesianIndex{1} and CartesianIndex{0} without trailing dimensions" begin
+    A = reshape(collect(1:12), 4, 3)
+    B = copy(A)
+    L = OffsetArray(view(B, :, 2:2), -1:2, 5:5)
+    @test IndexStyle(L) == IndexLinear()
+    @testset for V in (L,
+                       PermutedDimsArray(PermutedDimsArray(L, (2, 1)), (2, 1)),
+                       view(B, Base.IdentityUnitRange(2:4), 2:2),
+                       view(L, :, 5:5))
+        i, k = extrema(axes(V, 1))
+        a, b = V[i, end], V[k, end]
+        O = [CartesianIndex()]
+        for (inds, X) in ((([CartesianIndex(k), CartesianIndex(i)],), [b, a]),
+                          (([CartesianIndex(k) CartesianIndex(i)],), [b a]),
+                          (([CartesianIndex(k)], O), [b;;]),
+                          ((O, k), [b]),
+                          ((k, O), [b]),
+                          (([i, k], O), [a; b;;]),
+                          ((O, :), permutedims(V[:, end:end])))
+            @test V[inds...] == view(V, inds...) == X
+            V[inds...] = -X
+            @test B == [x in X ? -x : x for x in A]
+            V[inds...] .= X
+            @test B == A
+        end
+        @test_throws BoundsError V[[CartesianIndex(k + 1)]]
+        @test_throws BoundsError view(V, [CartesianIndex(i - 1)])
+    end
+end
+
 @testset "mapreduce with OffsetRanges" begin
     r = 5:100
     a = OffsetArray(r, 2)
