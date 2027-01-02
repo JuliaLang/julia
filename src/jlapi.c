@@ -1354,6 +1354,12 @@ static char *abspathlist(const char *in, int resolve_symlinks) JL_NOTSAFEPOINT
     return out;
 }
 
+// Make the paths of an `@<paths>` option absolute. `@` with no path tracks the current directory.
+static char *abstrackedpath(const char *in) JL_NOTSAFEPOINT
+{
+    return in[0] ? abspathlist(in, 1) : absrealpath(in, 0);
+}
+
 static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bindir)
 {
     libsupport_init();
@@ -1430,9 +1436,10 @@ static void jl_resolve_sysimg_location(JL_IMAGE_SEARCH rel, const char* julia_bi
         jl_options.machine_file = absrealpath(jl_options.machine_file, 0);
     if (jl_options.output_code_coverage)
         jl_options.output_code_coverage = absformat(jl_options.output_code_coverage);
-    if (jl_options.tracked_path) // `@` with no path tracks the current directory
-        jl_options.tracked_path = jl_options.tracked_path[0] ? abspathlist(jl_options.tracked_path, 1) :
-                                                               absrealpath(jl_options.tracked_path, 0);
+    if (jl_options.tracked_path)
+        jl_options.tracked_path = abstrackedpath(jl_options.tracked_path);
+    if (jl_options.malloc_tracked_path)
+        jl_options.malloc_tracked_path = abstrackedpath(jl_options.malloc_tracked_path);
     // symlinks are kept, since these match the paths of source files as they were loaded
     if (jl_options.coverage_exclude)
         jl_options.coverage_exclude = abspathlist(jl_options.coverage_exclude, 0);

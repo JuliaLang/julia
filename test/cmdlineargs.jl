@@ -801,7 +801,7 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             rm(outfile)
             cd(foo) do
                 @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --code-coverage=@.$sep../Foobar`) == "$foo$sep$foobar"
-                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
+                @test readchomp(`$cov_exename -e 'print(unsafe_string(Base.JLOptions().malloc_tracked_path))' --track-allocation=@.$sep../Foobar`) == "$foo$sep$foobar"
             end
             @test contains(readchomp(`$cov_exename --code-coverage=@$foo$sep$foobar -e 'print(Base.julia_cmd())'`),
                            "--code-coverage=@$foo$sep$foobar")
@@ -829,6 +829,34 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             basefile = abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "base", "Base.jl")
             @test !Base.tracked_path_overlaps_sysimage("$foo$sep$foobar")
             @test Base.tracked_path_overlaps_sysimage("$foo$sep$basefile")
+        end
+
+        # coverage and allocation tracking each keep their own path, in either order
+        mktempdir() do parent
+            parent = realpath(parent)
+            covdir = mkdir(joinpath(parent, "cov"))
+            memdir = mkdir(joinpath(parent, "mem"))
+            write(joinpath(covdir, "f.jl"), "f(x) = (x, x)\nf(1)\n")
+            write(joinpath(memdir, "g.jl"), "g(x) = (x, x)\ng(1)\n")
+            srcfile = joinpath(parent, "main.jl")
+            write(srcfile, """
+                include("cov/f.jl")
+                include("mem/g.jl")
+                h(x) = (x, x)
+                println([Base.Compiler.is_effect_free(Base.infer_effects(fgh, (Int,))) for fgh in (f, g, h)])
+                foreach(println, Base.julia_cmd())
+                """)
+            flags = ["--code-coverage=@$covdir", "--track-allocation=@$memdir"]
+            for flags in (flags, reverse(flags))
+                effect_free, cmd... = readlines(`$cov_exename $flags $srcfile`)
+                @test effect_free == "Bool[0, 0, 1]" # instrumented under either path
+                @test flags ⊆ cmd
+                for (path, ext) in (joinpath(covdir, "f.jl") => ".cov", joinpath(memdir, "g.jl") => ".mem")
+                    reports = filter(!=(path), readdir(dirname(path), join=true))
+                    @test last.(splitext.(reports)) == [ext]
+                    foreach(rm, reports)
+                end
+            end
         end
 
         # excluded files record nothing and are optimized as without coverage

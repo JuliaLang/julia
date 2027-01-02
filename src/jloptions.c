@@ -177,6 +177,7 @@ JL_DLLEXPORT void jl_init_options(void) JL_NOTSAFEPOINT
                         0, // target_sanitize_thread
                         0, // target_sanitize_address
                         NULL, // coverage_exclude
+                        NULL, // malloc_tracked_path
     };
     jl_options_initialized = 1;
 }
@@ -872,7 +873,7 @@ restart_switch:
                     malloclog = JL_LOG_NONE;
                 else if (!strncmp(optarg, "@", 1)) {
                     malloclog = JL_LOG_PATH;
-                    jl_options.tracked_path = optarg + 1; // skip `@`
+                    jl_options.malloc_tracked_path = optarg + 1; // skip `@`
                 }
                 else
                     jl_errorf("julia: invalid argument to --track-allocation (%s)", optarg);
