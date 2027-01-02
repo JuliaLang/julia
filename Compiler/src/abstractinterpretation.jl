@@ -1990,14 +1990,26 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
     # (widened) stateordonet, which has not yet been fully analyzed in the loop above
     state.valtype = state.statetype = Bottom
     state.may_have_terminated = Nothing <: state.stateordonet_widened
-    while state.valtype !== Any
-        nounion = typeintersect(state.stateordonet_widened, Tuple{Any,Any})
-        if nounion !== Union{} && !isa(nounion, DataType)
-            # nounion is of a type we cannot handle
-            state.valtype = Any
-            break
+    while true
+        if !(state.stateordonet_widened <: Union{Nothing,Tuple{Any,Any}})
+            # The splat takes the first two fields of whatever `iterate` returns, and throws
+            # if there are fewer. We model that only for tuples of length 2.
+            push!(ret, Vararg{Any})
+            iterateresult[] = AbstractIterationResult(ret, AbstractIterationInfo(calls, false), Effects())
+            return true
         end
-        if nounion === Union{} || (nounion.parameters[1] <: state.valtype && nounion.parameters[2] <: state.statetype)
+        nounion = typeintersect(state.stateordonet_widened, Tuple{Any,Any})
+        if nounion === Union{}
+            valtype = nstatetype = Union{}
+        elseif isa(nounion, DataType)
+            valtype, nstatetype = nounion.parameters
+        else
+            # We give up on the type of the values here, but not on the states:
+            # we need the effects of `iterate` for each of them.
+            valtype = Any
+            nstatetype = widenconst(getfield_tfunc(𝕃ᵢ, nounion, Const(2)))
+        end
+        if valtype <: state.valtype && nstatetype <: state.statetype
             # reached a fixpoint or iterator failed/gave invalid answer
             if !hasintersect(state.stateordonet_widened, Nothing)
                 # ... but cannot terminate
@@ -2012,8 +2024,8 @@ function (inferiterate_2arg::InferIterate2Arg)(interp, sv)
             end
             break
         end
-        state.valtype = tmerge(state.valtype, nounion.parameters[1])
-        state.statetype = tmerge(state.statetype, nounion.parameters[2])
+        state.valtype = tmerge(state.valtype, valtype)
+        state.statetype = tmerge(state.statetype, nstatetype)
         state.call2future = abstract_call_known(
             interp, iteratef, ArgInfo(nothing, Any[Const(iteratef), itertype, state.statetype]),
             StmtInfo(true, false), vtypes, sv)::Future{CallMeta}
