@@ -2060,6 +2060,11 @@ function _hash_fib(A, h::UInt)
     return hash_uint(h)
 end
 
+# Not inferred for an array of unknown dimensions, as new `Int(::Integer)` methods would invalidate it
+typeof(function _hash_large end).name.max_methods = UInt8(1)
+_hash_large(A, h::UInt) = _hash_fib(A, h)
+_hash_large(A::AbstractVector, h::UInt) = _hash_fib(A, h)
+
 """
     union_split(f, x, ts::Tuple{Vararg{Val}}, args...)
 
@@ -2118,7 +2123,7 @@ function hash_shaped(A, h0::UInt, eltype_hint=())
         @nexprs 8 i -> h = hash_mix_linear(p_i, h)
         return hash_uint(h)
     else
-        return _hash_fib(A, h)
+        return _hash_large(A, h)::UInt
     end
 end
 
