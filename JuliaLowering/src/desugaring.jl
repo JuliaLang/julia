@@ -1338,17 +1338,26 @@ end
 #-------------------------------------------------------------------------------
 # Expand assignments
 
+# The head to use for making `name` constant.  Unescaped names in the expansion of
+# an old macro are locals here, even at top level, so `const` has no effect on
+# them.  (flisp makes them name-mangled global constants instead.)
+function constdecl_head(name)
+    is_flisp_compat(name) && !is_base_layer(name.context) ?
+        :assign_or_constdecl_if_global : :constdecl
+end
+
 # Expand UnionAll definitions, eg `X{T} = Y{T,T}`
 function expand_unionall_def(ctx, srcref, lhs, rhs, is_const=true)
     if numchildren(lhs) <= 1
         throw(LoweringError(lhs, "empty type parameter list in type alias"))
     end
     name = lhs[1]
+    k = is_const ? constdecl_head(name) : :assign_or_constdecl_if_global
     expand_forms_2(
         ctx,
         @ast ctx srcref [:block
             rr := [:where rhs lhs[2:end]...]
-            [is_const ? :constdecl : :assign_or_constdecl_if_global name rr]
+            [k name rr]
             [:removable rr]
         ]
     )
@@ -1401,9 +1410,10 @@ function expand_assignment(ctx, ex, is_const=false)
     elseif is_identifier_like(lhs)
         if is_const
             rr = ssavar(ctx, ex)
+            k = constdecl_head(lhs)
             @ast ctx ex [:block
                 sink_assignment(ctx, ex, rr, expand_forms_2(ctx, rhs))
-                [:constdecl lhs rr]
+                [k lhs rr]
                 [:removable rr]
             ]
         else

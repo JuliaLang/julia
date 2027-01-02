@@ -912,6 +912,67 @@ end
     end
 end
 
+# `const` applies to each assigned name separately.  Names that are escaped or
+# GlobalRefs are constants, also inside of `::`, tuples, etc. created by the macro
+# (#63282).  Unescaped names stay private to the expansion.
+@testset "(AI) compat: `const` from the macro body" for (ctx, mod, run) in [
+    ("flisp reference (delete if fail)", fl_mod, x->fl_eval(fl_mod, x)),
+    ("jl edition=JL_OLD_EDITION", jl_mod, x->jl_eval(jl_mod, x; edition=JL_OLD_EDITION)),
+    ("jl edition=JL_NEW_EDITION", jl_mod, x->jl_eval(jl_mod, x; edition=JL_NEW_EDITION))]
+
+    # evaluate the call of an old macro that returns `ex`
+    function run_expansion(ex)
+        fl_eval(test_mod, :(macro old_const(); $(QuoteNode(ex)); end))
+        @invokelatest run(:($test_mod.@old_const))
+    end
+    is_const_with_value(name, val) = @invokelatest(Base.isdefinedglobal(mod, name)) &&
+        @invokelatest(isconst(mod, name)) && @invokelatest(getglobal(mod, name)) === val
+
+    # each of these assigns 1 to a, and 2 to b
+    @testset for f in Any[
+            (a, b)->:(const $a = 1; const $b = 2)
+            (a, b)->:(const $a::Int = 1.0; const $b::Int = 2.0)
+            (a, b)->:(if true; const $a::Int = 1; const $b::Int = 2; end)
+            (a, b)->:(const ($a, $b) = (1, 2))
+            (a, b)->:(const ($a, ($b::Int,)) = (1, (2.0,)))
+            (a, b)->:(const ($a, $b)::Tuple{Int, Int} = (1, 2))
+            (a, b)->:(const ($a, private_c, $b) = (1, 0, 2))
+        ], wrap in (esc, s->GlobalRef(mod, s))
+        @gensym a b
+        ex = f(wrap(a), wrap(b))
+        run_expansion(ex)
+        @test is_const_with_value(a, 1) context=(ctx, ex)
+        @test is_const_with_value(b, 2) context=(ctx, ex)
+    end
+
+    @gensym a b
+    run_expansion(:(const (; $(esc(a)), $(esc(b))) = $(NamedTuple{(a, b)}((1, 2)))))
+    @test is_const_with_value(a, 1) context=ctx
+    @test is_const_with_value(b, 2) context=ctx
+
+    @gensym a b
+    run_expansion(:(const ($(esc(a)), $(esc(b))...) = (1, 2, 3)))
+    @test is_const_with_value(a, 1) context=ctx
+    @test is_const_with_value(b, (2, 3)) context=ctx
+
+    # `const` is ignored on functions
+    @gensym a
+    run_expansion(:(const $(esc(a))(x) = x + 1))
+    @test @invokelatest(getglobal(mod, a))(1) == 2 context=ctx
+
+    @test run_expansion(quote
+        const private_a = 1
+        const private_b::Int = 2.0
+        const (private_c, private_d) = (3, 4)
+        const private_f(x) = x + 1
+        (private_a, private_b, private_c, private_d, private_f(4))
+    end) === (1, 2, 3, 4, 5) context=ctx
+    for name in (:private_a, :private_b, :private_c, :private_d, :private_f)
+        @test !@invokelatest(Base.isdefinedglobal(mod, name)) context=ctx
+        @test !@invokelatest(Base.isdefinedglobal(test_mod, name)) context=ctx
+    end
+end
+
 # The hygiene exemption above applies only within the scope containing the
 # `global` declaration: the declaration creates a global in the calling module,
 # but other references to the same name elsewhere in the expansion are still
