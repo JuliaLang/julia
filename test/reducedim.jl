@@ -250,6 +250,38 @@ for (tup, rval, rind) in [((1,), [5.0 5.0 6.0], [CartesianIndex(2,1) CartesianIn
     @test isequal(maximum!(copy(rval), A, init=false), rval)
 end
 
+@testset "findmin!/findmax! with init=false" begin
+    # the old value and index stay unless there is a better value
+    @test findmin!([1], [7], [3, 4], init=false) == ([1], [7])
+    @test findmin!([3], [7], [4, 3], init=false) == ([3], [7])
+    @test findmin!([5], [7], [4, 3], init=false) == ([3], [2])
+    @test findmax!([5], [7], [3, 4], init=false) == ([5], [7])
+    @test findmax!([4], [7], [4, 3], init=false) == ([4], [7])
+    @test findmax!([1], [7], [3, 4], init=false) == ([4], [2])
+    # also if the old index is 0
+    @test findmin!([1], [0], [3, 4], init=false) == ([1], [0])
+    @test findmax!([5], [0], [3, 4], init=false) == ([5], [0])
+    # unordered values
+    @test isequal(findmin!([NaN], [7], [3.0, 4.0], init=false), ([NaN], [7]))
+    @test isequal(findmax!([3.0], [7], [4.0, NaN], init=false), ([NaN], [2]))
+    @test isequal(findmin!([missing], [7], [3, NaN], init=false), ([missing], [7]))
+    # nothing to reduce
+    @test findmin!([1], [7], Int[], init=false) == ([1], [7])
+    @test findmax!([1], [7], Int[], init=false) == ([1], [7])
+
+    A = [1 5 6;
+         5 2 4]
+    I0 = CartesianIndex(7, 7)
+    @test findmin!([3 1 4], [I0 I0 I0], A, init=false) ==
+        ([1 1 4], [CartesianIndex(1, 1) I0 I0])
+    @test findmin!([0; 3;;], [I0; I0;;], A, init=false) ==
+        ([0; 2;;], [I0; CartesianIndex(2, 2);;])
+    @test findmax!([3 7 6], [I0 I0 I0], A, init=false) ==
+        ([5 7 6], [CartesianIndex(2, 1) I0 I0])
+    @test findmax!([8; 4;;], [I0; I0;;], A, init=false) ==
+        ([8; 5;;], [I0; CartesianIndex(2, 1);;])
+end
+
 @testset "findmin/findmax transformed arguments, numeric values" begin
     A = [1.0 -5.0 -6.0;
          -5.0 2.0 4.0]

@@ -1028,9 +1028,9 @@ for (fname, op) in [(:sum, :add_sum), (:prod, :mul_prod),
 end
 
 ##### findmin & findmax #####
-# The initial values of Rval are not used if the corresponding indices in Rind are 0.
-#
-function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
+# If `init` is true, an index of 0 in Rind means that there is no value in Rval yet.
+# Otherwise, the initial values of Rval are always used, whatever their indices are.
+function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}, init::Bool=true) where {T,N}
     (isempty(Rval) || isempty(A)) && return Rval, Rind
     check_reducedims(Rval, A)
     for i = 1:N
@@ -1052,7 +1052,7 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
             for i in axes(A,1)
                 k, kss = y::Tuple
                 tmpAv = f(@inbounds(A[i,IA]))
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if (init && tmpRi == zi) || op(tmpRv, tmpAv)
                     tmpRv = tmpAv
                     tmpRi = k
                 end
@@ -1069,7 +1069,7 @@ function findminmax!(f, op, Rval, Rind, A::AbstractArray{T,N}) where {T,N}
                 tmpAv = f(@inbounds(A[i,IA]))
                 @inbounds tmpRv = Rval[i,IR]
                 @inbounds tmpRi = Rind[i,IR]
-                if tmpRi == zi || op(tmpRv, tmpAv)
+                if (init && tmpRi == zi) || op(tmpRv, tmpAv)
                     @inbounds Rval[i,IR] = tmpAv
                     @inbounds Rind[i,IR] = k
                 end
@@ -1091,7 +1091,11 @@ $(_DOCS_ALIASING_WARNING)
 """
 function findmin!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
-    findminmax!(identity, isgreater, init && !isempty(A) ? fill!(rval, first(A)) : rval, fill!(rind,zero(eltype(keys(A)))), A)
+    if init
+        isempty(A) || fill!(rval, first(A))
+        fill!(rind, zero(eltype(keys(A))))
+    end
+    findminmax!(identity, isgreater, rval, rind, A, init)
 end
 
 """
@@ -1162,7 +1166,11 @@ $(_DOCS_ALIASING_WARNING)
 """
 function findmax!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
-    findminmax!(identity, isless, init && !isempty(A) ? fill!(rval, first(A)) : rval, fill!(rind,zero(eltype(keys(A)))), A)
+    if init
+        isempty(A) || fill!(rval, first(A))
+        fill!(rind, zero(eltype(keys(A))))
+    end
+    findminmax!(identity, isless, rval, rind, A, init)
 end
 
 """
