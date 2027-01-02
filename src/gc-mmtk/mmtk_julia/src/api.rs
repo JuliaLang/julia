@@ -359,6 +359,28 @@ pub extern "C" fn mmtk_is_mapped_address(address: Address) -> bool {
 #[no_mangle]
 pub extern "C" fn mmtk_handle_user_collection_request(tls: VMMutatorThread, collection: u8) {
     let _errno = PreserveErrno::new();
+    // `JL_GC_FULL` collects everything that is garbage by now. If a concurrent GC is in progress,
+    // the next pause only finishes it, which keeps all objects that were reachable when it
+    // started, and those allocated since. So collect again after that. Check this before looking
+    // for a requested pause, as a GC worker requests the final one when it is done marking.
+    let finishes_concurrent_gc = collection == JL_GC_FULL
+        && SINGLETON
+            .get_plan()
+            .concurrent()
+            .is_some_and(|plan| plan.concurrent_work_in_progress());
+    request_user_collection(tls, collection);
+    if finishes_concurrent_gc {
+        request_user_collection(tls, collection);
+    }
+}
+
+// See jl_gc_collection_t
+const JL_GC_AUTO: u8 = 0;
+const JL_GC_FULL: u8 = 1;
+const JL_GC_INCREMENTAL: u8 = 2;
+
+/// Request a collection and wait for one pause.
+fn request_user_collection(tls: VMMutatorThread, collection: u8) {
     // If another thread already requested a pause (e.g. an allocation hit the heap target), wait
     // for it like the stock GC does, without marking it user-triggered: the heap target is only
     // updated after automatic collections, so a thread calling `GC.gc()` in a loop would
@@ -374,14 +396,12 @@ pub extern "C" fn mmtk_handle_user_collection_request(tls: VMMutatorThread, coll
         AtomicIsize::fetch_add(&USER_TRIGGERED_GC, -1, Ordering::SeqCst);
         return;
     }
-    // See jl_gc_collection_t
     match collection {
-        // auto
-        0 => memory_manager::handle_user_collection_request::<JuliaVM>(&SINGLETON, tls, false),
-        // full
-        1 => SINGLETON.handle_user_collection_request(tls, true, true),
-        // incremental
-        2 => SINGLETON.handle_user_collection_request(tls, true, false),
+        JL_GC_AUTO => {
+            memory_manager::handle_user_collection_request::<JuliaVM>(&SINGLETON, tls, false)
+        }
+        JL_GC_FULL => SINGLETON.handle_user_collection_request(tls, true, true),
+        JL_GC_INCREMENTAL => SINGLETON.handle_user_collection_request(tls, true, false),
         _ => unreachable!(),
     };
 }
