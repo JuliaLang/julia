@@ -2055,3 +2055,47 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# a call that leaves a static parameter undefined runs compiled specsig code (#63046)
+@noinline function sum_undef_sparam(x::Vector{T}, w::Union{Nothing,Vector{S}}) where {T,S}
+    total = zero(T)
+    for i in eachindex(x)
+        total += w === nothing ? x[i] : w[i] * x[i]
+    end
+    return total
+end
+@noinline function sum_undef_sparam_type!(out::Base.RefValue{R}, ::Type{R}, x::Vector{T}, w::Union{Nothing,Vector{S}}) where {R,T,S}
+    total = zero(R)
+    for i in eachindex(x)
+        total += w === nothing ? x[i] : w[i] * x[i]
+    end
+    out[] = total
+    nothing
+end
+@noinline function sum_undef_sparam_nospec(@nospecialize(tag), x::Vector{T}, w::Union{Nothing,Vector{S}}) where {T,S}
+    total = zero(T)
+    for i in eachindex(x)
+        total += w === nothing ? x[i] : w[i] * x[i]
+    end
+    return total
+end
+@noinline undef_sparam_isdef63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S} = @isdefined(S)
+undef_sparam_cold63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S} = x < 0 ? S : Nothing
+call_sum_undef(x) = sum_undef_sparam(x, nothing)
+call_sum_undef_nospec(x) = sum_undef_sparam_nospec(1, x, nothing)
+call_sum_undef_split(x, w::Union{Nothing,Vector{Float64}}) = sum_undef_sparam(x, w)
+call_undef_sparam_cold(x) = undef_sparam_cold63046(x, nothing)
+let out = Ref(0.0), x = collect(1.0:16.0)
+    call_sum_undef(x)
+    @test (@allocated call_sum_undef(x)) == 0
+    sum_undef_sparam_type!(out, Float64, x, nothing)
+    @test (@allocated sum_undef_sparam_type!(out, Float64, x, nothing)) == 0
+    call_sum_undef_nospec(x)
+    @test (@allocated call_sum_undef_nospec(x)) == 0
+    call_sum_undef_split(x, nothing)
+    @test (@allocated call_sum_undef_split(x, nothing)) == 0
+    call_undef_sparam_cold(1)
+    @test (@allocated call_undef_sparam_cold(1)) == 0
+    @test !occursin("jl_apply_generic", get_llvm(call_sum_undef_split, Tuple{Vector{Float64}, Union{Nothing,Vector{Float64}}}))
+    @test !occursin("jl_sparam_slot_value", get_llvm(undef_sparam_isdef63046, Tuple{Int, Nothing}))
+end

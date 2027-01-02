@@ -1150,6 +1150,10 @@ function sptypes_from_meth_instance(mi::MethodInstance)
             ty = Const(v)
             undef = false
             v_egal = false
+        elseif v_tvar !== nothing && sparam_is_undef(mi, i)
+            ty = Bottom
+            undef = true
+            v_egal = false
         elseif v_tvar !== nothing || has_free_typevars(v)
             vᵢ = (temp::UnionAll).var
             if v_tvar !== nothing

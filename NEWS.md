@@ -46,6 +46,10 @@ Compiler/Runtime improvements
 * Julia now starts much faster when loading a system image, even when it is very large, and many
   pages of the image can be shared between processes, reducing memory consumption on machines
   running many instances of Julia ([#64840]).
+* Calls whose argument types leave a method's static parameter statically undefined (such as
+  passing `nothing` to `::Union{Nothing, Vector{S}} where S`, or zero arguments to `::S... where S`)
+  now specialize with `specsig` calling conventions, fold `@isdefined` in inference and inlining,
+  and resolve `@cfunction`/`ccall` types statically ([#63046]).
 
 Command-line option changes
 ---------------------------

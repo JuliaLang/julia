@@ -1971,6 +1971,51 @@ callback27178(cb::CTF) where CTF<:CallThisFunc27178 = nothing
 get_c_func(fcn::FCN_TYPE) where {FCN_TYPE<:Function} = return make_cfunc27178(CallThisFunc27178(fcn))
 @test isa(get_c_func(sin), Ptr)
 
+# A static parameter with no value must not make `@cfunction` or `ccall` types dynamic (#63046)
+struct IntBoundCCall63046{A<:Integer}
+    x::Int
+end
+@testset "cfunction and ccall static parameters (#63046)" begin
+    @noinline function cfunction63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S}
+        cf = @cfunction identity Ref{T} (Ref{T},)
+        ccall(cf, Ref{T}, (Ref{T},), x)
+    end
+    @test_warn r"declares type variable S but does not use it" @eval begin
+        @noinline cfunction_arg63046(::Ref{T}) where {T,S} =
+            @cfunction(identity, Any, (Ref{T},))
+        @noinline cfunction_ret63046(::Ref{T}) where {T,S} =
+            @cfunction(identity, Ref{T}, (Any,))
+    end
+    ccall_conditional63046(::AbstractArray{T}, ::Union{Nothing,Ref{S}}) where {T,S} =
+        ccall(:free, Cvoid, (Ptr{T},), C_NULL)
+    ccall_varargs63046(::Vector{T}, ::Union{Nothing,Ref{S}}...) where {T,S} =
+        ccall(:free, Cvoid, (Ptr{T},), C_NULL)
+    @test cfunction63046(1, nothing) === 1
+    @test !occursin("jl_get_cfunction_trampoline", sprint(code_llvm, cfunction63046, (Int, Nothing)))
+    @test ccall_conditional63046([1], nothing) === nothing
+    @test !occursin("llvm.trap", sprint(code_llvm, ccall_conditional63046, (Vector{Int}, Union{Nothing,Ref})))
+    @test ccall_varargs63046([1], ntuple(_ -> nothing, 8)...) === nothing
+
+    r = Ref{Any}("callback")
+    cf = cfunction_arg63046(r)
+    @test ccall(cf, Any, (Ref{Any},), r) === r[]
+
+    cf = cfunction_ret63046(Ref(1))
+    @test_throws TypeError ccall(cf, Any, (Any,), "1")
+
+    ccall_undef_rettype63046(x::Union{Nothing,Ref{S}}) where {S} = ccall(:jl_value_ptr, Ptr{S}, (Any,), x)
+    @test_throws UndefVarError(:S, :static_parameter) ccall_undef_rettype63046(nothing)
+
+    ccall_invalid_inst_ref63046(::Type{T}, ::Union{Nothing,Ref{S}}, x) where {T,S} =
+        ccall(:jl_value_ptr, Ref{IntBoundCCall63046{T}}, (Any,), x)
+    @test_throws ErrorException ccall_invalid_inst_ref63046(String, nothing, 1)
+
+    ccall_ntuple63046(x::NTuple{N,T}) where {N,T} = ccall(:jl_value_ptr, Ptr{NTuple{N,T}}, (Any,), x)
+    cfunction_ntuple63046(::NTuple{N,T}) where {N,T} = @cfunction(identity, Ref{NTuple{N,T}}, (Any,))
+    @test ccall_ntuple63046(()) isa Ptr{Tuple{}}
+    @test cfunction_ntuple63046(()) isa Ptr{Cvoid}
+end
+
 # issue #27215
 function once_removed()
     function mycompare(a, b)::Cint

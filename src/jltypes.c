@@ -2798,11 +2798,7 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
                 // `Type{T}` slot also admits `==`-equal but non-egal arguments --
                 // except `Type{Union{}}`, whose sole instance is the unique bottom
                 // object (and which aliases the dispatch slot `typeof(Union{})`)
-                dt->isdispatchtuple =
-                    (jl_is_datatype(p) && ((!jl_is_kind(p) && ((jl_datatype_t*)p)->isconcretetype) ||
-                     (p == (jl_value_t*)jl_typeofbottom_type))) ||
-                    jl_is_typeegal(p) ||
-                    (jl_is_typeeq(p) && jl_typeeq_T(p) == jl_bottom_type);
+                dt->isdispatchtuple = jl_is_dispatch_slot(p);
             }
         }
         if (jl_is_vararg(p))
