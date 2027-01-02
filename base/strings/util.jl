@@ -902,7 +902,7 @@ function Base.iterate(it::RSplitIterator, (to, remaining_splits)=(lastindex(it.s
     to < 0 && return nothing
     from = 1
     next_to = -1
-    while !iszero(remaining_splits)
+    while !iszero(remaining_splits) && to >= 0
         pos = findprev(it.splitter, it.str, to)
         # If no matches: It returns the rest of the string, then the iterator stops.
         if pos === nothing
