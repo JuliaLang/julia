@@ -1168,8 +1168,8 @@ end
         s = s0 = typeof(type_parameter(s)) # the only instance is the parameter
     end
     if isa(s, DataType)
-        # Can't say anything about abstract types
-        isabstracttype(s) && return false
+        # Can't say anything about abstract types or Module bindings
+        (isabstracttype(s) || s === Module) && return false
         # If all fields are always initialized, and bounds check is disabled,
         # we can assume we don't throw
         if !boundscheck && s.name.n_uninitialized == 0

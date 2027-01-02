@@ -2211,4 +2211,5 @@ end
 @testset "getfield on Module" begin
     @test !Compiler.is_consistent(Base.infer_effects((m::Module,) -> getfield(m, :x), (Module,)))
     @test !Compiler.is_consistent(Base.infer_effects((m::Union{Module, Symbol},) -> getfield(m, :x), (Union{Module, Symbol},)))
+    @test !Compiler.is_nothrow(Base.infer_effects((m::Module, s::Symbol) -> getfield(m, s, false), (Module, Symbol)))
 end
