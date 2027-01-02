@@ -989,6 +989,33 @@ end
             @test_throws ErrorException("no editor found") edit("a.txt")
         end
     end
+
+    # If the default editor cannot be run, the error says how to choose one (#55839).
+    function edit_error(path, editor)
+        withenv("JULIA_EDITOR" => editor, "VISUAL" => nothing, "EDITOR" => nothing) do
+            try
+                edit(path)
+            catch e
+                e
+            end
+        end
+    end
+    with_editor_callbacks() do
+        define_editor((cmd, path, line, column) -> `$(joinpath(@__DIR__, "missing-editor")) $path`, r".*")
+        for (editor, hint) in ((nothing, true), ("myed", false))
+            err = edit_error("a.txt", editor)
+            @test err isa Base.IOError && err.code == Base.UV_ENOENT
+            msg = sprint(showerror, err)
+            @test startswith(msg, "IOError: could not spawn `")
+            @test occursin("JULIA_EDITOR", msg) == hint
+        end
+    end
+    if Sys.iswindows()
+        # The default is the program associated with the file. A missing file cannot be opened.
+        err = edit_error(tempname(), nothing)
+        @test err isa SystemError && err.extrainfo.errnum != 0
+        @test occursin("JULIA_EDITOR", sprint(showerror, err))
+    end
 end
 
 @testset "find_source" begin

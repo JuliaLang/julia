@@ -2,7 +2,10 @@
 
 # editing and paging files
 
-using Base: shell_split, shell_escape, find_source_file
+using Base: IOError, shell_split, shell_escape, find_source_file
+
+# The environment variables that `editor` looks at, in order of precedence
+const EDITOR_VARIABLES = ("JULIA_EDITOR", "VISUAL", "EDITOR")
 
 """
     EDITOR_CALLBACKS :: Vector{Function}
@@ -182,7 +185,12 @@ function define_default_editors()
                                Int, (Ptr{Cvoid}, Cwstring, Cwstring,
                                      Ptr{Cvoid}, Ptr{Cvoid}, Cint),
                                C_NULL, "open", path, C_NULL, C_NULL, 10)
-                systemerror(:edit, result ≤ 32)
+                if result ≤ 32
+                    # The reason is in `GetLastError`, not in `errno`.
+                    code = Libc.GetLastError()
+                    Base.windowserror("could not open $(repr(path)) with its default program " *
+                                      "(set JULIA_EDITOR, VISUAL or EDITOR to choose an editor)", code)
+                end
             end
             return true
         end
@@ -205,7 +213,7 @@ so it may contain flags, and spaces or backslashes in the path must be quoted or
 """
 function editor()
     # Note: the editor path can include spaces (if escaped) and flags.
-    for var in ["JULIA_EDITOR", "VISUAL", "EDITOR"]
+    for var in EDITOR_VARIABLES
         str = get(ENV, var, nothing)
         str === nothing && continue
         args = shell_split(str)
@@ -242,12 +250,18 @@ See also [`InteractiveUtils.define_editor`](@ref).
 function edit(path::AbstractString, line::Integer=1, column::Integer=1)
     path = find_source(path)
     cmd = editor()
-    for callback in EDITOR_CALLBACKS
-        if !applicable(callback, cmd, path, line, column)
-            callback(cmd, path, line) && return
-        else
-            callback(cmd, path, line, column) && return
+    try
+        for callback in EDITOR_CALLBACKS
+            if !applicable(callback, cmd, path, line, column)
+                callback(cmd, path, line) && return
+            else
+                callback(cmd, path, line, column) && return
+            end
         end
+    catch e
+        # If the user has not chosen an editor, `cmd` is only a guess. Say how to choose one.
+        (e isa IOError && !any(var -> haskey(ENV, var), EDITOR_VARIABLES)) || rethrow()
+        rethrow(IOError("$(e.msg)\nSet the environment variable JULIA_EDITOR, VISUAL or EDITOR to choose an editor.", e.code))
     end
     # shouldn't happen unless someone has removed fallback entry
     error("no editor found")
