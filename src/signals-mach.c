@@ -841,9 +841,16 @@ void jl_send_abandon_signal(int16_t tid) JL_NOTSAFEPOINT
 
 static void jl_exit_thread0_cb(int signo) JL_CANSAFEPOINT
 {
-    jl_gc_enable_from_nonmutator(1);
+    int cleanup_done = jl_atomic_load_relaxed(&jl_exit_cleanup_done);
+    // C `exit` may have been interrupted, and may hold locks that the report needs
+    if (cleanup_done == 2)
+        jl_raise(signo);
+    if (!cleanup_done)
+        jl_gc_enable_from_nonmutator(1);
     jl_fprint_critical_error(ios_safe_stderr, signo, 0, NULL, jl_current_task);
-    jl_atexit_hook(128);
+    // `jl_raise` runs no destructors, so the other threads don't have to be stopped
+    if (!cleanup_done)
+        jl_exit_cleanup(128);
     jl_raise(signo);
 }
 

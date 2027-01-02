@@ -261,5 +261,34 @@ using Test
             @test p_script.exitcode == expected_exit_code
         end
     end
+    # a signal ends a process with a busy thread, for which the exit waits
+    if !Sys.iswindows()
+        # the exit closes this pipe before it waits; an earlier signal would not end the process
+        late_kill(sig) = "open(`sh -c \"cat; sleep 1; kill -$sig \$(getpid())\"`, \"w\")"
+        @testset "a busy thread, and a signal $name" for (name, code) in (
+                # The main thread must be idle by then: a signal can hang the process if it
+                # interrupts `malloc`, e.g. while this code is compiled, since the report allocates.
+                "starts the exit" =>
+                    "run(`sh -c \"sleep 1; kill \$(getpid())\"`; wait = false); sleep(100)",
+                "during the exit" => late_kill("INT"),
+                "that is intercepted, during the exit on another thread" =>
+                    """Base.SignalCondition(Base.SIGTERM; intercept = true)
+                       $(late_kill("TERM")); Threads.@spawn exit(); wait(Threads.Event())""")
+            cmd = _atexit_tests_gen_cmd_eval("""
+                const busy = Threads.Atomic{Bool}(false)
+                Threads.@spawn (busy[] = true; while busy[]; end)
+                while !busy[]; end
+                $code
+                """)
+            p = run(cmd, devnull, devnull, devnull; wait = false)
+            @test timedwait(() -> process_exited(p), 60) === :ok
+            kill(p, Base.SIGKILL)
+        end
+        # an intercepted signal that doesn't ask the process to end, here of a timer, doesn't end the exit
+        @test success(_atexit_tests_gen_cmd_eval("""
+            Base.SignalCondition(Base.SIGALRM; intercept = true)
+            ccall(:setitimer, Cint, (Cint, Ptr{Int}, Ptr{Cvoid}), 0, [0, 1000, 0, 1000], C_NULL)
+            """))
+    end
     rm(atexit_temp_dir; force = true, recursive = true)
 end
