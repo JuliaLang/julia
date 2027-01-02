@@ -356,6 +356,32 @@ end
     @test Printf.@sprintf("%6s", "😍🍕") == "  😍🍕"
     @test Printf.@sprintf("%2c", '🍕') == "🍕"
     @test Printf.@sprintf("%3c", '🍕') == " 🍕"
+
+    # field width padding when wide characters are truncated by precision
+    @test Printf.@sprintf("%5.1s", "中") == "     "
+    @test Printf.@sprintf("%-5.1s", "中") == "     "
+    @test Printf.@sprintf("%6.3s", "😍🍕") == "    😍"
+    @test Printf.@sprintf("%-6.3s", "😍🍕") == "😍    "
+    @test Printf.@sprintf("%5.1s", "a\u0301b") == "    a\u0301"
+    @test Printf.@sprintf("%-5.1s", "a\u0301b") == "a\u0301    "
+    @test Printf.@sprintf("%#6.2s", "😍") == "     \""
+    @test Printf.@sprintf("%#-6.2s", "😍") == "\"     "
+    @test Printf.@sprintf("%#6.2s", :😍) == "     :"
+    @test Printf.@sprintf("%#-6.2s", :😍) == ":     "
+    @test Printf.@sprintf("%#6.3s", "😍") == "   \"😍"
+    @test Printf.@sprintf("%#6.4s", "😍") == "  \"😍\""
+    @test Printf.@sprintf("%#.2s", "") == "\"\""
+    @test Printf.@sprintf("%#.0s", "test") == ""
+    @test Printf.@sprintf("%#.0s", :test) == ""
+    @test Printf.@sprintf("%#5.0s", "test") == "     "
+    @test Printf.@sprintf("%#-5.0s", :test) == "     "
+
+    # `#` flag width accounting for non-String, non-Symbol arguments
+    @test Printf.@sprintf("%#s", 123) == "123"
+    @test Printf.@sprintf("%#5s", 123) == "  123"
+    @test Printf.@sprintf("%#-5s", 123) == "123  "
+    @test Printf.@sprintf("%#5.2s", 123) == "   12"
+    @test Printf.@sprintf("%#5.5s", 123) == "  123"
 end
 
 @testset "chars" begin

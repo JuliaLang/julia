@@ -346,36 +346,75 @@ function fmt(buf, pos, arg, spec::Spec{T}) where {T <: Strings}
     leftalign, hash, width, prec = spec.leftalign, spec.hash, spec.width, spec.precision
     # a zero-width character, like a newline, would fit into a precision of 0
     str = prec == 0 ? "" : string(arg)
-    slen = textwidth(str)::Int + (hash ? arg isa AbstractString ? 2 : 1 : 0)
-    op = p = prec == -1 ? slen : min(slen, prec)
-    if !leftalign && width > p
-        for _ = 1:(width - p)
-            buf[pos] = UInt8(' ')
-            pos += 1
+    isstr = hash && arg isa AbstractString
+    issym = hash && arg isa Symbol
+    if prec == -1
+        written = textwidth(str)::Int + (isstr ? 2 : issym ? 1 : 0)
+        if !leftalign && width > written
+            for _ = 1:(width - written)
+                buf[pos] = UInt8(' ')
+                pos += 1
+            end
         end
-    end
-    if hash && p > 0
-        if arg isa Symbol
+        if issym
             buf[pos] = UInt8(':')
             pos += 1
-            p -= 1
-        elseif arg isa AbstractString
+        elseif isstr
             buf[pos] = UInt8('"')
             pos += 1
-            p -= 1
+        end
+        for c in str
+            pos = writechar(buf, pos, c)
+        end
+        if isstr
+            buf[pos] = UInt8('"')
+            pos += 1
+        end
+    else
+        rem = prec
+        write_open = (isstr || issym) && rem > 0
+        if write_open
+            rem -= 1
+        end
+        nchars = 0
+        all_fit = true
+        for c in str
+            cw = textwidth(c)::Int
+            if cw > rem
+                all_fit = false
+                break
+            end
+            rem -= cw
+            nchars += 1
+        end
+        write_close = isstr && all_fit && rem > 0
+        if write_close
+            rem -= 1
+        end
+        written = prec - rem
+        if !leftalign && width > written
+            for _ = 1:(width - written)
+                buf[pos] = UInt8(' ')
+                pos += 1
+            end
+        end
+        if write_open
+            buf[pos] = issym ? UInt8(':') : UInt8('"')
+            pos += 1
+        end
+        k = 0
+        for c in str
+            k == nchars && break
+            pos = writechar(buf, pos, c)
+            k += 1
+        end
+        if write_close
+            buf[pos] = UInt8('"')
+            pos += 1
         end
     end
-    for c in str
-        p -= textwidth(c)
-        p < 0 && break
-        pos = writechar(buf, pos, c)
-    end
-    if hash && arg isa AbstractString && p > 0
-        buf[pos] = UInt8('"')
-        pos += 1
-    end
-    if leftalign && width > op
-        for _ = 1:(width - op)
+    if leftalign && width > written
+        for _ = 1:(width - written)
             buf[pos] = UInt8(' ')
             pos += 1
         end
@@ -886,7 +925,7 @@ plength(f::Spec{Pointer}, x) = plength(ptrfmt(f, x), UInt64(x))
 function plength(f::Spec{T}, x) where {T <: Strings}
     str = string(x)
     sw = textwidth(str)
-    p = f.precision == -1 ? Base.checked_add(sw, f.hash ? (x isa Symbol ? 1 : 2) : 0) : f.precision
+    p = f.precision == -1 ? Base.checked_add(sw, f.hash ? (x isa AbstractString ? 2 : x isa Symbol ? 1 : 0) : 0) : f.precision
     return Base.checked_add(max(f.width, p), sizeof(str) - sw)
 end
 
