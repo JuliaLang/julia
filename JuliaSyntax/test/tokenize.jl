@@ -323,6 +323,15 @@ end
     @test tok("as'", 2).kind == K"'"
     @test tok("isa'", 2).kind == K"'"
     @test untokenize.(collect(tokenize("a'ᵀ")), "a'ᵀ") == ["a", "'ᵀ", ""]
+
+    # ' after a ' with a suffix is an operator
+    @test toks("a'ᵀ' b") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", "'"=>K"'",
+                             " "=>K"Whitespace", "b"=>K"Identifier"]
+    @test toks("a'ᵀ'₁'") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", "'₁"=>K"Operator", "'"=>K"'"]
+    # but not after whitespace, or after another operator with a suffix
+    @test toks("a'ᵀ 'b'") == ["a"=>K"Identifier", "'ᵀ"=>K"Operator", " "=>K"Whitespace",
+                              "'"=>K"'", "b"=>K"Char", "'"=>K"'"]
+    @test toks("a+ᵀ'b'") == ["a"=>K"Identifier", "+ᵀ"=>K"Operator", "'"=>K"'", "b"=>K"Char", "'"=>K"'"]
 end
 
 @testset "keywords" begin
