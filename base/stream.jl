@@ -1813,8 +1813,8 @@ function _requeue_unwritten!(s::LibuvStream, arr::Vector{UInt8}, nwritten::Int)
     buf = s.sendbuf
     if buf !== nothing
         appended = bytesavailable(buf) > 0 ? take!(buf) : nothing
-        write(buf, @view arr[nwritten+1:end])
-        appended === nothing || write(buf, appended)
+        write(buf, @view(arr[nwritten+1:end]); cancel=nothing)
+        appended === nothing || write(buf, appended; cancel=nothing)
     end
     iolock_end()
     return nothing
