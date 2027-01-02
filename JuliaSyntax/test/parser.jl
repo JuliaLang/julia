@@ -448,6 +448,24 @@ tests = [
         "A.@x y"       =>  "(macrocall (. A (macro_name x)) y)"
         "A.@var\"#\" a"=>  "(macrocall (. A (macro_name (var #))) a)"
         "@+x y"        =>  "(macrocall (macro_name +) x y)"
+        # A dotted operator after the macro name starts the first argument
+        "@foo.+x y"    =>  "(macrocall (macro_name foo) (dotcall-pre + x) y)"
+        "[@foo.+x y]"  =>  "(vect (macrocall (macro_name foo) (dotcall-pre + x) y))"
+        "A.@foo.+x"    =>  "(macrocall (. A (macro_name foo)) (dotcall-pre + x))"
+        "@A.foo.+x"    =>  "(macrocall (macro_name (. A foo)) (dotcall-pre + x))"
+        "@+.+x"        =>  "(macrocall (macro_name +) (dotcall-pre + x))"
+        "@foo.."       =>  "(macrocall (macro_name foo) (DotsIdentifier-2))"
+        "@foo.. x"     =>  "(macrocall (macro_name foo) (call-pre (error (DotsIdentifier-2)) x))"
+        "@foo..."      =>  "(macrocall (macro_name foo) (error (DotsIdentifier-3)))"
+        "f(@foo...)"   =>  "(call f (macrocall (macro_name foo) (error (DotsIdentifier-3))))"
+        "A.@foo..."    =>  "(macrocall (. A (macro_name foo)) (error (DotsIdentifier-3)))"
+        "@foo.=1"      =>  "(macrocall (macro_name foo) (error (. =)) 1)"
+        "@foo.==x"     =>  "(macrocall (macro_name foo) (dotcall-pre (error (. ==)) x))"
+        # ... but it's an ordinary operator after `@foo(x)` or `@foo[x]`
+        "[@foo(x).+y]" =>  "(vect (dotcall-i (macrocall-p (macro_name foo) x) + y))"
+        "[@foo[x]...]" =>  "(vect (... (macrocall (macro_name foo) (vect x))))"
+        # There's no dotted `:=`
+        "@A.:= x"      =>  "(macrocall (macro_name (. A :=)) x)"
         "A.@.x"        =>  "(macrocall (. A (macro_name .)) x)"
         # Newlines between macro arguments directly inside parentheses
         ((v=v"1.14",), "(@foo a\n b)")         =>  "(parens (macrocall (macro_name foo) a b))"
@@ -647,6 +665,7 @@ tests = [
         "f.'"    =>  "(dotcall-post f (error '))"
         # Field/property syntax
         "f.x.y"  =>  "(. (. f x) y)"
+        "x.:="   =>  "(. x :=)"
         "x .y"   =>  "(. x (error-t) y)"
         "x.?"    =>  "(. x ?)"
         "x.in"   =>  "(. x in)"
