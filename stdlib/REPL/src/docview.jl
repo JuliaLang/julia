@@ -882,9 +882,18 @@ print_joined_cols(args...; cols::Int = _displaysize(stdout)[2]) = print_joined_c
 
 function print_correction(io::IO, word::String, mod::Module)
     cors = map(quote_spaces, levsort(word, accessible(mod)))
-    pre = "Perhaps you meant "
-    print(io, pre)
-    print_joined_cols(io, cors, ", ", " or "; cols = _displaysize(io)[2] - length(pre))
+    isempty(cors) && return
+    pre = "Perhaps you meant"
+    cols = _displaysize(io)[2]
+    firstlen = matchlength(first(cors))
+    if length(pre) + 1 + firstlen <= cols
+        print(io, pre, ' ')
+        cols -= length(pre) + 1
+    else
+        println(io, pre)
+        cols = max(cols, firstlen)
+    end
+    print_joined_cols(io, cors, ", ", " or "; cols)
     println(io)
     return
 end
