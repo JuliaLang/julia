@@ -1040,10 +1040,14 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
         # constructs that have regressed before; see testhelpers/coverage_constructs.jl
         let constructs = realpath(joinpath(helperdir, "coverage_constructs.jl"))
             outfile = joinpath(dir, "constructs.info")
-            @test success(`$cov_exename --code-coverage=$outfile --code-coverage=@$constructs $constructs`)
-            hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
-                        for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
-            rm(outfile)
+            function constructs_hits(exename)
+                @test success(`$exename --code-coverage=$outfile --code-coverage=@$constructs $constructs`)
+                hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
+                            for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
+                rm(outfile)
+                return hits
+            end
+            hits = constructs_hits(cov_exename)
             # (the `local y` and `let z` lines themselves don't run any code)
             covered = [
                 9, 10,          # `local` without an assignment (#39307)
@@ -1054,12 +1058,22 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
                 40, 41,         # a :foldable body that is also concrete-evaluated (#61175)
                 47,
                 54,             # the branch @static keeps (#43237)
+                66,             # `finally` after an error
+                72,             # the statement after an error that is not thrown
+                77,             # a line that `@goto` enters in the middle
+                82,             # a line that `&&` in the line before enters in the middle
+                89,             # the statement after a loop that ends with `break`
+                93,             # a loop that starts with the first statement
             ]
             for ln in covered
                 @test get(hits, ln, 0) > 0 context=ln
             end
             # compiled-out branch
             @test !haskey(hits, 56)
+            hits = constructs_hits(cov_exename_hit)
+            for ln in covered
+                @test get(hits, ln, 0) == 1 context=ln
+            end
         end
 
         # Macro expansions retain coverage in untracked callers, including after inlining.
