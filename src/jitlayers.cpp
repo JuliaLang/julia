@@ -2104,16 +2104,24 @@ JuliaOJIT::JuliaOJIT()
     libhandles.insert(jl_crtdll_handle);
     libhandles.insert(jl_winsock_handle);
 #endif
+    // LLVM has one list of permanent libraries per process. Another user of our libLLVM, such as
+    // the runtime of a library built with `juliac --privatize`, may have added the program or a
+    // system library already. addPermanentLibrary reports that as an error, but the library it
+    // returns is valid. Only libjulia-internal must be new, since initializing codegen twice in
+    // one runtime is not supported.
+    auto addLibrary = [](void *h) {
+        std::string ErrorStr;
+        sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(h, &ErrorStr);
+        if (!ErrorStr.empty() && h == jl_libjulia_internal_handle)
+            report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia-internal\n") + ErrorStr);
+        return dylib;
+    };
     for (void *h : libhandles) {
         if (h == nullptr)
             continue;
-        std::string ErrorStr;
-        sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(h, &ErrorStr);
-        if (!ErrorStr.empty())
-            report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia dependency\n") + ErrorStr);
         GlobalJD.addGenerator(
             std::make_unique<orc::DynamicLibrarySearchGenerator>(
-            dylib,
+            addLibrary(h),
             DL.getGlobalPrefix()));
     }
 
@@ -2126,13 +2134,9 @@ JuliaOJIT::JuliaOJIT()
     if (libatomic) {
         static void *atomic_hdl = jl_load_dynamic_library(libatomic, JL_RTLD_LOCAL, 0);
         if (atomic_hdl != NULL) {
-            std::string ErrorStr;
-            sys::DynamicLibrary dylib = sys::DynamicLibrary::addPermanentLibrary(atomic_hdl, &ErrorStr);
-            if (!ErrorStr.empty())
-                report_fatal_error(llvm::Twine("FATAL: unable to dlopen libjulia dependency\n") + ErrorStr);
             GlobalJD.addGenerator(
               std::make_unique<orc::DynamicLibrarySearchGenerator>(
-                  dylib,
+                  addLibrary(atomic_hdl),
                   DL.getGlobalPrefix(),
                   [&](const orc::SymbolStringPtr &S) {
                         const char *const atomic_prefix = "__atomic_";

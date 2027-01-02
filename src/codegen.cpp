@@ -12150,6 +12150,9 @@ static void jl_report_llvm_bad_alloc(void *user_data, const char *reason, bool g
 extern "C" void jl_init_llvm(void)
 {
     jl_page_size = jl_getpagesize();
+    // LLVM has one handler per process and asserts that none is installed yet, but another
+    // runtime that shares our libLLVM may have installed its own.
+    remove_bad_alloc_error_handler();
     install_bad_alloc_error_handler(jl_report_llvm_bad_alloc);
     jl_default_debug_info_kind = jl_default_cgparams.debug_info_kind = (int) DICompileUnit::DebugEmissionKind::FullDebug;
     jl_default_cgparams.debug_info_level = (int) jl_options.debug_level;

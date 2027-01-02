@@ -1,7 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 # tests the output of the embedding example is correct
-using Test
+using Test, Libdl
 
 if Sys.iswindows()
     # libjulia needs to be in the same directory as the embedding executable or in path
@@ -14,8 +14,11 @@ end
     out = Pipe()
     err = Pipe()
     embedded_cmd_path = abspath(ARGS[1])
+    # another user of libLLVM in the process may have registered these libraries with it (#65778)
+    shared_libs = filter(lib -> contains(basename(lib), r"^libjulia(-debug)?\.|^libatomic"), dllist())
+    @test !isempty(shared_libs)
     p = cd(@__DIR__) do
-        run(pipeline(Cmd([embedded_cmd_path]), stdin=devnull, stdout=out, stderr=err), wait=false)
+        run(pipeline(`$embedded_cmd_path $(string(Base.libllvm_path())) $shared_libs`, stdin=devnull, stdout=out, stderr=err), wait=false)
     end
     close(out.in)
     close(err.in)

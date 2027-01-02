@@ -47,10 +47,32 @@ jl_value_t *checked_eval_string(const char* code)
     return result;
 }
 
-int main()
+// Act like another user of the libLLVM that Julia uses, such as a second Julia runtime:
+// register libraries with it that Julia will also register (#65778).
+void register_with_llvm(const char *libllvm_path, int nlibs, char *libs[])
+{
+    int (*load_permanently)(const char *filename) = NULL;
+    jl_libhandle libllvm = jl_dlopen(libllvm_path, JL_RTLD_NOW);
+    if (!libllvm || !jl_dlsym(libllvm, "LLVMLoadLibraryPermanently", (void**)&load_permanently, 0, 0)) {
+        fprintf(stderr, "could not use %s\n", libllvm_path);
+        exit(1);
+    }
+    for (int i = 0; i < nlibs; i++) {
+        if (load_permanently(libs[i])) {
+            fprintf(stderr, "LLVM could not load %s\n", libs[i]);
+            exit(1);
+        }
+    }
+}
+
+int main(int argc, char *argv[])
 {
     // check that setting options works
     jl_options.opt_level = 1;
+
+    // optional arguments: the path of libLLVM, and libraries to register with it
+    if (argc > 1)
+        register_with_llvm(argv[1], argc - 2, argv + 2);
 
     jl_init();
 
