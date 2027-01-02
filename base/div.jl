@@ -127,7 +127,11 @@ rem(x, y, r::RoundingMode)
 rem(x, y, ::RoundingMode{:ToZero}) = rem(x, y)
 rem(x, y, ::RoundingMode{:Down}) = mod(x, y)
 rem(x, y, ::RoundingMode{:Up}) = mod(x, -y)
-rem(x, y, r::RoundingMode{:Nearest}) = x - y * div(x, y, r)
+function rem(x, y, r::Union{typeof(RoundNearest),
+                            typeof(RoundNearestTiesAway),
+                            typeof(RoundNearestTiesUp)})
+    x - y * div(x, y, r)
+end
 rem(x::Integer, y::Integer, r::RoundingMode{:Nearest}) = divrem(x, y, r)[2]
 function rem(x::Integer, y::Integer, rnd::Union{typeof(RoundNearestTiesAway),
                                                 typeof(RoundNearestTiesUp)})
@@ -148,6 +152,13 @@ function rem(x::AbstractFloat, y::AbstractFloat, rnd::Union{typeof(RoundNearestT
             abs(rem(x, y)) != abs(y)/2 && return mod(x, -y)
     end
     rnd === RoundNearestTiesUp || signbit(x) == signbit(y) ? mod(x, -y) : r
+end
+# Promote like `div`. For mixed types, `x - y * div(x, y, rnd)` is inexact if one of them is
+# a float, and can wrap around for an unsigned rational and an integer.
+function rem(x::Real, y::Real, rnd::Union{typeof(RoundNearestTiesAway),
+                                          typeof(RoundNearestTiesUp)})
+    typeof(x) === typeof(y) && return x - y * div(x, y, rnd)
+    rem(promote(x, y)..., rnd)
 end
 
 """

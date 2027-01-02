@@ -3457,6 +3457,40 @@ end
     end
 end
 
+@testset "rem and divrem to nearest with ties for Rational and mixed arguments (#60916)" begin
+    @test rem(5//1, 2//1, RoundNearestTiesUp) === rem(5//1, 2//1, RoundNearestTiesAway) === -1//1
+    @test rem(-5//1, 2//1, RoundNearestTiesUp) === -1//1
+    @test rem(-5//1, 2//1, RoundNearestTiesAway) === 1//1
+    @test rem(3//4, 1//2, RoundNearestTiesUp) === -1//4
+    for rnd in (RoundNearestTiesUp, RoundNearestTiesAway)
+        for T in (Int8, Int, BigInt), i in -5:5, j in (-4, -3, 3, 4)
+            x, y = T(i), T(j)
+            q, r = divrem(x, y, rnd)
+            for (a, b) in ((x//T(1), y//T(1)), (x//T(1), y), (x, y//T(1)))
+                @test isequal(rem(a, b, rnd), r//T(1))
+                @test divrem(a, b, rnd) == (q, r)
+            end
+            @test isequal(rem(x//T(5), y//T(5), rnd), r//T(5))
+            for (a, b) in ((float(x), y), (x, float(y)), (float(x), y//T(1)), (x//T(1), float(y)))
+                @test rem(a, b, rnd)::AbstractFloat == r
+                @test divrem(a, b, rnd) == (q, r)
+            end
+        end
+        # the remainder is -1
+        for (a, b) in ((0xff//0x01, 0x02//0x01), (0xff//0x01, 0x02), (0xff, 0x02//0x01))
+            @test_throws OverflowError rem(a, b, rnd)
+        end
+        # the quotient is not representable
+        @test rem(1e20, 3, rnd) === rem(1e20, 3//1, rnd) === 1.0
+        @test rem(Int64(10)^17, 3.0f0, rnd) === rem(1f17, 3.0f0, rnd)
+        @test rem(Int64(10)^17, π, rnd) === rem(1e17, Float64(π), rnd)
+        @test rem(3, Inf, rnd) === 3.0
+        @test rem(π, 2, rnd) === rem(Float64(π), 2.0, rnd)
+        # arguments of different signedness
+        @test rem(0x05//0x01, -2, rnd) == rem(5, -2, rnd)
+    end
+end
+
 @testset "rem and div just below a half with RoundNearestTiesAway" begin
     for T in (Float16, Float32, Float64, BigFloat), y in (one(T), -one(T))
         x = -copysign(prevfloat(T(0.5)), y)
