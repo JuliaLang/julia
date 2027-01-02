@@ -712,6 +712,9 @@ let t = Tuple{Ref{T},T,T} where T, c = Tuple{Ref, T, T} where T # #36407
     @test t <: Compiler.limit_type_size(t, c, Union{}, 1, 100)
 end
 
+# no tuple field can have the upper bound of this variable as its type
+@test Compiler.limit_type_size(Tuple{T} where T<:Union{}, Tuple{Int}, Union{}, 1, 100) === Tuple{Any}
+
 # obtain Vararg with 2 undefined fields
 let va = Base.typeintersect_env(Tuple{Tuple}, Tuple{Tuple{Vararg{Any, N}}} where N)[2][1]
     @test Compiler.__limit_type_size(Tuple, va, Core.svec(va, Union{}), 2, 2) === Tuple

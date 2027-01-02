@@ -202,6 +202,8 @@ function _limit_type_size(@nospecialize(t), @nospecialize(c), sources::SimpleVec
                             cPi = Any
                         end
                         Q[i] = __limit_type_size(Q[i], cPi, sources, depth + 1, 0)
+                        # a TypeVar is replaced by its upper bound, but no field can have the type `Union{}`
+                        Q[i] === Union{} && (Q[i] = Any)
                     end
                     return Tuple{Q...}
                 end
