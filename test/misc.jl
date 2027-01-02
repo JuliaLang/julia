@@ -2026,6 +2026,22 @@ if !Sys.iswindows() && !Sys.isapple()
     end
 end
 
+@testset "`@assume_effects` with a setting given as `Expr(:quote, :name)`" begin
+    total, nothrow = Meta.quot(:total), Meta.quot(:nothrow)
+    expand(ex) = macroexpand(@__MODULE__, ex)
+    # in a function body
+    @test expand(:(Base.@assume_effects $total)) == expand(:(Base.@assume_effects :total))
+    @test expand(:(Base.@assume_effects $total !$nothrow)) ==
+          expand(:(Base.@assume_effects :total !:nothrow))
+    # with a definition or a call
+    def = :(f() = 1)
+    @test expand(:(Base.@assume_effects $total !$nothrow $(copy(def)))) ==
+          expand(:(Base.@assume_effects :total !:nothrow $(copy(def))))
+    @test eval(:(Base.@assume_effects $total !$nothrow identity(1))) == 1
+    # any other quoted expression is not a setting
+    @test eval(:(Base.@assume_effects :total $(Meta.quot(:(!nothrow))))) == :(!nothrow)
+end
+
 @testset "`@constprop`, `@assume_effects` handling of an unknown setting" begin
     for x ∈ ("constprop", "assume_effects")
         try

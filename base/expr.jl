@@ -972,6 +972,9 @@ function compute_assumed_setting(override::EffectsOverride, @nospecialize(settin
         return compute_assumed_setting(override, setting.args[2], !val)
     elseif isa(setting, QuoteNode)
         return compute_assumed_setting(override, setting.value, val)
+    elseif isexpr(setting, :quote, 1) && isa(setting.args[1], Symbol)
+        # `Meta.quot(:name)`, as a macro may write `:name`
+        return compute_assumed_setting(override, setting.args[1], val)
     end
     if setting === :consistent
         return EffectsOverride(override; consistent = val)
