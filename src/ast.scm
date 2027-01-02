@@ -488,6 +488,10 @@
 (define vinfo:name car)
 (define vinfo:type cadr)
 (define (vinfo:set-type! v t) (set-car! (cdr v) t))
+;; optional 4th element: variable holding the type of the value passed for a boxed
+;; argument with a declared type, see `add-passed-types!`
+(define (vinfo:passed-type v) (and (length> v 3) (cadddr v)))
+(define (vinfo:set-passed-type! v t) (set-cdr! (cddr v) (list t)))
 
 (define (vinfo:capt v) (< 0 (logand (caddr v) 1)))
 (define (vinfo:asgn v) (< 0 (logand (caddr v) 2)))

@@ -101,11 +101,19 @@ function get_box_contents(ctx::ClosureConversionCtx, var, box_ex)
         @ast ctx var [:call "getfield"::core box "contents"::symbol]
     type = convert_declared_type(ctx, b)
     if !isnothing(type)
-        box_access = @ast ctx var [:call
-            "typeassert"::core
-            box_access
-            renumber_assigned_ssavalues(ctx, type)
-        ]
+        type = renumber_assigned_ssavalues(ctx, type)
+        box_access = if isnothing(b.passed_type)
+            @ast ctx var [:call "typeassert"::core box_access type]
+        else
+            # Use a slot so that inference learns the type from the `isa`
+            tmp = new_local_binding(ctx, var, "tmp", is_always_defined=true)
+            @ast ctx var [:block
+                [:(=) tmp box_access]
+                [:if [:call "isa"::core tmp _convert_closures(ctx, b.passed_type)]
+                    tmp
+                    [:call "typeassert"::core tmp type]]
+            ]
+        end
     end
     @ast ctx var [:block
         [:(=) box box_ex]
@@ -343,6 +351,33 @@ end
 
 function is_boxed(ctx, x)
     is_boxed(get_binding(ctx, x))
+end
+
+# An argument keeps the value which was passed until it's first assigned, also if
+# the function body declares its type, as in `x::T = x`.  So reading its box gives
+# a value of either the type of the passed value or the declared type.  The latter
+# may not be known yet before the assignment, so `get_box_contents` checks for the
+# former first.  It's in a variable that is captured by every lambda which captures
+# the argument, and which doesn't specialize closures on it for a `@nospecialize`d
+# argument.
+function add_passed_types!(ctx::VariableAnalysisContext)
+    for i in 1:length(ctx.bindings.info)
+        b = get_binding(ctx, i)
+        b.kind === :argument && !isnothing(b.type) && is_boxed(b) || continue
+        type_b = _new_binding(ctx.bindings, binding_ex(ctx, b), "typeof($(b.name))",
+                              :local; lambda_id=b.lambda_id, is_internal=true,
+                              unboxed=true, is_read=true, is_assigned=true,
+                              is_assigned_once=true, is_captured=true,
+                              is_always_defined=true,
+                              is_nospecialize=b.is_nospecialize)
+        b.passed_type = binding_ex(ctx, type_b)
+        for s in ctx.scopes
+            locals_capt = s.locals_capt
+            if !isnothing(locals_capt) && haskey(locals_capt, b.id)
+                locals_capt[type_b.id] = locals_capt[b.id]
+            end
+        end
+    end
 end
 
 # Is a field in the closure argument `self`.  Exception: non-OC sparams are type
@@ -842,6 +877,17 @@ function closure_convert_lambda(ctx, ex, sps)
     for arg in children(ex[2])
         head(arg) != :placeholder || continue
         if is_boxed(ctx, arg)
+            passed_type = get_binding(ctx, arg).passed_type
+            if !isnothing(passed_type)
+                # Defined from here on, and `@nospecialize` without arguments covers it too
+                type_b = get_binding(ctx, passed_type)
+                push!(ctx.declared_locals, type_b.id)
+                type_b.is_nospecialize = is_nospecialize_arg(lbs, get_binding(ctx, arg))
+                push!(body_stmts, @ast ctx arg [:(=)
+                    passed_type
+                    [:call "typeof"::core arg]
+                ])
+            end
             push!(body_stmts, @ast ctx arg [:(=)
                 arg
                 [:call "Box"::core arg]
@@ -892,6 +938,7 @@ Invariants:
 )
     # TODO: ctx.mod is used instead of syntax_module(ex) beyond this point,
     # which is dubious
+    add_passed_types!(ctx)
     lbs = lambda_bindings(ex[1])
     ctx_out = ClosureConversionCtx(ctx.bindings, ctx.layer.mod,
                                    ctx.closure_bindings, nothing,

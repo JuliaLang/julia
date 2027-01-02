@@ -2466,6 +2466,57 @@ end
        end
        """) === 1
    end
+
+   # an argument with a declared type keeps the passed value until it's assigned
+   for ev in (fl_eval, jl_eval)
+       @test ev(Module(), """
+       function f(s, xs; n=0)
+           s::Float64 = s
+           n::String = string(n)
+           foreach(x -> (s += x; n *= "x"), xs)
+           (s, n)
+       end
+       (f(0, [1, 2]), f(0.5, [1]; n="a"))
+       """) === ((3.0, "0xx"), (1.5, "ax"))
+       @test ev(Module(), """
+       function f(k)
+           if k == -1
+               k::Int = 4
+           end
+           g() = (() -> (a = k; k = 5; a))()
+           (k, g(), k)
+       end
+       (f(-1), f(1.5), only(Base.return_types(f, (Int,))))
+       """) === ((4, 4, 5), (1.5, 1.5, 5), Tuple{Int, Int, Int})
+       @test ev(Module(), """
+       function f(s)
+           get() = s
+           inc = Base.Experimental.@opaque () -> (s += 1)
+           a = (get(), inc())
+           s::Float64 = s
+           (a..., get(), inc(), s)
+       end
+       f(1)
+       """) === (1, 2, 2.0, 3.0, 3.0)
+       # the declared type may not be known when reading the passed value
+       @test ev(Module(), """
+       function f(s)
+           T = float(typeof(s))
+           s::T = s
+           g() = (s += 1)
+           (g(), s)
+       end
+       f(1)
+       """) === (2.0, 2.0)
+       # the closure type doesn't depend on the type of a `@nospecialize`d argument
+       @test ev(Module(), """
+       function f(@nospecialize(s))
+           s::Float64 = s
+           () -> (s += 1)
+       end
+       (f(1)(), typeof(f(1)) === typeof(f(2.0)))
+       """) === (2.0, true)
+   end
 end
 
 @testset "closures in declared types" begin
