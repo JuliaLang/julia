@@ -1804,7 +1804,7 @@ WIN_LD_RT_STDCXX = $(shell $(CXX) -print-file-name=libstdc++.a)
 else
 WIN_LD_RT_STDCXX = $(WIN_LD_STDCXX)
 endif
-WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32
+WIN_SYSTEM_LIBS := -lpsapi -lkernel32 -lws2_32 -liphlpapi -lwinmm -ldbghelp -luserenv -lsecur32 -lsynchronization -latomic -lole32 -lntdll
 DLLTOOL := $(CROSS_COMPILE)dlltool
 ifeq ($(BINARY),64)
 DLLTOOL_MACHINE := i386:x86-64
