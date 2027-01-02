@@ -641,7 +641,13 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
                     for proj in Base.project_names
                         project_file = joinpath(root, proj)
                         if Base.isfile_casesensitive(project_file)
-                            name = get(Base.parsed_toml(project_file), "name", "")::String
+                            name = try
+                                get(Base.parsed_toml(project_file), "name", "")::String
+                            catch err
+                                # a syntax error, or a name that isn't a string
+                                err isa Union{Base.TOML.ParserError, TypeError} || rethrow()
+                                ""
+                            end
                             isempty(name) && return path, "", path # bad Project file
                             # return the joined the module name prefix and path suffix
                             _short_path = path[nextind(path, sizeof(root)):end]
