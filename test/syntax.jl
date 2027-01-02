@@ -1325,6 +1325,28 @@ let A = KWGetindex(), a = [], b = [4,3,2,1]
     @test A[var"end"=1] === ((), (var"end" = 1,))
 end
 
+# the array is evaluated before the indices, also if one of them is a splat
+let q = [[1, 2, 3], [4, 5, 6]]
+    @test pop!(q)[(length(q),)...] == 4
+end
+let order = [], A = collect(reshape(1:24, 2, 3, 4))
+    f(name, x) = (push!(order, name); x)
+    @test f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] == A[1, 2, 3]
+    @test order == [:A, :i, :j]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] = f(:x, 0)
+    @test A[1, 2, 3] == 0
+    @test order == [:A, :i, :j, :x]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3)] += f(:x, 5)
+    @test A[1, 2, 3] == 5
+    @test order == [:A, :i, :j, :x]
+    empty!(order)
+    f(:A, A)[f(:i, (1, 2))..., f(:j, 3:4)] .= f(:x, -1)
+    @test A[1, 2, 3:4] == [-1, -1]
+    @test order == [:A, :i, :j, :x]
+end
+
 @testset "raw_str macro" begin
     @test raw"$" == "\$"
     @test raw"\n" == "\\n"

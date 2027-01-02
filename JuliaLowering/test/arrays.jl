@@ -205,3 +205,28 @@ let var"end" = [1,2,3], y = [7,8,9]
     y[var"end"[var"end"]]
 end
 """) === 9
+
+@testset "array is evaluated before splatted indices" for (mod, run) in
+        [(Module(), fl_eval), (Module(), JuliaLowering.include_string)]
+    run(mod, """
+    order = ""
+    val(name, x) = (global order *= name; x)
+    a() = val("a", zeros(Int, 2, 2))
+    i() = val("i", (1,))
+    j(x) = val("j", x)
+    x() = val("x", 0)
+    """)
+    order(ex) = run(mod, "order = \"\"; $ex; order")
+
+    @test order("a()[i()..., j(1)]") == "aij"
+    @test order("a()[j(1), i()...]") == "aji"
+    @test order("a()[i()..., j(end)]") == "aij"
+    @test order("a()[i()..., j(1)] = x()") == "aijx"
+    @test order("a()[i()..., j(end)] = x()") == "aijx"
+    @test order("a()[i()..., j(begin)] = x()") == "aijx"
+    @test order("a()[i()..., j(1)] += x()") == "aijx"
+    @test order("a()[i()..., j(1:2)] .= x()") == "aijx"
+    @test order("a()[i()..., j(1:2)] .+= x()") == "aijx"
+    # not a splat, but the array must be evaluated only once for `begin`
+    @test order("a()[j(begin)] = x()") == "axj"
+end

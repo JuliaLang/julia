@@ -401,6 +401,20 @@ f()[end]
 5   (return %₄)
 
 ########################################
+# getindex with nontrivial array expression and splat
+f()[is()..., j]
+#---------------------
+1   TestMod.f
+2   (call %₁)
+3   TestMod.is
+4   (call %₃)
+5   TestMod.j
+6   (call core.tuple %₂)
+7   (call core.tuple %₅)
+8   (call core._apply_iterate top.iterate top.getindex %₆ %₄ %₇)
+9   (return %₈)
+
+########################################
 # nested refs with getindex and begin/end
 b[a[begin, end], begin, end]
 #---------------------
@@ -474,6 +488,21 @@ a[i, end] = x
 4   (call top.lastindex %₁ 2)
 5   (call top.setindex! %₁ %₂ %₃ %₄)
 6   (return %₂)
+
+########################################
+# setindex! with nontrivial array expression and splat
+f()[is()..., j] = x
+#---------------------
+1   TestMod.f
+2   (call %₁)
+3   TestMod.is
+4   (call %₃)
+5   TestMod.j
+6   TestMod.x
+7   (call core.tuple %₂ %₆)
+8   (call core.tuple %₅)
+9   (call core._apply_iterate top.iterate top.setindex! %₇ %₄ %₈)
+10  (return %₆)
 
 ########################################
 # multidimensional setindex! with begin/end and splats

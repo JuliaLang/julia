@@ -769,6 +769,11 @@ function expand_ref_components(sctx::StatementListCtx, ex)
     @jl_assert numchildren(ex) >= 1 ex
     arr = ex[1]
     idxs = ex[2:end]
+    if !is_effect_free(arr) && any(head(e) == :... for e in idxs)
+        # `process_indices` moves the indices out of the call if there is a splat,
+        # and `arr` must be evaluated before them
+        arr = emit_assign_tmp(sctx, arr)
+    end
     if any(contains_identifier(e, "begin", "end") for e in idxs)
         arr = emit_ref_tmp(sctx, arr, idxs)
     end
