@@ -1400,6 +1400,29 @@ end
     end
 end
 
+@testset "cancelling a command in shell mode" begin
+    echostr = Base.shell_escape(echocmd)
+    # a command that cancels the scope of the line, as ^C does, before it runs
+    cancelled = "$echostr \$(Base.cancel!(Base.CANCEL_TOKEN[].source))"
+    mktempdir() do dir
+        after = joinpath(dir, "after")
+        rest = "$echostr x > $(Base.shell_escape(after))"
+        for line in (cancelled, "$cancelled; $rest", "$cancelled || $rest")
+            err = Pipe()
+            redirect_stderr(err) do
+                tok = Base.CancellationToken(Base.CancellationTokenSource())
+                Base.ScopedValues.@with Base.CANCEL_TOKEN => tok shell_mode_run(line)
+            end
+            close(err.in)
+            # the error is displayed once, without a backtrace, and ends the line
+            out = read(err, String)
+            @test occursin("CancellationRequest", out)
+            @test count("\n", out) == 1
+            @test !isfile(after)
+        end
+    end
+end
+
 # equality of pipelines and redirections
 let a = pipeline(`a`, `b`), b = pipeline(`a`, `b`)
     @test a == b && hash(a) == hash(b)
