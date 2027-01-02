@@ -9,7 +9,7 @@ A menu that allows a user to select a single option from a list.
 # Sample Output
 
 ```julia-repl
-julia> request(RadioMenu(options, pagesize=4))
+julia> request(RadioMenu(options; pagesize=4, charset=:ascii))
 Choose your favorite fruit:
 ^  grape
    strawberry
@@ -46,6 +46,14 @@ user.
   - `keybindings::Vector{Char}=Char[]`: Shortcuts to pick corresponding entry from `options`
 
 Any additional keyword arguments will be passed to [`TerminalMenus.Config`](@ref).
+Passing a configuration keyword such as `charset=:ascii` or `charset=:unicode`
+uses the configured-menu interface. If no configuration keyword is passed, the
+deprecated legacy interface is used, which emits a deprecation warning by default.
+
+`charset` can be `:ascii` (the default) or `:unicode`; it selects the default
+characters used for the cursor and scrolling indicators. Other configuration
+keywords can customize these characters and menu behavior; see
+[`TerminalMenus.Config`](@ref).
 
 !!! compat "Julia 1.8"
     The `keybindings` argument requires Julia 1.8 or later.

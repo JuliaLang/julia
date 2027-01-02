@@ -9,7 +9,7 @@ A menu that allows a user to select multiple options from a list.
 # Sample Output
 
 ```julia-repl
-julia> request(MultiSelectMenu(options))
+julia> request(MultiSelectMenu(options; charset=:ascii))
 Select the fruits you like:
 [press: Enter=toggle, a=all, n=none, d=done, q=abort]
    [ ] apple
@@ -51,6 +51,14 @@ were selected by the user.
   - `selected=[]`: pre-selected items. `i ∈ selected` means that `options[i]` is preselected.
 
 Any additional keyword arguments will be passed to [`TerminalMenus.MultiSelectConfig`](@ref).
+Passing a configuration keyword such as `charset=:ascii` or `charset=:unicode`
+uses the configured-menu interface. If no configuration keyword is passed, the
+deprecated legacy interface is used, which emits a deprecation warning by default.
+
+`charset` can be `:ascii` (the default) or `:unicode`; it selects the default
+characters used for the cursor, scrolling indicators, and selection markers.
+Other configuration keywords can customize these characters and menu behavior;
+see [`TerminalMenus.MultiSelectConfig`](@ref).
 
 !!! compat "Julia 1.6"
     The `selected` argument requires Julia 1.6 or later.
