@@ -1403,15 +1403,30 @@ function _defaultctor_typeinfo(@nospecialize(ty::Type))
     return dt, tvars, fts
 end
 
-function _is_all_underscore(s::Symbol)
-    p = ccall(:jl_symbol_name, Ptr{UInt8}, (Any,), s)
-    c = pointerref(p, 1, 1)
-    i = 1
-    while c === 0x5f
-        i = add_int(i, 1)
-        c = pointerref(p, i, 1)
+function _defaultctor_lower(mod::Module, lambda::Expr, functionloc, names::Core.SimpleVector, n::Int)
+    ci = ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
+               mod, lambda, sub_int(UInt(0), UInt(1)), Int32(0), functionloc)[1]
+    if !isa(ci, Core.CodeInfo)
+        if isa(ci, Expr) && ci.head === :error && length(ci.args) !== 0
+            msg = ci.args[1]
+            if isa(msg, String)
+                throw(ErrorException(@isdefined(strcat) ? strcat("syntax: ", msg) : msg))
+            end
+            throw(msg)
+        end
+        throw(ErrorException("lowering default constructor did not return a CodeInfo"))
     end
-    return c === 0x00 && i !== 1
+    slotnames = getfield(ci, :slotnames)::Array{Symbol,1}
+    slotref = getfield(slotnames, :ref)
+    i = 1
+    while i !== n + 1
+        @inbounds nm = names[i]::Symbol
+        if nm !== Symbol("#unused#")
+            memoryrefset!(memoryrefnew(slotref, i + 1, true), nm, :not_atomic, true)
+        end
+        i = i + 1
+    end
+    return ci
 end
 
 # Default constructor generation for structs without explicit inner constructors.
@@ -1436,9 +1451,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
     i = 1
     nany = 0
     while i !== n + 1
-        @inbounds argnames[i + 1] = let n = names[i]::Symbol
-            _is_all_underscore(n) ? ccall(:jl_gensym, Ref{Symbol}, ()) : n
-        end
+        @inbounds argnames[i + 1] = ccall(:jl_gensym, Ref{Symbol}, ())
         if fts[i] === Any
             nany = nany + 1
         end
@@ -1471,8 +1484,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
         new_expr = Expr(:new, new_args...)
         lambda = Expr(:lambda, argnames,
             Expr(:block, functionloc, Expr(:return, new_expr)))
-        ci = ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
-                   mod, lambda, sub_int(UInt(0), UInt(1)), Int32(0), functionloc)[1]
+        ci = _defaultctor_lower(mod, lambda, functionloc, names, n)
 
         # Build argdata: svec(svec(Type{ty}, ft1, ft2, ...), svec(tvars...), functionloc)
         atypes_arr = Array{Any,1}(Core.undef, n + 1)
@@ -1539,8 +1551,7 @@ function _defaultctors(@nospecialize(ty), functionloc)
     body_args[nstmts] = Expr(:return, Expr(:new, argnames[1], new_args...))
     lambda = Expr(:lambda, argnames,
         Expr(:block, functionloc, body_args...))
-    ci = ccall(:jl_lower, Any, (Any, Any, UInt, Int32, Any),
-               mod, lambda, sub_int(UInt(0), UInt(1)), Int32(0), functionloc)[1]
+    ci = _defaultctor_lower(mod, lambda, functionloc, names, n)
 
     # Build argdata: svec(svec(UnionAll...Type{dt}..., Any, Any, ...), svec(), functionloc)
     inner_atypes_arr = Array{Any,1}(Core.undef, n + 1)

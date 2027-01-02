@@ -1391,6 +1391,39 @@ JL_DLLEXPORT jl_methcache_t *jl_method_get_cache(jl_method_t *method JL_PROPAGAT
     return jl_method_get_table(method)->cache;
 }
 
+static int valid_lambda_ir(jl_value_t *f) JL_NOTSAFEPOINT
+{
+    if (!jl_is_expr(f))
+        return 0;
+    jl_expr_t *ir = (jl_expr_t*)f;
+    if (ir->head != jl_lambda_sym || jl_expr_nargs(ir) < 5)
+        return 0;
+    jl_value_t *arglist = jl_exprarg(ir, 0);
+    jl_value_t *vinfo = jl_exprarg(ir, 1);
+    jl_value_t *bodyex = jl_exprarg(ir, 2);
+    jl_value_t *codelocs = jl_exprarg(ir, 3);
+    jl_value_t *linetable = jl_exprarg(ir, 4);
+    if (!jl_is_array(arglist) || !jl_is_expr(bodyex) ||
+        jl_typeof(codelocs) != (jl_value_t*)jl_array_any_type ||
+        jl_typeof(linetable) != (jl_value_t*)jl_array_any_type ||
+        jl_array_nrows(linetable) == 0)
+        return 0;
+    if (jl_typeof(vinfo) != (jl_value_t*)jl_array_any_type || jl_array_nrows(vinfo) < 3)
+        return 0;
+    jl_value_t *vis = jl_array_ptr_ref(vinfo, 0);
+    jl_value_t *ssatypes = jl_array_ptr_ref(vinfo, 2);
+    if (jl_typeof(vis) != (jl_value_t*)jl_array_any_type || !jl_is_long(ssatypes))
+        return 0;
+    size_t i, nslots = jl_array_nrows(vis);
+    for (i = 0; i < nslots; i++) {
+        jl_value_t *vi = jl_array_ptr_ref(vis, i);
+        if (jl_typeof(vi) != (jl_value_t*)jl_array_any_type || jl_array_nrows(vi) < 3 ||
+            !jl_is_symbol(jl_array_ptr_ref(vi, 0)) || !jl_is_long(jl_array_ptr_ref(vi, 2)))
+            return 0;
+    }
+    return 1;
+}
+
 JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                                         jl_methtable_t *mt,
                                         jl_code_info_t *f,
@@ -1437,6 +1470,8 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
         // this occurs when there is a closure being added to an out-of-scope function
         // the user should only do this at the toplevel
         // the result is that the closure variables get interpolated directly into the IR
+        if (!valid_lambda_ir((jl_value_t*)f))
+            jl_error("invalid method definition: expected CodeInfo or :lambda Expr");
         f = jl_new_code_info_from_ir((jl_expr_t*)f);
     }
 

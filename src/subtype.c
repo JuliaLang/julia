@@ -2676,16 +2676,34 @@ static int typeeq_bottomable(jl_value_t *p, typeeq_varctx_t *env) JL_NOTSAFEPOIN
     return 0;
 }
 
-// are all components of `t` (a union) datatypes or `Type` wrappers? A typevar
-// or unionall component absorbs differently per instantiation, making the
-// class of the union too unstable to bound (e.g. `Union{Int,String,T}` is
-// `==` to the DataType `Any` when `T == Any`).
+static int typeeq_is_anytype_ua(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (!jl_is_unionall(t))
+        return 0;
+    jl_unionall_t *u = (jl_unionall_t*)t;
+    return jl_is_typeeq(u->body) && jl_typeeq_T(u->body) == (jl_value_t*)u->var &&
+           u->var->lb == jl_bottom_type && u->var->ub == (jl_value_t*)jl_any_type;
+}
+
+static int typeeq_is_anytype_tvar(jl_tvar_t *v, typeeq_varctx_t *env) JL_NOTSAFEPOINT
+{
+    typeeq_varctx_t *ctx = typeeq_lookup_var(env, v);
+    return ctx != NULL && !ctx->pinned &&
+           v->lb == jl_bottom_type && v->ub == (jl_value_t*)jl_any_type;
+}
+
+// are all components of `t` (a union) datatypes, `Type` wrappers, or unbounded
+// `Type{S} where S` (`== AnyType`)? A typevar or general unionall component
+// absorbs differently per instantiation, making the class of the union too
+// unstable to bound (e.g. `Union{Int,String,T}` is `==` to the DataType `Any`
+// when `T == Any`).
 static int typeeq_union_arms_stable(jl_value_t *t) JL_NOTSAFEPOINT
 {
     if (jl_is_uniontype(t))
         return typeeq_union_arms_stable(((jl_uniontype_t*)t)->a) &&
                typeeq_union_arms_stable(((jl_uniontype_t*)t)->b);
-    return jl_is_datatype(t) || jl_is_typeeq(t) || jl_is_typeegal(t);
+    return jl_is_datatype(t) || jl_is_typeeq(t) || jl_is_typeegal(t) ||
+           typeeq_is_anytype_ua(t);
 }
 
 // do all components of `t` (a union) unwrap to `Tuple` datatypes? Unions of
@@ -2722,10 +2740,17 @@ static int typeeq_kind_mask1(jl_value_t *t, typeeq_varctx_t *env) JL_NOTSAFEPOIN
         // `Union{}`, the class also contains the `TypeofBottom` DataType
         // (`Type{Union{}} == TypeofBottom`, the bottom object being unique).
         // A typevar parameter additionally admits the nominal `AnyType`
-        // DataType: `(Type{S} where S) == AnyType` when `S` spans all types.
-        int mask = TYPEEQ_KIND_TYPEEQ;
+        // DataType: `(Type{S} where S) == AnyType` when `S` spans all types,
+        // and when `S` is bound locally with full bounds (`Union{}<:S<:Any`)
+        // no `TypeEq` object lies in the class, matching `jl_anytype_type`.
         jl_value_t *tp = jl_typeeq_T(t);
-        if (jl_is_typevar(tp) || typeeq_bottomable(tp, env))
+        if (jl_is_typevar(tp)) {
+            if (typeeq_is_anytype_tvar((jl_tvar_t*)tp, env))
+                return TYPEEQ_KIND_DATATYPE;
+            return TYPEEQ_KIND_TYPEEQ | TYPEEQ_KIND_DATATYPE;
+        }
+        int mask = TYPEEQ_KIND_TYPEEQ;
+        if (typeeq_bottomable(tp, env))
             mask |= TYPEEQ_KIND_DATATYPE;
         return mask;
     }

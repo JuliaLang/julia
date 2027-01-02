@@ -3698,9 +3698,14 @@ end
     # `Type`-of-`Type` classes are `TypeEq`-kinded plus `UnionAll` spellings
     @test !(Type{Type{Int}} <: Core.TypeEq)
     @test Type{Type{Int}} <: Union{Core.TypeEq,UnionAll}
-    # ... except `Type` itself, whose class also contains the `AnyType` DataType
+    # ... except `Type` itself, whose class equals `Core.AnyType` (`DataType`
+    # and `UnionAll` representatives only, no `TypeEq`)
     @test !(Type{Type} <: Union{Core.TypeEq,UnionAll})
     @test Type{Type} <: Union{Core.TypeEq,UnionAll,DataType}
+    @test Type{Type} <: Union{DataType,UnionAll}
+    @test typeintersect(Type{Type}, Core.TypeEq) === Union{}
+    @test Type{Union{Type,Int}} <: Union{Union,UnionAll}
+    @test typeintersect(Type{Union{Type,Int}}, DataType) === Union{}
     # the `Union{}` class stays exempt: the runtime keeps the bottom object
     # unique, so `Type{Union{}} == TypeofBottom` remains an equality
     @test Type{Union{}} == Core.TypeofBottom
