@@ -508,6 +508,17 @@ end
     end
 end
 
+@testset "no binary or octal float literals (flisp parser)" begin
+    fl_parse(args...) = Base.fl_parse(args..., (1, 14))
+    # some of these were taken for integers that don't fit in a `UInt64`
+    for str in ("0o17.4", "-0o17.4", "0o1.", "0o.1", "0o$("7"^44).1",
+                "0b1.1", "0b1.", "0b$("1"^64).1", "0b$("1"^129).1")
+        err = Meta.ParseError("invalid numeric constant \"$str\"")
+        @test_throws err Meta.parse(str, 1; _parse=fl_parse)
+    end
+    @test Meta.parse("0o17..0b1", 1; _parse=fl_parse) == (:(0x0f..0x01), 10)
+end
+
 const escape_test_var = :from_caller
 module EscapeHelpers
 const escape_test_var = :from_macro_module
