@@ -373,6 +373,24 @@ function fetchhead_foreach_callback(ref_name::Cstring, remote_url::Cstring,
     return Cint(0)
 end
 
+const DEFAULT_SSH_PORT = "22"
+
+# Known hosts files list an SSH server that does not use the default port along with its port,
+# but libgit2 only gives `certificate_callback` the host name. This callback gets the remote
+# just before libgit2 connects to it, and saves the port in the payload that both share.
+function remote_ready_callback(remote_ptr::Ptr{Cvoid}, direction::Cint,
+                               payloads::Dict{Symbol, Any})
+    remote = GitRemote(remote_ptr, false)
+    remote_url = direction == Cint(Consts.DIRECTION_PUSH) ? push_url(remote) : ""
+    if isempty(remote_url)
+        remote_url = url(remote)
+    end
+    m = match(URL_REGEX, remote_url)
+    port = m === nothing ? nothing : m[:port]
+    payloads[:remote_port] = port === nothing ? DEFAULT_SSH_PORT : String(port)
+    return Cint(0)
+end
+
 struct CertHostKey
     parent  :: Cint
     mask    :: Cint
@@ -392,7 +410,7 @@ function certificate_callback(
     cert_p  :: Ptr{CertHostKey},
     valid   :: Cint,
     host_p  :: Ptr{Cchar},
-    _data_p :: Ptr{Cvoid},
+    payload :: Any,
 )::Cint
     valid != 0 && return Consts.CERT_ACCEPT
     host = unsafe_string(host_p)
@@ -412,19 +430,24 @@ function certificate_callback(
         # SSH verification has to be done here
         files = NetworkOptions.ssh_known_hosts_files()
         cert = unsafe_load(cert_p)
-        check = ssh_knownhost_check(files, host, cert)
+        port = DEFAULT_SSH_PORT
+        if payload isa Dict{Symbol, Any} # set by `remote_ready_callback`
+            port = Base.get(payload, :remote_port, port)::String
+        end
+        check = ssh_knownhost_check(files, "$host:$port", cert)
+        server, ssh_args = port == DEFAULT_SSH_PORT ? (host, host) : ("$host:$port", "-p $port $host")
         valid = false
         if check == Consts.LIBSSH2_KNOWNHOST_CHECK_MATCH
             valid = true
         elseif check == Consts.LIBSSH2_KNOWNHOST_CHECK_NOTFOUND
             if Sys.which("ssh-keyscan") !== nothing
-                msg = "Please run `ssh-keyscan $host >> $(files[1])` in order to add the server to your known hosts file and then try again."
+                msg = "Please run `ssh-keyscan $ssh_args >> $(files[1])` in order to add the server to your known hosts file and then try again."
             else
-                msg = "Please connect once using `ssh $host` in order to add the server to your known hosts file and then try again. You may not be allowed to log in (wrong user and/or no login allowed), but ssh will prompt you to add a host key for the server which will allow libgit2 to verify the server."
+                msg = "Please connect once using `ssh $ssh_args` in order to add the server to your known hosts file and then try again. You may not be allowed to log in (wrong user and/or no login allowed), but ssh will prompt you to add a host key for the server which will allow libgit2 to verify the server."
             end
-            verify_host_error("SSH host verification: the server `$host` is not a known host. $msg")
+            verify_host_error("SSH host verification: the server `$server` is not a known host. $msg")
         elseif check == Consts.LIBSSH2_KNOWNHOST_CHECK_MISMATCH
-            verify_host_error("SSH host verification: the identity of the server `$host` does not match its known hosts record. Someone could be trying to man-in-the-middle your connection. It is also possible that the server has changed its key, in which case you should check with the server administrator and if they confirm that the key has been changed, update your known hosts file.")
+            verify_host_error("SSH host verification: the identity of the server `$server` does not match its known hosts record. Someone could be trying to man-in-the-middle your connection. It is also possible that the server has changed its key, in which case you should check with the server administrator and if they confirm that the key has been changed, update your known hosts file.")
         else
             @error("unexpected SSH known host check result", check)
         end
@@ -525,6 +548,8 @@ credentials_cb() = @cfunction(credentials_callback, Cint, (Ptr{Ptr{Cvoid}}, Cstr
 "C function pointer for `fetchhead_foreach_callback`"
 fetchhead_foreach_cb() = @cfunction(fetchhead_foreach_callback, Cint, (Cstring, Cstring, Ptr{GitHash}, Cuint, Any))
 "C function pointer for `certificate_callback`"
-certificate_cb() = @cfunction(certificate_callback, Cint, (Ptr{CertHostKey}, Cint, Ptr{Cchar}, Ptr{Cvoid}))
+certificate_cb() = @cfunction(certificate_callback, Cint, (Ptr{CertHostKey}, Cint, Ptr{Cchar}, Any))
+"C function pointer for `remote_ready_callback`"
+remote_ready_cb() = @cfunction(remote_ready_callback, Cint, (Ptr{Cvoid}, Cint, Any))
 "C function pointer for `trace_callback`"
 trace_cb() = @cfunction(trace_callback, Cint, (Cint, Cstring))

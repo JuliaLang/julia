@@ -274,6 +274,14 @@ function RemoteCallbacks(c::Callbacks)
         payloads[name] = payload
     end
 
+    @static if LibGit2.VERSION >= v"1.2.0"
+        # Let `certificate_callback` know the port, unless the caller has a callback that can
+        # change the URL.
+        if !haskey(callbacks, :remote_ready) && !haskey(callbacks, :resolve_url)
+            callbacks[:remote_ready] = remote_ready_cb()
+        end
+    end
+
     RemoteCallbacks(; payload=payloads, callbacks...)
 end
 
