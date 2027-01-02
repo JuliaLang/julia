@@ -1674,6 +1674,9 @@ end
     @test (@atomic r.x) === 7
     @test modifyfield!(r, :x, AddScaled63924(4), 2, :sequentially_consistent) === (7 => 15)
     @test (@atomic r.x) === 15
+    # an argument of the operation that is passed as a reference to a heap object
+    modify_boxed(r, s) = modifyfield!(r, :x, (x, y) -> x + sizeof(y), s, :monotonic)
+    @test modify_boxed(r, "abc") === (15 => 18)
     p = Ptr{Int}(Libc.malloc(sizeof(Int)))
     unsafe_store!(p, 1)
     @test Base.unsafe_modify!(p, AddScaled63924(5), 2, :sequentially_consistent) === (1 => 11)
