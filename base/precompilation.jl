@@ -1232,7 +1232,8 @@ function precompile_for_loading(into::Module, names::Vector{Symbol})
     Base.generating_output() && return
     Base.disable_parallel_precompile && return
     try
-        _precompile_for_loading(into, names)
+        # one environment stack for all the lookups, the one that `require` resolves against
+        in_environment(() -> _precompile_for_loading(into, names), Base.loading_env_stack())
     catch err
         err isa Union{InterruptException, Base.CancellationRequest} && rethrow()
         @debug "Look-ahead precompilation failed, leaving it to `require`" exception=(err, catch_backtrace())
@@ -1253,7 +1254,7 @@ function _precompile_for_loading(into::Module, names::Vector{Symbol})
     # Extensions the statement makes loadable: the parent is reachable from what is
     # being loaded or already loaded, at least one trigger is being loaded, and every
     # trigger is reachable, already loaded, or in the sysimage.
-    env = precompile_env()
+    env = precompile_env(Base.loading_env_stack().active_project)
     reachable = Set{UUID}()
     for pkg in pkgs
         pkg.uuid === nothing && continue
@@ -1280,8 +1281,7 @@ function _precompile_for_loading(into::Module, names::Vector{Symbol})
     reasons = Dict{Symbol,Int}()
     stale_cache = Dict{Base.StaleCacheKey,Bool}()
     cachepath_cache = Dict{PkgId, Vector{String}}()
-    # one environment stack for all packages, so that each one is only located once
-    @lock Base.require_lock Base.ScopedValues.@with Base.SESSION_ENV_STACK => Base.current_env_stack() begin
+    @lock Base.require_lock begin
         for pkg in pkgs
             fresh = try
                 Base.compilecache_freshest_path(pkg; ignore_loaded=false, stale_cache, cachepath_cache,
@@ -1846,7 +1846,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
     local req = nothing
     # A request from loading is for the environment in which `require` looks the package up: that of
     # the stack that it pinned, or the active one if there is none. Other requests are for the
-    # active one, although they also see the stack that `require` pinned in another task.
+    # active one, also if a package makes them while it is loaded.
     env_stack = @lock Base.require_lock _from_loading ? Base.loading_env_stack() : Base.EnvironmentStack()
     live_display = false
     local run_task

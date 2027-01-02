@@ -204,7 +204,7 @@ function built_against_other_sources(required_modules::Vector{Pair{PkgId,UInt128
         origin = get(pkgorigins, dep, nothing)
         # the system image's copy is used whatever the environment says
         (origin === nothing || origin.path === nothing || origin.cachepath === nothing) && continue
-        path = locate_package(dep)
+        path = ScopedValues.@with SESSION_ENV_STACK => loading_env_stack() locate_package(dep)
         path === nothing || samefile(path, origin.path) || return true
         loaded_build_sources_changed(origin.cachepath) && return true
     end

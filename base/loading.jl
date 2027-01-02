@@ -1092,7 +1092,7 @@ function _tryrequire_from_serialized(modkey::PkgId, build_id::UInt128)
     loaded = start_loading(modkey, build_id, false)
     if loaded === nothing
         try
-            modspec = locate_package_load_spec(modkey)
+            modspec = ScopedValues.@with SESSION_ENV_STACK => loading_env_stack() locate_package_load_spec(modkey)
             isnothing(modspec) && error("Cannot locate source for $(repr(MIME"text/plain"(), modkey))")
             set_pkgorigin_version_path(modkey, modspec.path)
             loaded = _require_search_from_serialized(modkey, modspec, build_id, true)
@@ -1773,7 +1773,7 @@ end
 function find_unsuitable_manifests_versions()
     unsuitable_manifests = String[]
     dev_manifests = String[]
-    for (env, _) in current_env_stack()
+    for (env, _) in loading_env_stack()
         env isa ExplicitEnv || continue # no project file
         manifest_file = env.manifest_path
         manifest_file isa String || continue # no manifest file
@@ -2502,7 +2502,7 @@ function include_package_for_output(pkg::PkgId, input::String, edition::Tuple{In
     append!(empty!(Base.LOAD_PATH), load_path)
     ENV["JULIA_LOAD_PATH"] = join(load_path, Filesystem.path_list_separator)
     set_active_project(nothing)
-    pin_env_stack()
+    ENV_STACK[] = EnvironmentStack()
     Base._track_dependencies[] = true
     get!(Base.PkgOrigin, Base.pkgorigins, pkg).path = input
     isempty(preresolved) || (PRERESOLVED[] = PreresolvedTable(preresolved))
@@ -2611,13 +2611,13 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
     @nospecialize internal_stderr internal_stdout
     depot_path = String[abspath(x) for x in DEPOT_PATH]
     dl_load_path = String[abspath(x) for x in DL_LOAD_PATH]
-    load_path = String[abspath(x) for x in Base.load_path()]
+    stack = loading_env_stack()
+    load_path = String[abspath(x) for x in stack.load_path]
     # if pkg is a stdlib, append its parent Project.toml to the load path
     triggers = get(EXT_PRIMED, pkg, nothing)
     if triggers !== nothing
         parentid = triggers[1]
         @lock require_lock begin
-            stack = current_env_stack()
             for i in eachindex(stack.load_path)
                 env = env_or_project_file(stack, i)
                 env isa ImplicitEnv || continue
@@ -2764,7 +2764,7 @@ function compilecache(pkg::PkgId, spec::PkgLoadSpec, internal_stderr::Redirectab
     cachepath = compilecache_dir(pkg)
     # The name of that file contains a hash of the project. Another one can be activated while the package
     # is compiled, and `prune_cachefiles` would then delete the files of that one.
-    project = something((@lock require_lock current_env_stack()).active_project, "")
+    project = something(loading_env_stack().active_project, "")
 
     # the modules that we want the precompile process to preserve
     preresolved = pin_loaded_modules(preresolved, keep_loaded_modules)
@@ -3768,6 +3768,8 @@ end
         @debug "Rejecting cache file $cachefile for $modkey because it could not be opened" isfile(cachefile)
         return true
     end
+    # a load goes on in the environment in which it started, also if another one is active now
+    ScopedValues.@with SESSION_ENV_STACK => loading_env_stack() begin
     try
         header = read_cache_header(io)
         if header === nothing
@@ -3980,6 +3982,7 @@ end
         return depmods, ocachefile, id_build # fresh cachefile
     finally
         close(io)
+    end
     end
 end
 

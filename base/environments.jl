@@ -829,7 +829,17 @@ IteratorSize(::Type{EnvironmentStack}) = SizeUnknown()
 # `require` resolves packages against one stack from when a top-level load starts until it
 # is done, and a precompile process against one stack throughout, as what code does to the
 # environment while it is loaded cannot be redone when it is loaded from a cache file.
-const ENV_STACK = Ref{Union{Nothing, EnvironmentStack}}(nothing) # protected by require_lock
+# The stack of a load is in the storage of its task. Another task can load a package from another
+# environment at the same time, because `require` releases `require_lock` while it waits. It is not
+# a scoped value, which the tasks that a package starts in `__init__` would inherit.
+# n.b.: `require_lock` protects what the stacks contain, except for `load_path` and `active_project`,
+# which don't change
+const ENV_STACK = Ref{Union{Nothing, EnvironmentStack}}(nothing) # that of a precompile process
+function pinned_env_stack()
+    stack = ENV_STACK[]
+    stack === nothing || return stack
+    return get(task_local_storage(), :env_stack, nothing)::Union{Nothing, EnvironmentStack}
+end
 # A stack for the lookups of some tasks, such as those for one request to a precompile session.
 # It takes precedence, as the request can be for another environment than the load in progress.
 const SESSION_ENV_STACK = ScopedValues.ScopedValue{Union{Nothing, EnvironmentStack}}(nothing)
@@ -839,7 +849,7 @@ const SESSION_ENV_STACK = ScopedValues.ScopedValue{Union{Nothing, EnvironmentSta
 function cached_env_stack()
     stack = SESSION_ENV_STACK[]
     stack === nothing || return stack
-    stack = ENV_STACK[]
+    stack = pinned_env_stack()
     stack !== nothing && is_current(stack) && return stack
     return nothing
 end
@@ -848,16 +858,16 @@ end
 current_env_stack() = @something cached_env_stack() EnvironmentStack()
 
 # What `require` resolves against.
-loading_env_stack() = @something SESSION_ENV_STACK[] ENV_STACK[] EnvironmentStack()
+loading_env_stack() = @something SESSION_ENV_STACK[] pinned_env_stack() EnvironmentStack()
 
-# Pins the stack that `require` resolves against to the environment as it is now. Returns
-# whether this call pinned it, and so whether the caller is the one to unpin it.
+# Pins the stack that `require` resolves against in this task to the environment as it is now.
+# Returns whether this call pinned it, and so whether the caller is the one to unpin it.
 function pin_env_stack()
-    ENV_STACK[] === nothing || return false
-    ENV_STACK[] = current_env_stack()
+    pinned_env_stack() === nothing || return false
+    task_local_storage(:env_stack, current_env_stack())
     return true
 end
-unpin_env_stack() = (ENV_STACK[] = nothing; nothing)
+unpin_env_stack() = (delete!(task_local_storage(), :env_stack); nothing)
 
 # Forget what was read, so that none of it is stored in a system image.
 function uninit_environments()
