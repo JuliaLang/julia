@@ -3046,7 +3046,8 @@ JL_DLLEXPORT jl_value_t *jl_eval_closure_type(jl_module_t *mod, jl_sym_t *name, 
 int equiv_type(jl_value_t *ta, jl_value_t *tb, int supers) JL_CANSAFEPOINT
 {
     jl_datatype_t *dta = (jl_datatype_t*)jl_unwrap_unionall(ta);
-    if (!jl_is_datatype(dta))
+    // `ta` must be the type as it was defined, not an instance of it like `X{Int}`
+    if (!jl_is_datatype(dta) || ta != dta->name->wrapper)
         return 0;
     jl_datatype_t *dtb = (jl_datatype_t*)jl_unwrap_unionall(tb);
     if (!(jl_typetagof(dta) == jl_typetagof(dtb) &&
