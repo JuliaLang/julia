@@ -364,6 +364,34 @@ end
     end
 end
 
+# issue #61063: an inner function is sent whole, also if a global of the same name holds it
+@eval Main begin
+    gen_inner61063(x) = (inner61063(; y=1) = (x, y); inner61063)
+    inner61063 = gen_inner61063(2)
+    global61063() = 3
+    redefined61063() = 4
+    old61063 = redefined61063
+    const redefined61063 = 5
+end
+create_serialization_stream() do s
+    serialize(s, Main.inner61063)
+    serialize(s, typeof(Main.inner61063))
+    serialize(s, Main.global61063)
+    serialize(s, Main.old61063)
+
+    seekstart(s)
+    f = deserialize(s)
+    @test parentmodule(typeof(f)) === Serialization.__deserialized_types__
+    @test invokelatest(f) === (2, 1)
+    @test invokelatest(f; y=3) === (2, 3)
+    @test parentmodule(deserialize(s)) === Serialization.__deserialized_types__
+    # a global function is sent by name, as long as the name refers to it
+    @test deserialize(s) === Main.global61063
+    f = deserialize(s)
+    @test f !== Main.old61063
+    @test invokelatest(f) === 4
+end
+
 # Task
 # Runnable tasks drop CodeInstance hints but preserve explicit invoke targets.
 serialization_task_result() = 42
