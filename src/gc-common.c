@@ -270,17 +270,19 @@ static void jl_gc_run_finalizers_in_list(jl_task_t *ct, arraylist_t *list) JL_NO
     uint8_t bound_default = ct->bound_cancel_default;
     JL_GC_PUSH1(&bound_token);
     // empty out the first two entries for the GC frame
-    arraylist_push(list, list->items[0]);
-    arraylist_push(list, list->items[1]);
-    jl_gc_push_arraylist(ct, list);
-    void **items = list->items;
     size_t len = list->len;
+    arraylist_grow(list, 2);
+    void **items = list->items;
+    memmove(&items[2], &items[0], len * sizeof(void*));
+    jl_gc_push_arraylist(ct, list);
     JL_UNLOCK_NOGC(&finalizers_lock);
     // run finalizers in reverse order they were added, so lower-level finalizers run last
-    for (size_t i = len-4; i >= 2; i -= 2)
-        run_finalizer(ct, items[i], items[i + 1]);
-    // first entries were moved last to make room for GC frame metadata
-    run_finalizer(ct, items[len-2], items[len-1]);
+    for (size_t n = len; n > 0; n -= 2) {
+        // The frame ends with the finalizer that is running, so that
+        // `jl_gc_reregister_finalizers` can find those that are left.
+        items[0] = (void*)JL_GC_ENCODE_PUSHFINLIST(n);
+        run_finalizer(ct, items[n], items[n + 1]);
+    }
     // matches the jl_gc_push_arraylist above
     JL_GC_POP();
     ct->sticky = sticky;
@@ -509,6 +511,33 @@ void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
     items[oldlen] = v;
     items[oldlen + 1] = f;
     jl_atomic_store_release((_Atomic(size_t)*)&a->len, oldlen + 2);
+}
+
+// Called by `jl_exit`, which does not return to the finalizers that `ct` is running. Register those
+// that were to run after them again, so that they run at exit with all others.
+void jl_gc_reregister_finalizers(jl_task_t *ct) JL_NOTSAFEPOINT
+{
+    // Each `exit` in a finalizer runs on top of the previous one. After this many, drop the
+    // finalizers that are left, so that the stack does not overflow.
+    static _Atomic(int) remaining_exits = 100;
+    arraylist_t lists;
+    arraylist_new(&lists, 0);
+    for (jl_gcframe_t *s = ct->gcstack; s != NULL; s = s->prev) {
+        if ((s->nroots & JL_GCFRAME_KIND_MASK) == JL_GCFRAME_FINLIST)
+            arraylist_push(&lists, s);
+    }
+    if (lists.len > 0 && jl_atomic_fetch_add_relaxed(&remaining_exits, -1) > 0) {
+        // the innermost list is registered last, so that it runs first
+        while (lists.len > 0) {
+            jl_gcframe_t *s = (jl_gcframe_t*)arraylist_pop(&lists);
+            void **items = (void**)s;
+            size_t n = JL_GC_DECODE_NROOTS(s->nroots);
+            // skip the last one, which is running (see `jl_gc_run_finalizers_in_list`)
+            for (size_t i = 2; i < n; i += 2)
+                jl_gc_add_finalizer_(ct->ptls, items[i], items[i + 1]);
+        }
+    }
+    arraylist_free(&lists);
 }
 
 JL_DLLEXPORT void jl_gc_add_ptr_finalizer(jl_ptls_t ptls, jl_value_t *v, void *f) JL_NOTSAFEPOINT

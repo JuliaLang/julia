@@ -131,6 +131,49 @@ using Test
             @test p_script.exitcode == expected_exit_code
         end
     end
+    @testset "exit(n) in a finalizer does not skip the remaining finalizers" begin
+        # The buffer of `out` is written when its own finalizer closes it, after all others.
+        setup = """
+        const out = open(ARGS[1], "w")
+        named(name, x = Ref(0); f = Returns(nothing)) = finalizer(_ -> (write(out, name); f()), x)
+        """
+        julia_expr_list = [
+            # objects that are alive at exit
+            """
+            const a = named("a")
+            const b = named("b"; f = () -> exit(7))
+            const c = named("c")
+            """ => (7, "cba"),
+            # the last call determines the exit code
+            """
+            const a = named("a"; f = () -> exit(8))
+            const b = named("b"; f = () -> exit(7))
+            exit(22)
+            """ => (8, "ba"),
+            # garbage
+            """
+            @noinline garbage() = (named("a"); named("b"; f = () -> exit(7)); named("c"); nothing)
+            garbage()
+            GC.gc()
+            sleep(60) # another thread may run the finalizers, so don't end before it exits
+            """ => (7, "cba"),
+            # a finalizer that runs other finalizers
+            """
+            const a = named("a")
+            const o = Ref(0)
+            named("b", o)
+            named("c", o; f = () -> exit(7))
+            const d = named("d"; f = () -> finalize(o))
+            const e = named("e")
+            """ => (7, "edcba"),
+        ]
+        for (julia_expr, (expected_exit_code, expected_out)) in julia_expr_list
+            out = tempname(atexit_temp_dir)
+            p = run(ignorestatus(`$(_atexit_tests_gen_cmd_eval(setup * julia_expr)) $out`))
+            @test p.exitcode == expected_exit_code
+            @test read(out, String) == expected_out
+        end
+    end
     @testset "test what happens if multiple places call exit(n)" begin
         julia_expr_list = Dict(
             # ++++++++++++++++++++++++++++++++++++++++++++++++++++++++
