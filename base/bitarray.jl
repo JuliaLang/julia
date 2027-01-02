@@ -776,7 +776,7 @@ function append!(B::BitVector, items::BitVector)
     return B
 end
 
-append!(B::BitVector, items) = append!(B, BitVector(items))
+append!(B::BitVector, items) = append!(B, vec(BitArray(items)))
 append!(A::Vector{Bool}, items::BitVector) = append!(A, Array(items))
 
 function prepend!(B::BitVector, items::BitVector)
@@ -797,7 +797,7 @@ function prepend!(B::BitVector, items::BitVector)
     return B
 end
 
-prepend!(B::BitVector, items) = prepend!(B, BitArray(items))
+prepend!(B::BitVector, items) = prepend!(B, vec(BitArray(items)))
 prepend!(A::Vector{Bool}, items::BitVector) = prepend!(A, Array(items))
 
 function sizehint!(B::BitVector, sz::Integer)

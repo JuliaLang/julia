@@ -338,6 +338,10 @@ end
             @test eltype(intersect(b, a)) == Float64
             @test eltype(intersect(a, a, b)) == Float64
         end
+        # only the elements in the intersection need to be convertible
+        @test intersect([-5, 0, 1], UInt[0, 1, 2]) == UInt[0, 1]
+        s = intersect(Set([-5, 0, 1]), [-5, 0, 1], UInt[0, 1, 2])
+        @test s isa Set{UInt} && s == Set([0, 1])
     end
 
     # 3-argument version is correctly covered

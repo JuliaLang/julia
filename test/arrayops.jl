@@ -341,6 +341,7 @@ end
     h2 = HeterogeneousAxisArray(rand(1, 4))
     @test size(dropdims(h1, dims=2)) == (4,)
     @test size(dropdims(h2, dims=1)) == (4,)
+    @test @inferred(dropdims(fill(1), dims=())) == fill(1)
 
     @testset "insertdims" begin
         a = rand(8, 7)
@@ -367,6 +368,7 @@ end
         D = insertdims(A, dims=())
         @test size(D) == size(A)
         @test D == A
+        @test @inferred(insertdims(fill(1), dims=())) == fill(1)
         E = ones(2, 3, 4)
         F = insertdims(E, dims=(2, 4, 6))
         @test size(F) == (2, 1, 3, 1, 4, 1)

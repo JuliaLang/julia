@@ -166,13 +166,8 @@ function intersect(s::AbstractSet, itr, itrs...)
         end
     end
     T = setop_eltype(s, itr, itrs...)
-    if T == setop_eltype(s, itr)
-        out = intersect(s, itr)
-    else
-        out = union!(emptymutable(s, T), s)
-        intersect!(out, itr)
-    end
-    return intersect!(out, itrs...)
+    out = intersect!(intersect(s, itr), itrs...)
+    return T == setop_eltype(s, itr) ? out : union!(emptymutable(s, T), out)
 end
 intersect(s) = union(s)
 function intersect(s::AbstractSet, itr)

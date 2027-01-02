@@ -513,10 +513,12 @@ function make_scratch(scratch::Vector{T}, ::Type{T}, len::Integer) where T
     scratch, scratch
 end
 function make_scratch(scratch::Vector, T::Type, len::Integer)
-    isbitstype(eltype(scratch)) && isbitstype(T) || return make_scratch(nothing, T, len)
-    len_bytes = len * sizeof(T)
-    len_scratch = div(len_bytes, sizeof(eltype(scratch)))
-    len_scratch > length(scratch) && resize!(scratch, len_scratch)
+    S = eltype(scratch)
+    isbitstype(S) && isbitstype(T) && sizeof(S) > 0 && sizeof(T) > 0 || return make_scratch(nothing, T, len)
+    # `reinterpret` needs a size in bytes that is a multiple of both element sizes.
+    step = div(lcm(sizeof(S), sizeof(T)), sizeof(S))
+    len_scratch = max(length(scratch), cld(len * sizeof(T), sizeof(S)))
+    resize!(scratch, cld(len_scratch, step) * step)
     scratch, reinterpret(T, scratch)
 end
 
