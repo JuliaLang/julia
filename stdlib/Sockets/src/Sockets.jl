@@ -40,7 +40,7 @@ using Base: LibuvStream, LibuvServer, PipeEndpoint, @handle_as, uv_error, associ
     notify_error, uv_req_set_data, preserve_handle, unpreserve_handle, _UVError, IOError,
     eventloop, StatusUninit, StatusInit, StatusConnecting, StatusOpen, StatusClosing, StatusClosed, StatusActive,
     preserve_handle, unpreserve_handle, iolock_begin, iolock_end,
-    uv_status_string, check_open, OS_HANDLE, RawFD,
+    uv_status_string, check_open, check_handle, OS_HANDLE, RawFD,
     UV_EINVAL, UV_ENOMEM, UV_ENOBUFS, UV_EAGAIN, UV_ECONNABORTED, UV_EADDRINUSE, UV_EACCES, UV_EADDRNOTAVAIL,
     UV_EAI_ADDRFAMILY, UV_EAI_AGAIN, UV_EAI_BADFLAGS,
     UV_EAI_BADHINTS, UV_EAI_CANCELED, UV_EAI_FAIL,
@@ -269,6 +269,7 @@ function bind(sock::Union{TCPServer, UDPSocket, TCPSocket}, host::IPAddr, port::
     if sock.status != StatusInit
         error("$(typeof(sock)) is not in initialization state")
     end
+    check_handle(sock)
     flags = 0
     if isa(host, IPv6) && ipv6only
         flags |= isa(sock, UDPSocket) ? UV_UDP_IPV6ONLY : UV_TCP_IPV6ONLY
@@ -313,6 +314,7 @@ function setopt(sock::UDPSocket; multicast_loop=nothing, multicast_ttl=nothing, 
     if sock.status == StatusUninit
         error("Cannot set options on uninitialized socket")
     end
+    check_handle(sock)
     if multicast_loop !== nothing
         uv_error("multicast_loop", ccall(:uv_udp_set_multicast_loop, Cint, (Ptr{Cvoid}, Cint), sock.handle, multicast_loop))
     end
@@ -358,6 +360,7 @@ function recvfrom(sock::UDPSocket; cancel::Base.CancelTokenArg=Base.DEFAULT_CANC
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
+    check_handle(sock)
     if ccall(:uv_is_active, Cint, (Ptr{Cvoid},), sock.handle) == 0
         err = ccall(:uv_udp_recv_start, Cint, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
                     sock,
@@ -483,6 +486,7 @@ function send(sock::UDPSocket, ipaddr::IPAddr, port::Integer, msg;
     if sock.status != StatusInit && sock.status != StatusOpen && sock.status != StatusActive
         error("UDPSocket is not initialized and open")
     end
+    check_handle(sock)
     src = Base.cancel_source(Base.resolve_cancel_token(cancel))
     # entry check: throw before handing anything to libuv
     Base._iolocked_checkcancel(src)
@@ -535,6 +539,7 @@ function connect!(sock::TCPSocket, host::Union{IPv4, IPv6}, port::Integer)
     if sock.status != StatusInit
         error("TCPSocket is not in initialization state")
     end
+    check_handle(sock)
     if !(0 <= port <= typemax(UInt16))
         throw(ArgumentError("port out of range, must be 0 ≤ port ≤ 65535, got $port"))
     end
@@ -731,6 +736,8 @@ function accept_nonblock(server::TCPServer, client::TCPSocket)
     if client.status != StatusInit
         error("client TCPSocket is not in initialization state")
     end
+    check_handle(server)
+    check_handle(client)
     err = ccall(:uv_accept, Int32, (Ptr{Cvoid}, Ptr{Cvoid}), server.handle, client.handle)
     if err == 0
         client.status = StatusOpen
@@ -811,6 +818,7 @@ listenany(default_port; backlog::Integer=BACKLOG_DEFAULT) = listenany(localhost,
 
 function udp_set_membership(sock::UDPSocket, group_addr::String,
                             interface_addr::Union{Nothing, String}, operation)
+    check_handle(sock)
     if interface_addr === nothing
         interface_addr = C_NULL
     end
@@ -879,7 +887,7 @@ socket is connected to. Valid only for connected TCP sockets.
 getpeername(sock::TCPSocket) = _sockname(sock, false)
 
 function _sockname(sock, self=true)
-    sock.status == StatusInit || check_open(sock)
+    sock.status == StatusInit ? check_handle(sock) : check_open(sock)
     rport = Ref{Cushort}(0)
     raddress = zeros(UInt8, 16)
     rfamily = Ref{Cuint}(0)

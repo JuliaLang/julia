@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Sockets, Random, Test
+using Sockets, Random, Serialization, Test
 using Base: Experimental
 
 @test isempty(Test.detect_closure_boxes(Sockets))
@@ -852,6 +852,58 @@ end
         write(client, "hi")
         @test read(server_side, 2) == b"hi"
         close.((client, server_side, srv))
+    end
+end
+
+# A socket that was deserialized, or created during precompilation, has a null handle, but its
+# status still says that it is usable. Using it must be an error, not a crash in libuv.
+@testset "sockets with a null handle (#34874, #43525)" begin
+    roundtrip(x) = (io = IOBuffer(); serialize(io, x); deserialize(seekstart(io)))
+    host = ip"127.0.0.1"
+    err = ArgumentError("stream not initialized")
+
+    bound = UDPSocket()
+    @test bind(bound, host, 0)
+    @testset for orig in (UDPSocket(), bound)
+        sock = roundtrip(orig)
+        @test sock.handle == C_NULL
+        @test sock.status == orig.status
+        @test_throws err send(sock, host, 1, "x")
+        @test_throws err recv(sock)
+        @test_throws err recvfrom(sock)
+        @test_throws err Sockets.setopt(sock; ttl = 3)
+        @test_throws err join_multicast_group(sock, ip"228.5.6.7")
+        @test_throws err leave_multicast_group(sock, ip"228.5.6.7")
+        @test_throws err getsockname(sock)
+        @test_throws err close(sock)
+        close(orig)
+    end
+    @testset for T in (UDPSocket, TCPSocket, Sockets.TCPServer)
+        sock = roundtrip(T())
+        @test_throws err bind(sock, host, 0)
+        @test_throws err getsockname(sock)
+        @test_throws err close(sock)
+    end
+
+    srv = listen(host, 0)
+    port = getsockname(srv)[2]
+    @test_throws err connect(roundtrip(TCPSocket()), host, port)
+    @test_throws err getpeername(roundtrip(TCPSocket()))
+    client = connect(host, port)
+    @test_throws err accept(srv, roundtrip(TCPSocket()))
+    @test_throws err Sockets.accept_nonblock(roundtrip(srv))
+    close.((client, srv))
+
+    mktempdir() do tmpdir
+        path = Sys.iswindows() ? ("\\\\.\\pipe\\uv-test-" * randstring(6)) : joinpath(tmpdir, "socket")
+        @test_throws err bind(roundtrip(Sockets.PipeServer()), path)
+        @test_throws err Base.open_pipe!(roundtrip(Sockets.PipeServer()), Base.INVALID_OS_HANDLE)
+        srv = listen(path)
+        @test_throws err connect(roundtrip(Base.PipeEndpoint()), path)
+        client = connect(path)
+        @test_throws err accept(srv, roundtrip(Base.PipeEndpoint()))
+        @test_throws err Sockets.accept_nonblock(roundtrip(srv))
+        close.((client, srv))
     end
 end
 
