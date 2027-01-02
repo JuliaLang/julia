@@ -1799,3 +1799,34 @@ end
     @test fl_eval(Module(), ex_undef_inner_short) == 2
     @test_broken jl_eval(Module(), ex_undef_inner_short; edition=JL_NEW_EDITION) == 2
 end
+
+@testset "label with the name of a variable" for run in (jl_eval, fl_eval)
+    # captured and boxed
+    @test run(@newmod(), """
+    function f(x)
+        g = () -> x += 1
+        @label x
+        g() < 6 && @goto x
+        return x
+    end
+    f(3)
+    """) == 6
+    # `T` is only used in the signature, and `n` only outside of it
+    @test run(@newmod(), """
+    function f()
+        n = 1
+        @label T
+        g(::(T = Int; T), ::(@label n; Int)) = n
+        return g(2, 3)
+    end
+    f()
+    """) == 1
+    # The type of `g` doesn't depend on `T`
+    @test run(@newmod(), """
+    function f(::T) where {T}
+        g(::(@label T; Int)) = 1
+        return length(typeof(g).parameters)
+    end
+    f(3)
+    """) == 0
+end
