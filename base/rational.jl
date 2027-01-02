@@ -217,7 +217,10 @@ Float32(x::Rational{<:Union{Int128,UInt128}}) =
 
 function Rational{T}(x::AbstractFloat) where T<:Integer
     r = rationalize(T, x, tol=0)
-    x == convert(typeof(x), r) || throw(InexactError(:Rational, Rational{T}, x))
+    # The result may be rounded, e.g. `Rational{Int32}(0.1)` is `1//10`.
+    # But outside the range of `T`, a saturated result can also round back to `x`.
+    x == r || (x == convert(typeof(x), r) && abs(x) <= typemax(T)) ||
+        throw(InexactError(:Rational, Rational{T}, x))
     r
 end
 Rational(x::Float64) = Rational{Int64}(x)
