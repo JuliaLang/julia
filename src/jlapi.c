@@ -1175,6 +1175,14 @@ JL_DLLEXPORT int jl_repl_entrypoint(int argc, char *argv[]) JL_CANSAFEPOINT_ENTE
     // On Windows the caller must already have converted argv to UTF-8.
     argv = uv_setup_args(argc, argv);
 
+#ifndef _OS_WINDOWS_
+    // C decides how to buffer stdout when it is first used, and keeps to that.
+    // By then, stdout may be redirected (see `redirect_stdout`), so make sure
+    // that a terminal gets its line buffering.
+    if (isatty(STDOUT_FILENO))
+        setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
+
     // No-op on non-windows
     lock_low32();
 
