@@ -1612,7 +1612,12 @@ regions, as identified by their [`Base.dataids`](@ref).
 mightalias(A::AbstractArray, B::AbstractArray) = !isbits(A) && !isbits(B) && !isempty(A) && !isempty(B) && !_isdisjoint(dataids(A), dataids(B))
 mightalias(x, y) = false
 
-_isdisjoint(as::Tuple, bs::Tuple) = !any(a -> any(==(a), bs), as)
+function _isdisjoint(as::Tuple, bs::Tuple)
+    for a in as, b in bs
+        a == b && return false
+    end
+    return true
+end
 
 """
     Base.dataids(A::AbstractArray)
