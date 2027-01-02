@@ -2055,3 +2055,23 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# Arguments passed by pointer are constant memory
+struct ConstantArgument
+    mem::Memory{Any}
+    n::Int
+end
+constant_argument(x::ConstantArgument) = length(x.mem) + x.n
+let ir = get_llvm(constant_argument, Tuple{ConstantArgument}, true, false, false)
+    @test occursin(r"ptr addrspace\(11\) noalias [^,]*readonly [^,]*%\"x::ConstantArgument\", ptr noalias [^,]*readonly [^,]*%\.roots\.x\)", ir)
+end
+
+# Roots loaded from a split argument are marked by the type of the field they hold
+struct NestedRoots
+    n::Int
+    inner::Tuple{Int, String, MemoryRef{Int}}
+end
+nested_roots(x::NestedRoots) = x.inner[3][]
+let ir = get_llvm(nested_roots, Tuple{NestedRoots}, true, false, false)
+    @test occursin(r"(%[\w.]+) = getelementptr [^\n]*%\.roots\.x,[^\n]*\n(?:[^\n]*\n)*?[^\n]*load ptr addrspace\(10\), ptr \1, [^\n]*!nonnull [^\n]*!dereferenceable ", ir)
+end

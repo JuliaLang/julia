@@ -276,6 +276,14 @@ static inline bool isCallOnlyHelper(const llvm::Function &F)
     return true;
 }
 
+// Codegen passes arguments by pointer as `noalias readonly`: constant memory, which the
+// caller roots for the whole call.
+static inline bool isConstantArgument(const llvm::Value *V)
+{
+    auto arg = llvm::dyn_cast<llvm::Argument>(V);
+    return arg && arg->hasNoAliasAttr() && arg->onlyReadsMemory();
+}
+
 static inline bool isConstGV(llvm::GlobalVariable *gv)
 {
     return gv->isConstant() || gv->getMetadata("julia.constgv");
