@@ -229,6 +229,16 @@ end
         @test v[1] == true  # exits with 0
         @test occursin("Available CPU targets:", v[2])
         @test occursin("Host CPU:", v[2])
+        # It also explains the syntax and lists the features, issue #26886.
+        @test occursin("<cpu>[,+<feature>][,-<feature>]...", v[2])
+        for option in ("clone_all", "base(<n>)", "opt_size", "min_size")
+            @test occursin("\n  $option ", v[2])
+        end
+        if Sys.ARCH in (:x86_64, :i686)
+            @test occursin(r"^  avx2 +- "m, v[2])
+        elseif Sys.ARCH === :aarch64
+            @test occursin(r"^  neon +- "m, v[2])
+        end
     end
 
     # Test an incompatible `cpu_target` names the missing features
