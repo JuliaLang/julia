@@ -11,10 +11,10 @@ using Base: isexpr, prec_decl, show_tuple_as_call, show_unquoted, with_output_co
 using .Compiler: ALWAYS_FALSE, ALWAYS_TRUE, BasicBlock, CFG, CachedMethodTable,
     DebugInfoStream, EMPTY_SPTYPES, Effects, IRCode, IncrementalCompact, InferenceResult,
     InferenceState, InvalidIRError, LimitedAccuracy, NativeInterpreter, OldSSAValue,
-    StmtRange, Timings, VarState, argextype, block_for_inst, compute_basic_blocks,
-    edge_debuginfo, get_ci_abi, get_ci_mi, has_prev_debuginfo, heappop!, new_node_order,
-    pending_order, prev_debuginfo, scan_ssa_use!, singleton_type, source_location,
-    sptypes_from_meth_instance, userefs, widenconst
+    Refined, StmtRange, Timings, VarState, argextype, block_for_inst, compute_basic_blocks,
+    edge_debuginfo, foreach_anyssa, get_ci_abi, get_ci_mi, has_prev_debuginfo, heappop!,
+    new_node_order, pending_order, prev_debuginfo, scan_ssa_use!, singleton_type, source_location,
+    sptypes_from_meth_instance, widenconst
 
 @nospecialize
 
@@ -993,6 +993,59 @@ function stmts_used(::IO, code::CodeInfo)
     return used
 end
 
+# Statements get a new number when they are compacted. Return which statements of the result
+# are used, by their new number, and which statements and nodes of the input, by their old one.
+function stmts_used(io::IO, compact::IncrementalCompact)
+    (; ir, result, new_new_nodes, pending_nodes) = compact
+    used_compacted, used_uncompacted = BitSet(), BitSet()
+
+    # `used` is the set that the `SSAValue`s in these statements belong to
+    function scan_uses!(used::BitSet, stmts, idxs)
+        for i in idxs
+            isassigned(stmts.stmt, i) || continue
+            foreach_anyssa(stmts.stmt[i]) do val
+                if isa(val, SSAValue)
+                    push!(used::BitSet, val.id)
+                elseif isa(val, OldSSAValue)
+                    push!(used_uncompacted, val.id)
+                elseif (val::NewSSAValue).id > 0 # otherwise, this refers to one of the `new_new_nodes`
+                    push!(used_compacted, val.id)
+                end
+            end
+        end
+    end
+    scan_uses!(used_compacted, result, 1:compact.result_idx-1)
+    scan_uses!(used_compacted, new_new_nodes.stmts, 1:length(new_new_nodes))
+
+    # Skip what is compacted already: `result` shares those `Expr`s, and they were renumbered.
+    new_nodes_left = compact.perm[compact.new_nodes_idx:end]
+    if !all(i -> isassigned(ir.new_nodes.stmts.stmt, i), new_nodes_left)
+        printstyled(io, "ERROR: New node array has unset entry\n", color=:red)
+    end
+    scan_uses!(used_uncompacted, ir.stmts, compact.idx:length(ir.stmts))
+    scan_uses!(used_uncompacted, ir.new_nodes.stmts, new_nodes_left)
+    # an `SSAValue` in a pending node refers to a statement that is compacted already
+    scan_uses!(used_compacted, pending_nodes.stmts, compact.pending_perm)
+
+    # The old number of a compacted statement stands for what it was renamed to. `ssa_rename`
+    # also has entries for what is not compacted yet, or was skipped because its block is dead,
+    # but these say nothing about the result.
+    nstmts, nnew = length(ir.stmts), length(ir.new_nodes)
+    not_compacted = BitSet(compact.idx:nstmts)
+    union!(not_compacted, (nstmts + i for i in new_nodes_left))
+    union!(not_compacted, (nstmts + nnew + i for i in compact.pending_perm))
+    for i in 1:nstmts+nnew
+        bb = block_for_inst(ir.cfg, i <= nstmts ? i : ir.new_nodes.info[i-nstmts].pos)
+        get(compact.cfg_transform.bb_rename_pred, bb, 0) < 0 && push!(not_compacted, i)
+    end
+    for (i, val) in enumerate(compact.ssa_rename)
+        i in used_uncompacted && !(i in not_compacted) || continue
+        isa(val, Refined) && (val = val.val)
+        isa(val, SSAValue) && push!(used_compacted, val.id)
+    end
+    return used_compacted, used_uncompacted
+end
+
 function default_config(code::IRCode; debuginfo = :source_inline)
     return IRShowConfig(get_debuginfo_printer(code, debuginfo); bb_color=:normal)
 end
@@ -1085,30 +1138,7 @@ function show_ir(io::IO, compact::IncrementalCompact, config::IRShowConfig=defau
 
     # First print everything that has already been compacted
 
-    # merge uses in uncompacted region into compacted uses
-    used_compacted = BitSet(i for (i, x) in pairs(compact.used_ssas) if x != 0)
-    used_uncompacted = stmts_used(io, compact.ir)
-    # in a pending node, an `SSAValue` refers to an already compacted statement
-    for i in compact.pending_perm
-        isassigned(compact.pending_nodes.stmts.stmt, i) || continue
-        scan_ssa_use!(push!, used_compacted, compact.pending_nodes.stmts.stmt[i])
-    end
-    # pending nodes are used as `OldSSAValue`s, and `stmts_used` only looks for `SSAValue`s
-    for stmts in (compact.result, compact.new_new_nodes.stmts, compact.ir.stmts,
-                  compact.ir.new_nodes.stmts, compact.pending_nodes.stmts)
-        for i in 1:length(stmts)
-            isassigned(stmts.stmt, i) || continue
-            for use in userefs(stmts.stmt[i])
-                val = use[]
-                isa(val, OldSSAValue) && push!(used_uncompacted, val.id)
-            end
-        end
-    end
-    for (i, ssa) = enumerate(compact.ssa_rename)
-        if isa(ssa, SSAValue) && i in used_uncompacted
-            push!(used_compacted, ssa.id)
-        end
-    end
+    used_compacted, used_uncompacted = stmts_used(io, compact)
 
     # while compacting, the end of the active result bb will not have been determined
     # (this is done post-hoc by `finish_current_bb!`). As only what has been compacted

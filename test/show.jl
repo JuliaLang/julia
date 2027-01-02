@@ -4019,6 +4019,73 @@ end
     @test contains(str, r"bb 1 \(stmt.+\) → bb.*")
 end
 
+@testset "IncrementalCompact: only used statements are displayed with a number" begin
+    new_node(args...) = Core.Compiler.NewInstruction(Expr(:call, :identity, args...), Int)
+
+    # make some IR where statements 1 and 2 are used by the next one
+    ir = only(Base.code_ircode(() -> nothing, ()))[1]
+    ssa1 = Core.Compiler.insert_node!(ir, 1, new_node(1))
+    ssa2 = Core.Compiler.insert_node!(ir, 1, new_node(2, ssa1))
+    Core.Compiler.insert_node!(ir, 1, new_node(3, ssa2))
+    ir = Core.Compiler.compact!(ir)
+    # add nodes that are not used, so that the numbers change
+    Core.Compiler.insert_node!(ir, 1, new_node(4))
+    Core.Compiler.insert_node!(ir, 1, new_node(5))
+
+    function numbered(compact)
+        lines = split(sprint(show, compact), '\n')
+        return [i for i in 1:5 if contains(only(filter(contains("identity($i"), lines)), r"%\d+ += ")]
+    end
+    compact = Core.Compiler.IncrementalCompact(ir)
+    @test numbered(compact) == [1, 2]
+    while Core.Compiler.iterate(compact) !== nothing
+        @test numbered(compact) == [1, 2]
+        if compact.idx == 4
+            # use a compacted statement in a node that is not compacted yet
+            node = new_node(6, Core.SSAValue(compact.result_idx - 1))
+            Core.Compiler.insert_node!(compact, Core.Compiler.OldSSAValue(compact.idx), node)
+            break
+        end
+    end
+    @test numbered(compact) == [1, 2, 3]
+    while Core.Compiler.iterate(compact) !== nothing
+        @test numbered(compact) == [1, 2, 3]
+    end
+
+    # a compacted φ node refers to statements that are not compacted yet as `OldSSAValue`s
+    function foo(n)
+        i = 0
+        while i < n
+            i += 1
+        end
+        return i
+    end
+    compact = Core.Compiler.IncrementalCompact(only(Base.code_ircode(foo, (Int,)))[1])
+    seen = false
+    while Core.Compiler.iterate(compact) !== nothing
+        str = sprint(show, compact)
+        for m in eachmatch(r"OldSSAValue\((\d+)\)", str)
+            seen = true
+            @test contains(str, Regex("%$(m[1]) += "))
+        end
+    end
+    @test seen
+
+    # nothing gets the number of a statement in a dead block, which a φ node still refers to
+    ir = only(Base.code_ircode((c, x) -> 2 * (c ? x + 1 : x - 1), (Bool, Int)))[1]
+    (; blocks) = ir.cfg
+    ir.stmts.stmt[last(blocks[1].stmts)] = Core.GotoNode(3)
+    filter!(!=(2), blocks[1].succs)
+    empty!(blocks[2].preds)
+    for _ in blocks[2].stmts
+        Core.Compiler.insert_node!(ir, first(blocks[3].stmts), new_node(4))
+    end
+    compact = Core.Compiler.IncrementalCompact(ir, true)
+    while Core.Compiler.iterate(compact) !== nothing
+        @test !contains(sprint(show, compact), r"%\d+ += .*identity\(4\)")
+    end
+end
+
 @testset "IncrementalCompact: correctly display attach-after nodes" begin
     # set some IR
     function foo(i)
