@@ -634,6 +634,34 @@ inner_fld_isdefined() = isdefined(S14477().fld, :fld)
 (isdefined(S14477(), :fld), inner_fld_isdefined())
 """) == (true, false)
 
+# Quoted code that looks like a call to `new` is left alone
+@testset "quoted `new`" for edition in (JL_OLD_EDITION, JL_NEW_EDITION)
+    m = @newmod()
+    jl_eval(m, """
+    mutable struct S_quoted_new{T}
+        x::T
+        y
+        S_quoted_new{T}(x) where {T} = new(x, :(new(1)))
+        global quoted_new() = [:(new()), :(new{Int,Int}(1)), :(new(1, 2, 3)), :(new(x=1))]
+    end
+    """; edition)
+    @test m.S_quoted_new{Int}(0).y == :(new(1))
+    @test m.quoted_new() == [:(new()), :(new{Int,Int}(1)), :(new(1, 2, 3)), :(new(x=1))]
+    # `new()` in the quoted code does not leave fields uninitialized
+    @test Base.unwrap_unionall(m.S_quoted_new).name.n_uninitialized == 0
+
+    # The same for quoted constructor definitions, here as a `SyntaxTree`
+    ex = jl_eval(@newmod(), """
+    struct S
+        x
+        S(x) = new(x)
+        global quoted_ctor = JuliaLowering.@syntaxinert(function S(x) new(x) end)
+    end
+    quoted_ctor
+    """; edition)
+    @test JuliaLowering.est_to_expr(ex[1]) == :(S(x))
+end
+
 # Test cases from
 # https://github.com/JuliaLang/julia/issues/36104
 # https://github.com/JuliaLang/julia/pull/36121
