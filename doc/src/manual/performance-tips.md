@@ -675,6 +675,28 @@ g(f::F, x=1) where {F} = f(...)
 
 would solve this.
 
+### Limit specialization that does not pay off
+
+The opposite problem also occurs: a method called with many different argument types is compiled again for each of
+them, which is wasted work if the method is not performance critical. Common examples are code for printing, logging,
+error messages and argument checking. Marking an argument with [`@nospecialize`](@ref) avoids generating native code
+for each of its types:
+
+```julia
+log_value(io::IO, @nospecialize(x)) = println(io, "value: ", x)
+```
+
+Type inference still runs for each type of `x`, so that callers know the type of the result. If inference itself takes
+too long, add [`Base.@nospecializeinfer`](@ref) to infer the method only for the declared type:
+
+```julia
+Base.@nospecializeinfer log_value(io::IO, @nospecialize(x)) = println(io, "value: ", x)
+```
+
+The cost is that calls on `x` inside the method are usually dispatched at runtime, and with `Base.@nospecializeinfer`
+callers may no longer be able to infer the return type. Avoid both in code where runtime performance matters, and
+measure the effect on compilation time, for example with [`@trace_compile`](@ref), before keeping them.
+
 ### Write "type-stable" functions
 
 When possible, it helps to ensure that a function always returns a value of the same type. Consider
@@ -942,7 +964,7 @@ evolving aspect of the compiler, and it is likely that future releases
 will not require this degree of programmer annotation to attain performance.
 In the meantime, some user-contributed packages like
 [FastClosures](https://github.com/c42f/FastClosures.jl) automate the
-insertion of `let` statements as in `abmult3`. [`Test.detect_closure_boxes`]
+insertion of `let` statements as in `abmult3`. [`Test.detect_closure_boxes`](@ref)
 allows finding boxing automatically in lowered code.
 
 #### Use `@__FUNCTION__` for recursive closures
@@ -1505,7 +1527,7 @@ General good practice for package developers includes:
 1. Reduce your dependencies to those you really need. Consider using [package extensions](@ref man-extensions) to support interoperability with other packages without bloating your essential dependencies.
 3. Avoid use of [`__init__()`](@ref) functions unless there is no alternative, especially those which might trigger a lot
    of compilation, or just take a long time to execute.
-4. Where possible, fix [invalidations](https://julialang.org/blog/2020/08/invalidations/) among your dependencies and from your package code.
+4. Where possible, fix [invalidations](@ref man-method-invalidation) among your dependencies and from your package code.
 
 The tool [`@time_imports`](@ref) can be useful in the REPL to review the above factors.
 
@@ -1569,6 +1591,39 @@ For a more isolated test at the command line, consider using `--startup-file=no`
 
 More analysis of the reasons for recompilation can be achieved with the
 [`SnoopCompile`](https://github.com/timholy/SnoopCompile.jl) package.
+
+### [Method invalidation and recompilation](@id man-method-invalidation)
+
+Compiled code relies on the methods that existed when it was compiled. If a method defined later could change which
+method one of its calls uses, the compiled code is *invalidated*, and is compiled again the next time it is needed:
+
+```julia-repl
+julia> describe(x) = "something";
+
+julia> describe_first(v) = describe(v[1]);
+
+julia> @time @eval describe_first(Any[1])
+  0.001980 seconds (1.83 k allocations: 111.000 KiB, 95.25% compilation time)
+"something"
+
+julia> describe(x::Int) = "an integer";
+
+julia> @time @eval describe_first(Any[1])
+  0.002481 seconds (2.20 k allocations: 124.734 KiB, 97.71% compilation time: 100% of which was recompilation)
+"an integer"
+```
+
+Loading a package also defines methods, so it can invalidate code from Base and from other packages, including code
+that was precompiled. To reduce invalidations:
+
+- Make calls inferable. The element type of `Any[1]` is not known to the compiler, so any new method of `describe`
+  could affect `describe_first(::Vector{Any})`. In `describe_first(::Vector{Int})`, only methods that apply to an `Int`
+  matter.
+- [Avoid type piracy](@ref avoid-type-piracy). Adding methods for types that you do not own is more likely to affect
+  code that is already compiled.
+
+The blog post [Analyzing sources of compiler latency in Julia: method invalidations](https://julialang.org/blog/2020/08/invalidations/)
+explains this in more depth.
 
 ### Tracing expression evaluation
 
