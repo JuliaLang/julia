@@ -328,6 +328,18 @@ end
     @test open(fd, tempname(), "w") isa RawFD
 end
 
+if Sys.isunix()
+    @testset "error of a failed write to a pipe: $f" for (f, name) in ((flush, "flush"), (close, "close"))
+        rd, wr = Base.link_pipe(false, false)
+        io = fdio(Base.cconvert(Cint, wr), true)
+        Base.close_pipe_sync(rd)
+        write(io, "x")
+        # not `ESPIPE`, from the attempt to move the offset over the unwritten part
+        @test_throws SystemError(name, Libc.EPIPE) f(io)
+        close(io)
+    end
+end
+
 @testset "closed IOStream (#64218)" begin
     mktemp() do _, file
         close(file)
