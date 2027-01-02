@@ -742,6 +742,7 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     _iolocked_checkcancel(src)
     req = Libc.malloc(_sizeof_uv_shutdown)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
+    ccall(:jl_flush_stdio_queue, Cvoid, ()) # output of other threads, if this is stdout or stderr
     err = ccall(:uv_shutdown, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
                 req, s, @cfunction(uv_shutdowncb_task, Cvoid, (Ptr{Cvoid}, Cint)))
     if err < 0
@@ -1979,11 +1980,20 @@ function _redirect_io_libc(stream, unix_fd::Int)
     nothing
 end
 function _redirect_io_cglobal(handle::Union{LibuvStream, IOStream, Nothing}, unix_fd::Int)
-    c_sym = unix_fd == 0 ? cglobal(:jl_uv_stdin, Ptr{Cvoid}) :
-            unix_fd == 1 ? cglobal(:jl_uv_stdout, Ptr{Cvoid}) :
-            unix_fd == 2 ? cglobal(:jl_uv_stderr, Ptr{Cvoid}) :
-            C_NULL
-    c_sym == C_NULL || unsafe_store!(c_sym, handle === nothing ? Ptr{Cvoid}(unix_fd) : handle.handle)
+    if 0 <= unix_fd <= 2
+        ccall(:jl_redirect_stdio, Cvoid, (Cint, Ptr{Cvoid}), unix_fd,
+              handle === nothing ? Ptr{Cvoid}(unix_fd) : handle.handle)
+    end
+    nothing
+end
+function _redirect_io_lowlevel(stream, handle, unix_fd::Int)
+    iolock_begin() # other threads can be printing
+    try
+        _redirect_io_libc(stream, unix_fd)
+        _redirect_io_cglobal(handle, unix_fd)
+    finally
+        iolock_end()
+    end
     nothing
 end
 function _redirect_io_global(io, unix_fd::Int)
@@ -1993,17 +2003,15 @@ function _redirect_io_global(io, unix_fd::Int)
     nothing
 end
 function (f::RedirectStdStream)(handle::Union{LibuvStream, IOStream})
-    _redirect_io_libc(handle, f.unix_fd)
-    _redirect_io_cglobal(handle, f.unix_fd)
+    _redirect_io_lowlevel(handle, handle, f.unix_fd)
     _redirect_io_global(handle, f.unix_fd)
     return handle
 end
 function (f::RedirectStdStream)(::DevNull)
     nulldev = @static Sys.iswindows() ? "NUL" : "/dev/null"
     handle = open(nulldev, write=f.writable)
-    _redirect_io_libc(handle, f.unix_fd)
+    _redirect_io_lowlevel(handle, nothing, f.unix_fd)
     close(handle) # handle has been dup'ed in _redirect_io_libc
-    _redirect_io_cglobal(nothing, f.unix_fd)
     _redirect_io_global(devnull, f.unix_fd)
     return devnull
 end

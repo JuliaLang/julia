@@ -1220,3 +1220,85 @@ end
                  "JULIA_OBJCACHE" => "0")
     @test success(pipeline(cmd; stdout, stderr))
 end
+
+Sys.iswindows() || @testset "output from other threads when the pipe is full" begin
+    # `code` runs after 4 threads have written more than fits in the pipe
+    function output(name, code="")
+        script = """
+            using Base.Threads
+            const old = $name
+            @threads :static for _ in 1:nthreads()
+                for _ in 1:20_000
+                    Core.println(Core.$name, "0123456789")
+                end
+            end
+            # without letting this thread run the event loop
+            function print_elsewhere(str, n=1)
+                t = @spawn foreach(_ -> Core.println(Core.$name, str), 1:n)
+                while !istaskdone(t)
+                    GC.safepoint()
+                end
+            end
+            $code
+            """
+        cmd = `$(Base.julia_cmd()) --startup-file=no -t4 -e $script`
+        out = Pipe()
+        proc = run(pipeline(cmd; NamedTuple{(name,)}((out,))...); wait=false)
+        close(out.in)
+        sleep(1) # let the pipe fill up
+        written = read(out, String)
+        @test success(proc)
+        return written
+    end
+    n = 4 * 20_000 * 11
+    for name in (:stdout, :stderr)
+        @test sizeof(output(name)) == n
+    end
+    # the output stays with the stream it was written to
+    @test sizeof(output(:stdout, """
+        mktemp() do path, io
+            redirect_stdout(io)
+            Core.println(Core.stdout, "new")
+            flush(io)
+            print_elsewhere("other")
+            redirect_stdout(old)
+            @assert read(path, String) == "new\\nother\\n"
+        end
+        """)) == n
+    # `closewrite` cannot close a duplex pipe (e.g. on FreeBSD)
+    for close in ("close(stdout)", "isreadable(stdout) ? close(stdout) : closewrite(stdout)")
+        @test sizeof(output(:stdout, """
+            print_elsewhere("0123456789", 20_000)
+            $close
+            """)) == n + 20_000 * 11
+    end
+    @test sizeof(output(:stdout, """
+        p = redirect_stdout(Pipe())
+        redirect_stdout(old)
+        close(p.in)
+        @assert isempty(read(p))
+        """)) == n
+    # later output stays behind it
+    @test endswith(output(:stdout, """
+        redirect_stdout(() -> nothing, devnull)
+        wait(@spawn Core.println(Core.stdout, "second"))
+        println("third")
+        """), "0123456789\nsecond\nthird\n")
+
+    # errors are ignored if the reader closes the pipe
+    script = """
+        Threads.@threads :static for _ in 1:4
+            for _ in 1:20_000
+                Core.println(Core.stdout, "0123456789")
+            end
+        end
+        """
+    out, err = Pipe(), IOBuffer()
+    cmd = `$(Base.julia_cmd()) --startup-file=no -t4 -e $script`
+    proc = run(pipeline(cmd; stdout=out, stderr=err); wait=false)
+    close(out.in)
+    readline(out)
+    close(out)
+    @test success(proc)
+    @test isempty(String(take!(err)))
+end

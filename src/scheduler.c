@@ -596,6 +596,7 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                     if (enter_eventloop) {
                         uv_loop_t *loop = jl_global_event_loop();
                         loop->stop_flag = 0;
+                        jl_flush_stdio_queue(); // may be what keeps the loop alive
                         jl_uv_loop_unwatched = 0;
                         JULIA_DEBUG_SLEEPWAKE( ptls->uv_run_enter = cycleclock() );
                         active = uv_run(loop, UV_RUN_ONCE);
@@ -637,6 +638,14 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                         start_cycles = 0;
                         continue; // jump to JL_CATCH
                     }
+                }
+                if (jl_stdio_queue_pending() && ptls->tid == jl_atomic_load_relaxed(&io_loop_tid)) {
+                    // another thread had the iolock, and may not check the queue again
+                    if (set_not_sleeping(ptls)) {
+                        JL_PROBE_RT_SLEEP_CHECK_UV_WAKE(ptls);
+                    }
+                    start_cycles = 0;
+                    continue; // jump to JL_CATCH
                 }
 
                 // any thread which wants us running again will have to observe
