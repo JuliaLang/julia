@@ -1234,6 +1234,37 @@ module ExportSeveralNames
         # It is 1 through `N` and 2 through `M`
         @test_throws UndefVarError invokelatest(gety)
         @test_throws UndefVarError invokelatest(getglobal, U, :y)
+
+        # `P` gets its own `x` back as `y`, so exporting `x` also changes `P.y`
+        for def in (:(module P; x = 1; end), :(module Q; import ..P: x as y; export y; end),
+                    :(module V; using ..P; gety() = y; end), :(@eval P using ..Q))
+            Core.eval(m, def)
+        end
+        P, V = invokelatest(getglobal, m, :P), invokelatest(getglobal, m, :V)
+        gety = invokelatest(getglobal, V, :gety)
+        @test_throws UndefVarError invokelatest(gety)
+        for def in exports
+            Core.eval(P, def)
+        end
+        @test invokelatest(gety) == 1
+        @test invokelatest(getglobal, V, :y) == 1
+
+        # `A.y` is 2 through `B`, until the exported `A.x` makes `B.x` ambiguous
+        for def in (:(module C; const x = 2; export x; end), :(module A; const x = 1; end),
+                    :(module B; using ..C, ..A; end), :(@eval A import ..B: x as y), :(@eval A gety() = y),
+                    :(module W; using ..A; gety() = y; end))
+            Core.eval(m, def)
+        end
+        A, W = invokelatest(getglobal, m, :A), invokelatest(getglobal, m, :W)
+        getys = invokelatest(getglobal, A, :gety), invokelatest(getglobal, W, :gety)
+        @test invokelatest(getys[1]) == 2
+        @test_throws UndefVarError invokelatest(getys[2])
+        for def in exports
+            Core.eval(A, def)
+        end
+        for gety in getys
+            @test_throws UndefVarError invokelatest(gety)
+        end
     end
 end
 
