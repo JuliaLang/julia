@@ -5549,6 +5549,63 @@ precompile_test_harness("cache rejection reasons") do dir
     @test_logs (:debug, r"Caches not reused: 2 for different build identifier") min_level=Logging.Debug match_mode=:any Base.list_reasons(Dict(:buildid_mismatch => 2))
 end
 
+# The cached source text must be the text that was compiled, even if the file changes during
+# precompilation
+precompile_test_harness("source text of files edited during precompilation") do dir
+    Pkg = :SrctextEdited7c1e
+    edited = joinpath(dir, "srctext_edited.jl")
+    deleted = joinpath(dir, "srctext_deleted.jl")
+    write(edited, "f() = 1\n")
+    write(deleted, "g() = 1\n")
+    pkgfile = joinpath(dir, "$Pkg.jl")
+    write(pkgfile,
+          """
+          module $Pkg
+              include("srctext_edited.jl")
+              write(joinpath(@__DIR__, "srctext_edited.jl"), "f() = 2\\n")
+              include("srctext_deleted.jl")
+              rm(joinpath(@__DIR__, "srctext_deleted.jl"))
+          end
+          """)
+    cachefile, _ = @test_warn !contains("could not cache source text") Base.compilecache(Base.PkgId(string(Pkg)))
+    @test Base.read_dependency_src(cachefile, pkgfile) == read(pkgfile, String)
+    text = Base.read_dependency_src(cachefile, edited)
+    @test text == "f() = 1\n"
+    _, (includes, _...), _... = Base.parse_cache_header(cachefile)
+    inc = only(filter(i -> i.filename == edited, includes))
+    @test inc.fsize == sizeof(text)
+    @test inc.hash == Base._crc32c(text)
+end
+
+# A dependency that cannot be read when the cache is written loses its source text, but the cache
+# is still usable. `_include_dependency` records a dependency without keeping its text.
+if !Sys.iswindows() && Libc.geteuid() != 0 # `chmod` does not block reads on Windows or by root
+    precompile_test_harness("source text of files that become unreadable during precompilation") do dir
+        @testset "unreadable $what" for (what, Pkg, target) in (("file", :SrctextUnreadableFile7c1e, "dep.jl"),
+                                                               ("directory", :SrctextUnreadableDir7c1e, "."))
+            depdir = mkdir(joinpath(dir, "$(Pkg)_deps"))
+            dep = joinpath(depdir, "dep.jl")
+            write(dep, "f() = 1\n")
+            locked = normpath(joinpath(depdir, target))
+            pkgfile = joinpath(dir, "$Pkg.jl")
+            write(pkgfile,
+                  """
+                  module $Pkg
+                      Base._include_dependency(@__MODULE__, $(repr(dep)))
+                      chmod($(repr(locked)), 0o000)
+                  end
+                  """)
+            try
+                cachefile, _ = @test_warn "could not cache source text for \"$dep\"" Base.compilecache(Base.PkgId(string(Pkg)))
+                @test Base.read_dependency_src(cachefile, pkgfile) == read(pkgfile, String)
+                @test_throws "is not stored in the source-text cache" Base.read_dependency_src(cachefile, dep)
+            finally
+                chmod(locked, 0o700)
+            end
+        end
+    end
+end
+
 # `include(mapexpr, …)` records its non-identity `mapexpr` into a per-root-module side-table
 # (`Base.include_mapexprs`) that is serialized into the package image, so the exact transform
 # used at precompile time is recoverable after load (used by revision tools such as Revise).

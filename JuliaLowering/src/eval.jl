@@ -895,8 +895,7 @@ This function is typically used to load source interactively, or to combine
 files in packages that are broken into multiple source files.
 """
 function include(mod::Module, path::AbstractString)
-    path, prev = Base._include_dependency(mod, path)
-    code = read(path, String)
+    path, prev, code = Base._read_include(mod, path)
     tls = task_local_storage()
     tls[:SOURCE_PATH] = path
     try
