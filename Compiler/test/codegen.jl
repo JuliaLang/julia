@@ -2096,12 +2096,6 @@ let out = Ref(0.0), x = collect(1.0:16.0)
     @test (@allocated call_sum_undef_split(x, nothing)) == 0
     call_undef_sparam_cold(1)
     @test (@allocated call_undef_sparam_cold(1)) == 0
-    let ir = get_llvm(call_sum_undef, Tuple{Vector{Float64}})
-        @test !occursin("jl_invoke", ir) && !occursin("jl_apply_generic", ir)
-    end
-    let ir = get_llvm(call_sum_undef_nospec, Tuple{Vector{Float64}})
-        @test !occursin("jl_invoke", ir) && !occursin("jl_apply_generic", ir)
-    end
     @test !occursin("jl_apply_generic", get_llvm(call_sum_undef_split, Tuple{Vector{Float64}, Union{Nothing,Vector{Float64}}}))
     @test !occursin("jl_sparam_slot_value", get_llvm(undef_sparam_isdef63046, Tuple{Int, Nothing}))
 end

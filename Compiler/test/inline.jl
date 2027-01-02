@@ -2719,4 +2719,7 @@ let src = code_typed1((Int,)) do x
     end
     @test count(iscall((src, Core._compute_sparams)), src.code) == 0
 end
+@inline cond_sparam_read63046(::Union{Nothing,Ref{S}}) where {S} = S
+call_cond_sparam_read63046() = cond_sparam_read63046(nothing)
+@test_throws UndefVarError(:S, :static_parameter) call_cond_sparam_read63046()
 end # module inline_tests

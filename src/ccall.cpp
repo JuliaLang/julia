@@ -522,76 +522,6 @@ static Value *llvm_type_rewrite(
 
 // --- argument passing and scratch space utilities ---
 
-// Substitute the static parameters with known values into `ty`, leaving the rest to
-// `ctx.spvals_ptr`. Returns NULL after emitting an UndefVarError if `ty` uses one
-// that is undefined for every call.
-static jl_value_t *resolve_static_sparams(jl_codectx_t &ctx, jl_value_t *ty) JL_CANSAFEPOINT
-{
-    jl_method_instance_t *mi = ctx.linfo;
-    if (!jl_is_method(mi->def.method) || !jl_is_unionall(mi->def.method->sig))
-        return ty;
-    jl_unionall_t *env = (jl_unionall_t*)mi->def.method->sig;
-    size_t n = jl_svec_len(mi->sparam_vals);
-    if (n == 0 || (size_t)jl_subtype_env_size((jl_value_t*)env) != n ||
-            !jl_has_typevar_from_unionall(ty, env))
-        return ty;
-    jl_value_t **vals;
-    JL_GC_PUSHARGS(vals, n + 2); // last two slots root `resolved` and any caught exception
-    jl_unionall_t *ua = env;
-    bool has_unresolved = false;
-    for (size_t i = 0; i < n; i++, ua = (jl_unionall_t*)ua->body) {
-        if (jl_sparam_is_undef(mi, i) && jl_has_typevar(ty, ua->var)) {
-            undef_var_error_ifnot(ctx, ConstantInt::getFalse(ctx.builder.getContext()), ua->var->name, (jl_value_t*)jl_static_parameter_sym);
-            JL_GC_POP();
-            return NULL;
-        }
-        vals[i] = static_sparam_value(mi, i);
-        if (vals[i] == NULL) {
-            vals[i] = (jl_value_t*)ua->var;
-            if (ctx.spvals_ptr && jl_has_typevar(ty, ua->var))
-                has_unresolved = true;
-        }
-    }
-    jl_value_t *resolved = vals[n] = jl_try_instantiate_type_in_env(ty, env, vals, &vals[n + 1]);
-    if (vals[n + 1] != NULL) {
-        if (has_unresolved) {
-            // Partial instantiation failed (e.g., an unresolved parameter's bound refers
-            // to a substituted parameter); leave `ty` for runtime instantiation.
-            JL_GC_POP();
-            return ty;
-        }
-        jl_temporary_root(ctx, vals[n + 1]);
-        raise_exception(ctx, literal_pointer_val(ctx, vals[n + 1]));
-        JL_GC_POP();
-        return NULL;
-    }
-    jl_temporary_root(ctx, resolved);
-    JL_GC_POP();
-    return resolved;
-}
-
-static jl_svec_t *resolve_static_sparams(jl_codectx_t &ctx, jl_svec_t *types) JL_CANSAFEPOINT
-{
-    jl_svec_t *resolved = types;
-    jl_value_t *ty_resolved = NULL;
-    JL_GC_PUSH2(&resolved, &ty_resolved);
-    for (size_t i = 0; i < jl_svec_len(types); i++) {
-        jl_value_t *ty = jl_svecref(types, i);
-        ty_resolved = resolve_static_sparams(ctx, ty);
-        if (ty_resolved == NULL) {
-            resolved = NULL;
-            break;
-        }
-        if (ty_resolved != ty) {
-            if (resolved == types)
-                resolved = jl_svec_copy(types);
-            jl_svecset(resolved, i, ty_resolved);
-        }
-    }
-    JL_GC_POP();
-    return resolved;
-}
-
 // Returns ctx.types().T_prjlvalue
 static Value *runtime_apply_type_env(jl_codectx_t &ctx, jl_value_t *ty) JL_CANSAFEPOINT
 {
@@ -618,6 +548,63 @@ static const std::string make_errmsg(const char *fname, int n, const char *err)
         msg << " return";
     msg << err;
     return msg.str();
+}
+
+static jl_value_t *resolve_static_sparams(jl_codectx_t &ctx, jl_value_t *ty, const char *fname, int n) JL_CANSAFEPOINT
+{
+    jl_method_instance_t *mi = ctx.linfo;
+    if (ctx.spvals_ptr != NULL || !jl_is_method(mi->def.method) || !jl_is_unionall(mi->def.method->sig))
+        return ty;
+    jl_unionall_t *env = (jl_unionall_t*)mi->def.method->sig;
+    assert((size_t)jl_subtype_env_size((jl_value_t*)env) == jl_svec_len(mi->sparam_vals));
+    if (!jl_has_typevar_from_unionall(ty, env))
+        return ty;
+    jl_value_t *resolved = jl_instantiate_type_in_env(ty, env, jl_svec_data(mi->sparam_vals));
+    JL_GC_PUSH1(&resolved);
+    jl_value_t *check = resolved == jl_bottom_type ? ty : resolved;
+    jl_unionall_t *ua = env;
+    for (size_t i = 0; i < jl_svec_len(mi->sparam_vals); i++, ua = (jl_unionall_t*)ua->body) {
+        if (jl_sparam_is_undef(mi, i)) {
+            jl_tvar_t *var = resolved == jl_bottom_type ? ua->var : (jl_tvar_t*)jl_svecref(jl_svecref(mi->sparam_vals, i), 0);
+            if (jl_has_typevar(check, var)) {
+                undef_var_error_ifnot(ctx, ConstantInt::getFalse(ctx.builder.getContext()), ua->var->name, (jl_value_t*)jl_static_parameter_sym);
+                JL_GC_POP();
+                return NULL;
+            }
+        }
+    }
+    if (resolved == jl_bottom_type) {
+        emit_error(ctx, make_errmsg(fname, n, " type cannot be instantiated with the static parameters"));
+        JL_GC_POP();
+        return NULL;
+    }
+    jl_temporary_root(ctx, resolved);
+    JL_GC_POP();
+    return resolved;
+}
+
+static jl_svec_t *resolve_static_sparams(jl_codectx_t &ctx, jl_svec_t *types, const char *fname) JL_CANSAFEPOINT
+{
+    if (ctx.spvals_ptr != NULL)
+        return types;
+    jl_svec_t *resolved = types;
+    jl_value_t *ty_resolved = NULL;
+    JL_GC_PUSH2(&resolved, &ty_resolved);
+    for (size_t i = 0; i < jl_svec_len(types); i++) {
+        jl_value_t *ty = jl_svecref(types, i);
+        ty_resolved = resolve_static_sparams(ctx, ty, fname, i + 1);
+        if (ty_resolved == NULL) {
+            resolved = NULL;
+            break;
+        }
+        if (ty_resolved != ty) {
+            if (resolved == types)
+                resolved = jl_svec_copy(types);
+            jl_svecset(resolved, i, ty_resolved);
+        }
+    }
+    JL_GC_POP();
+    return resolved;
 }
 
 // How the ABI extends an integer of primitive type `t` to fill its register.
@@ -1733,6 +1720,8 @@ static bool verify_ref_type(jl_codectx_t &ctx, jl_value_t* ref, jl_unionall_t *u
             for (i = 0; jl_is_unionall(ua); i++) {
                 if (ua->var == (jl_tvar_t*)ref) {
                     jl_cgval_t runtime_sp = emit_sparam(ctx, i);
+                    if (runtime_sp.typ == jl_bottom_type)
+                        return false;
                     if (n > 0) {
                         always_error = false;
                     }
@@ -1919,9 +1908,9 @@ static jl_cgval_t emit_ccall(jl_codectx_t &ctx, jl_value_t **args, size_t nargs)
         ? (jl_unionall_t*)ctx.linfo->def.method->sig
         : NULL;
 
-    rt = resolve_static_sparams(ctx, rt);
+    rt = resolve_static_sparams(ctx, rt, "ccall", 0);
     if (rt)
-        at = (jl_value_t*)resolve_static_sparams(ctx, (jl_svec_t*)at);
+        at = (jl_value_t*)resolve_static_sparams(ctx, (jl_svec_t*)at, "ccall");
     if (!rt || !at) {
         JL_GC_POP();
         return jl_cgval_t();

@@ -2090,10 +2090,12 @@ JL_DLLEXPORT void jl_recache_method_by_type(jl_value_t *tt, jl_svec_t *sparams,
     // The entry is keyed by the compilation signature, so every call it matches
     // would run with `newmeth`'s static parameters. When `tt` does not determine
     // them either (such as `T` for `::Type{T}` given a `Type`), a call may still
-    // determine them, and `newmeth` cannot serve it.
+    // determine them, and `newmeth` cannot serve it — unless the parameter is
+    // undefined for every call matching `newmeth->specTypes`.
+    assert(jl_egal(compilationsig, newmeth->specTypes));
     for (size_t i = 0; i < jl_svec_len(newmeth->sparam_vals); i++) {
         jl_value_t *sp = jl_svecref(newmeth->sparam_vals, i);
-        if (jl_is_svec(sp) && !(jl_egal(compilationsig, newmeth->specTypes) && jl_sparam_is_undef(newmeth, i)))
+        if (jl_is_svec(sp) && !jl_sparam_is_undef(newmeth, i))
             return;
     }
     jl_method_t *definition = newmeth->def.method;
@@ -4735,12 +4737,13 @@ JL_DLLEXPORT jl_value_t *jl_sparam_slot_value(jl_value_t *sp JL_PROPAGATES_ROOT)
 // its slot in `sparam_vals` is an unconstrained marker, and either the variable is unused
 // in the signature or every open slot of `def->sig` is fixed to a single dispatch key in
 // `specTypes` (so every concrete call produces the same static-parameter environment).
-JL_DLLEXPORT int jl_sparam_is_undef_sig(jl_method_t *def, jl_value_t *specTypes, jl_svec_t *sparam_vals, size_t i) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_sparam_is_undef_sig(jl_method_t *def, jl_value_t *specTypes, jl_svec_t *sparam_vals, size_t i) JL_CANSAFEPOINT
 {
     if (!jl_is_method(def) || i >= jl_svec_len(sparam_vals))
         return 0;
     jl_value_t *sp = jl_svecref(sparam_vals, i);
-    if (!jl_is_svec(sp) || jl_svec_len(sp) != 2 || jl_svecref(sp, 1) != jl_false)
+    if (!jl_is_svec(sp) || jl_svec_len(sp) != 2 || jl_svecref(sp, 1) != jl_false ||
+            !jl_is_typevar(jl_svecref(sp, 0)))
         return 0;
     jl_value_t *env = def->sig;
     for (size_t j = 0; j < i && jl_is_unionall(env); j++)
@@ -4748,37 +4751,27 @@ JL_DLLEXPORT int jl_sparam_is_undef_sig(jl_method_t *def, jl_value_t *specTypes,
     if (!jl_is_unionall(env))
         return 0;
     jl_tvar_t *var = ((jl_unionall_t*)env)->var;
-    if (jl_svecref(sp, 0) != (jl_value_t*)var || var->lb == var->ub)
-        return 0;
-    if (!jl_has_typevar(((jl_unionall_t*)env)->body, var))
+    if (var->lb != var->ub && !jl_has_typevar(((jl_unionall_t*)env)->body, var))
         return 1;
-    if (jl_is_dispatch_tupletype(specTypes))
-        return 1;
-    if (!jl_is_datatype(specTypes) || !jl_is_tuple_type(specTypes))
-        return 0;
-    jl_value_t *decl = jl_unwrap_unionall(def->sig);
-    if (!jl_is_datatype(decl) || !jl_is_tuple_type(decl))
-        return 0;
-    size_t np = jl_nparams(specTypes);
-    size_t nd = jl_nparams(decl);
-    if (nd == 0)
-        return 0;
-    int va = jl_is_va_tuple((jl_datatype_t*)specTypes);
-    if (!va && (jl_is_va_tuple((jl_datatype_t*)decl) ? np < nd - 1 : np != nd))
-        return 0;
-    size_t nfixed = va ? np - 1 : np;
-    if (va && jl_has_free_typevars(jl_tparam(decl, nd - 1)))
-        return 0;
-    size_t limit = va && nd > nfixed ? nd : nfixed;
-    for (size_t k = 0; k < limit; k++) {
-        if (jl_has_free_typevars(jl_nth_slot_type(decl, k)) &&
-            (k >= nfixed || !jl_is_dispatch_slot(jl_tparam(specTypes, k))))
+    if (!jl_is_dispatch_tupletype(specTypes)) {
+        if (!jl_is_tuple_type(specTypes))
             return 0;
+        jl_value_t *decl = jl_unwrap_unionall(def->sig);
+        size_t np = jl_nparams(specTypes), nd = jl_nparams(decl);
+        assert(nd > 0);
+        int va = jl_is_va_tuple((jl_datatype_t*)specTypes);
+        if (va && jl_has_free_typevars(jl_tparam(decl, nd - 1)))
+            return 0;
+        for (size_t k = 0; k < np || (va && k < nd); k++) {
+            if (jl_has_free_typevars(jl_nth_slot_type(decl, k)) &&
+                (k >= np || !jl_is_dispatch_slot(jl_tparam(specTypes, k))))
+                return 0;
+        }
     }
-    return 1;
+    return jl_subtype(specTypes, def->sig);
 }
 
-JL_DLLEXPORT int jl_sparam_is_undef(jl_method_instance_t *mi, size_t i) JL_NOTSAFEPOINT
+JL_DLLEXPORT int jl_sparam_is_undef(jl_method_instance_t *mi, size_t i) JL_CANSAFEPOINT
 {
     return jl_sparam_is_undef_sig(mi->def.method, mi->specTypes, mi->sparam_vals, i);
 }

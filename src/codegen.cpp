@@ -3490,15 +3490,6 @@ static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype,
     return false; // jlcall sig won't require any box allocations
 }
 
-// The value of static parameter `i` if it is the same for every call to `mi`, else NULL
-static jl_value_t *static_sparam_value(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t i) JL_NOTSAFEPOINT
-{
-    jl_value_t *sp = jl_sparam_defined_value(jl_svecref(mi->sparam_vals, i));
-    if (sp == NULL || jl_has_free_typevars(sp) || jl_is_vararg(sp))
-        return NULL;
-    return sp;
-}
-
 static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t *lam, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     bool needsparams = false;
@@ -3507,7 +3498,7 @@ static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t 
             needsparams = true;
         for (size_t i = 0; i < jl_svec_len(lam->sparam_vals); ++i) {
             jl_value_t *sp = jl_svecref(lam->sparam_vals, i);
-            if ((jl_is_svec(sp) && !jl_sparam_is_undef(lam, i)) || jl_has_free_typevars(sp) || jl_is_vararg(sp))
+            if (jl_has_free_typevars(sp) || jl_is_vararg(sp) || (jl_is_svec(sp) && !jl_sparam_is_undef(lam, i)))
                 needsparams = true;
         }
     }
@@ -6795,23 +6786,25 @@ static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name,
     return mark_julia_type(ctx, v, true, jl_any_type);
 }
 
+static jl_sym_t *sparam_name(jl_method_instance_t *mi, size_t i) JL_NOTSAFEPOINT
+{
+    jl_unionall_t *sparam = (jl_unionall_t*)mi->def.method->sig;
+    for (size_t j = 0; j < i; j++) {
+        sparam = (jl_unionall_t*)sparam->body;
+        assert(jl_is_unionall(sparam));
+    }
+    return sparam->var->name;
+}
+
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i)
 {
-    auto sparam_name = [&]() {
-        jl_unionall_t *sparam = (jl_unionall_t*)ctx.linfo->def.method->sig;
-        for (size_t j = 0; j < i; j++) {
-            sparam = (jl_unionall_t*)sparam->body;
-            assert(jl_is_unionall(sparam));
-        }
-        return sparam->var->name;
-    };
     if (jl_svec_len(ctx.linfo->sparam_vals) > 0) {
         jl_value_t *e = jl_sparam_defined_value(jl_svecref(ctx.linfo->sparam_vals, i));
         if (e != NULL) {
             return mark_julia_const(ctx, e);
         }
         if (jl_sparam_is_undef(ctx.linfo, i)) {
-            undef_var_error_ifnot(ctx, ConstantInt::getFalse(ctx.builder.getContext()), sparam_name(), (jl_value_t*)jl_static_parameter_sym);
+            undef_var_error_ifnot(ctx, ConstantInt::getFalse(ctx.builder.getContext()), sparam_name(ctx.linfo, i), (jl_value_t*)jl_static_parameter_sym);
             return jl_cgval_t();
         }
     }
@@ -6835,7 +6828,7 @@ static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i)
     spval->addIncoming(resolved, resolveBB);
     setName(ctx.emission_context, spval, "sparam_value");
     Value *isdef = ctx.builder.CreateICmpNE(spval, Constant::getNullValue(ctx.types().T_prjlvalue));
-    undef_var_error_ifnot(ctx, isdef, sparam_name(), (jl_value_t*)jl_static_parameter_sym);
+    undef_var_error_ifnot(ctx, isdef, sparam_name(ctx.linfo, i), (jl_value_t*)jl_static_parameter_sym);
     return mark_julia_type(ctx, spval, true, jl_any_type);
 }
 
@@ -8977,10 +8970,9 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     jl_svec_t *argt_inst = NULL;
     JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
 
-    // resolve the callback types up front, so the C ABI below matches the call sites
-    declrt = resolve_static_sparams(ctx, declrt);
+    declrt = resolve_static_sparams(ctx, declrt, "cfunction", 0);
     if (declrt)
-        argt_inst = resolve_static_sparams(ctx, argt);
+        argt_inst = resolve_static_sparams(ctx, argt, "cfunction");
     if (!declrt || !argt_inst) {
         JL_GC_POP();
         return jl_cgval_t();

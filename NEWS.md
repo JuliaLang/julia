@@ -48,7 +48,8 @@ Compiler/Runtime improvements
   running many instances of Julia ([#64840]).
 * Calls whose argument types leave a method's static parameter statically undefined (such as
   passing `nothing` to `::Union{Nothing, Vector{S}} where S`, or zero arguments to `::S... where S`)
-  are now specialized and compiled instead of falling back to unspecialized execution ([#63046]).
+  now specialize with `specsig` calling conventions, fold `@isdefined` in inference and inlining,
+  and resolve `@cfunction`/`ccall` types statically ([#63046]).
 
 Command-line option changes
 ---------------------------

@@ -317,7 +317,7 @@ function ir_prepare_inlining!(insert_node!::Inserter, inline_target::Union{IRCod
         end
     end
     spvals_ssa = nothing
-    if !validate_sparams(mi.sparam_vals)
+    if !has_static_sparams(mi)
         # N.B. This works on the caller-side argexprs, (i.e. before the va fixup below)
         spvals_ssa = insert_node!(
             removable_if_unused(NewInstruction(Expr(:call, Core._compute_sparams, def, argexprs...), SimpleVector, topline)))
@@ -778,7 +778,7 @@ function compileable_specialization(code::Union{MethodInstance,CodeInstance}, ef
             return nothing
         end
     end
-    if unionall_depth(method.sig) != length(sparams) || !validate_sparams(sparams, mi_invoke)
+    if unionall_depth(method.sig) != length(sparams) || !has_static_sparams(mi_invoke)
         return nothing
     end
     # prefer using a CodeInstance gotten from the cache, since that is where the invoke target should get compiled to normally
@@ -865,8 +865,7 @@ function resolve_todo(mi::MethodInstance, call_result::Union{Nothing,LocalInfere
         return compileable_specialization(target, effects, et, info, state)
     end
 
-    if (!validate_sparams(mi.sparam_vals) && may_have_fcalls(mi.def::Method)) ||
-        !src_inlining_policy(state.interp, mi, src, info, flag)
+    if !can_inline_fcalls(mi) || !src_inlining_policy(state.interp, mi, src, info, flag)
         return compileable_specialization(target, effects, et, info, state)
     end
 
@@ -874,19 +873,26 @@ function resolve_todo(mi::MethodInstance, call_result::Union{Nothing,LocalInfere
     return InliningTodo(mi, ir, spec_info, debuginfo, effects)
 end
 
-# With `mi` (or `match`), also accept static parameters that are undefined for every call
-function validate_sparams(sparams::SimpleVector, def::Union{Method,Nothing}=nothing, @nospecialize(specTypes=nothing))
+function validate_sparams(sparams::SimpleVector)
     for i = 1:length(sparams)
         spᵢ = sparams[i]
-        isa(spᵢ, SimpleVector) && def !== nothing && sparam_is_undef(def, specTypes, sparams, i) && continue
         (isa(spᵢ, SimpleVector) || has_free_typevars(spᵢ) || isvarargtype(spᵢ)) && return false
     end
     return true
 end
-validate_sparams(sparams::SimpleVector, mi::MethodInstance) =
-    validate_sparams(sparams, mi.def isa Method ? mi.def : nothing, mi.specTypes)
-validate_sparams(match::MethodMatch) =
-    validate_sparams(match.sparams, match.method, match.spec_types)
+
+function has_static_sparams(sparams::SimpleVector, def::Method, @nospecialize(specTypes))
+    for i = 1:length(sparams)
+        spᵢ = sparams[i]
+        isa(spᵢ, SimpleVector) && sparam_is_undef(def, specTypes, sparams, i) && continue
+        (isa(spᵢ, SimpleVector) || has_free_typevars(spᵢ) || isvarargtype(spᵢ)) && return false
+    end
+    return true
+end
+has_static_sparams(mi::MethodInstance) = has_static_sparams(mi.sparam_vals, mi.def::Method, mi.specTypes)
+has_static_sparams(match::MethodMatch) = has_static_sparams(match.sparams, match.method, match.spec_types)
+
+can_inline_fcalls(mi::MethodInstance) = validate_sparams(mi.sparam_vals) || !may_have_fcalls(mi.def::Method)
 
 function may_have_fcalls(m::Method)
     isdefined(m, :source) || return true
@@ -957,7 +963,7 @@ function analyze_method!(
         end
     end
 
-    if !validate_sparams(match)
+    if !has_static_sparams(match)
         (allow_typevars && !may_have_fcalls(match.method)) || return nothing
     end
 
@@ -1213,7 +1219,7 @@ function handle_invoke_call!(todo::Vector{Pair{Int,Any}},
         argtypes = invoke_rewrite(sig.argtypes)
         if isa(result, LocalInferenceResult)
             mi = result.result.linfo
-            validate_sparams(mi.sparam_vals, mi) || return nothing
+            has_static_sparams(mi) || return nothing
             if Union{} !== argtypes_to_type(argtypes) <: mi.def.sig
                 item = resolve_todo(mi, result, info.edge, info, flag, state)
                 handle_single_case!(todo, ir, idx, stmt, item, true)
@@ -1420,7 +1426,7 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
             call_edge = getedge(info, all_result_count)
             joint_effects = merge_effects(joint_effects, info_effects(call_result, match, state))
             split_fully_covered |= match.fully_covers
-            if !validate_sparams(match)
+            if !has_static_sparams(match)
                 if match.fully_covers
                     if revisit_idx === nothing
                         revisit_idx = (i, j, all_result_count)
@@ -1447,7 +1453,7 @@ function compute_inlining_cases(@nospecialize(info::CallInfo), flag::UInt32, sig
     if handled_all_cases
         if revisit_idx !== nothing
             # we handled everything except one match with unmatched sparams,
-            # so try to handle it by bypassing validate_sparams
+            # so try to handle it by bypassing has_static_sparams
             (i, j, k) = revisit_idx
             match = getsplit(info, i)[j]
             call_result = getresult(info, k)
@@ -1511,8 +1517,7 @@ function semiconcrete_result_item(result::SemiConcreteResult,
         (is_declared_noinline(mi.def::Method) && !is_stmt_inline(flag)))
         return compileable_specialization(code, result.effects, et, info, state)
     end
-    if (!validate_sparams(mi.sparam_vals) && may_have_fcalls(mi.def::Method)) ||
-        !src_inlining_policy(state.interp, mi, result.ir, info, flag)
+    if !can_inline_fcalls(mi) || !src_inlining_policy(state.interp, mi, result.ir, info, flag)
         return compileable_specialization(code, result.effects, et, info, state)
     end
 
@@ -1524,7 +1529,7 @@ end
 function handle_semi_concrete_result!(cases::Vector{InliningCase}, result::SemiConcreteResult,
     match::MethodMatch, @nospecialize(info::CallInfo), flag::UInt32, state::InliningState)
     mi = get_ci_mi(result.edge)
-    validate_sparams(mi.sparam_vals, mi) || return false
+    has_static_sparams(mi) || return false
     item = semiconcrete_result_item(result, info, flag, state)
     item === nothing && return false
     push!(cases, InliningCase(match.spec_types, item))
@@ -1897,8 +1902,9 @@ function ssa_substitute_op!(insert_node!::Inserter, subst_inst::Instruction, @no
             if !val_uncertain && val !== Vararg
                 return quoted(val)
             elseif isa(val, SimpleVector) && sparam_is_undef(ssa_substitute.mi, spidx)
+                name = sp_at_idx(ssa_substitute.mi.def.sig, spidx).name
                 insert_node!(
-                    NewInstruction(Expr(:throw_undef_if_not, sp_at_idx(ssa_substitute.mi.def.sig, spidx).name, false), Nothing))
+                    NewInstruction(Expr(:call, GlobalRef(Core, :throw), UndefVarError(name, :static_parameter)), Bottom))
                 return nothing
             else
                 flag = subst_inst[:flag]
