@@ -320,6 +320,106 @@ end
     @test Base.StackTraces.frame_location(frame).line == 2
 end
 
+@testset "Stack traces show each macro call in the user's code" begin
+    # (func, file, line) of the frames from the caller of `error` to `f`
+    function throwing_frames(f)
+        frames = try
+            Base.invokelatest(f, 1)
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        i = findfirst(x->x.func===nameof(f), frames)
+        return [(x.func, x.file, x.line) for x in frames[2:i]]
+    end
+    m_exp = Symbol("macro expansion")
+
+    JuliaLowering.include_string(test_mod, raw"""
+    macro prov_block(ex)
+        quote
+            r = $(esc(ex))
+            r
+        end
+    end
+    macro prov_indirect(ex)
+        :(@prov_block $(esc(ex)))
+    end
+    """, "macros.jl")
+
+    JuliaLowering.include_string(test_mod, raw"""
+    function f_macro_in_macro(x)
+        @prov_indirect begin
+            y = x
+            @prov_indirect error("line 4")
+        end
+    end
+    function f_macro_in_macro2(x)
+        @prov_indirect @prov_block begin
+            y = x
+            @prov_indirect @prov_block error("line 10")
+        end
+    end
+    function f_macro_in_closure(x)
+        @prov_block foreach(x) do y
+            @prov_block error("line 15")
+        end
+    end
+    """, "user.jl")
+    # No frame for the `@prov_block` which is in `@prov_indirect`
+    @test throwing_frames(test_mod.f_macro_in_macro) == [
+        (m_exp, Symbol("macros.jl"), 3)
+        (m_exp, Symbol("user.jl"), 4)
+        (:f_macro_in_macro, Symbol("user.jl"), 2)
+    ]
+    # Only one frame for macro calls on the same line
+    @test throwing_frames(test_mod.f_macro_in_macro2) == [
+        (m_exp, Symbol("macros.jl"), 3)
+        (m_exp, Symbol("user.jl"), 10)
+        (:f_macro_in_macro2, Symbol("user.jl"), 8)
+    ]
+    @test (Symbol("user.jl"), 15) in
+        [x[2:3] for x in throwing_frames(test_mod.f_macro_in_closure)]
+end
+
+@testset "Lines of functions with interpolated code" begin
+    # Evaluate the definition of a function after replacing EX in it, and return
+    # the location of its frame when it throws
+    function thrown_at(replacement, str)
+        replace_ex(st) = !is_leaf(st) ?
+            @mknode(st; children=map(replace_ex, children(st))) :
+            st.value == "EX" ? replacement(st) : st
+        f = JuliaLowering.eval(test_mod, replace_ex(
+            JuliaSyntax.parsestmt(SyntaxTree, str; filename="caller.jl")))
+        try
+            Base.invokelatest(f, 1)
+            @test false=="expected error"
+        catch
+            frames = stacktrace(catch_backtrace())
+            fr = frames[findfirst(x->x.func===nameof(f), frames)]
+            return (fr.file, fr.line)
+        end
+    end
+
+    # As in `@eval f(x) = $ex`.  A macro call in `ex` keeps its LineNumberNode,
+    # but the function should be shown at the `$ex`.
+    ex = Expr(:macrocall, GlobalRef(Base, Symbol("@assert")),
+              LineNumberNode(200, "callee.jl"), :(x > 1))
+    interpolate_ex(st) = JuliaLowering.expr_to_est(ex, st)
+    @test thrown_at(interpolate_ex, "f_interp_first(x) =\n EX") ==
+        (Symbol("caller.jl"), 2)
+    @test thrown_at(interpolate_ex, "function f_interp(x)\n y = x\n EX\n end") ==
+        (Symbol("caller.jl"), 3)
+
+    # If only a location in another file is known, use the statement before, or
+    # the location of the function body
+    foreign_ex = JuliaLowering.expr_to_est(
+        :(error("foo")), LineNumberNode(200, "callee.jl"))
+    @test thrown_at(_->foreign_ex, "function f_foreign_first(x)\n EX\n end") ==
+        (Symbol("caller.jl"), 1)
+    @test thrown_at(_->foreign_ex, "function f_foreign(x)\n y = x\n EX\n end") ==
+        (Symbol("caller.jl"), 2)
+end
+
 @testset "Stack traces can read our debuginfo" begin
     f_errors = JuliaLowering.eval(
         test_mod,
