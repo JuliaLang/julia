@@ -4,12 +4,19 @@
 # lattice utilities #
 #####################
 
-# true if a value of this type is known to be exactly (`===`) the type `T`, so it
-# is inlineable as the constant `T`. A general `Type{T}` is not: it also matches
+# true if a value of this type is known to be exactly (`===`) the type `T`.
+# A general `Type{T}` is not: it also matches
 # `S == T` with `S !== T` reps, e.g. `Union{U,V} where {U<:T,V<:T}` (#61323).
 # Use `Core.TypeEgal{T}` when that exactness is required; `Type{Union{}}` is the
 # exception, since the bottom object is unique.
-isconstType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
+isegalType(@nospecialize t) = isTypeEgal(t) || (isTypeEq(t) && type_parameter(t) === Union{})
+
+# whether a type that is `===` to `t` may hold other `TypeVar`s than `t` (#53593)
+has_unionall(@nospecialize t) = ccall(:jl_has_unionall, Cint, (Any,), t) != 0
+
+# true if a value of this type is also known to hold the same `TypeVar`s as `T`, so it is
+# inlineable as the constant `T`
+isconstType(@nospecialize t) = isegalType(t) && !has_unionall(type_parameter(t))
 
 has_extended_info(@nospecialize x) = (!isa(x, Type) && !isvarargtype(x)) || isType(x)
 

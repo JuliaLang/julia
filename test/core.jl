@@ -10445,6 +10445,26 @@ for _ in 1:2
     @test Base.inferencebarrier(vtail_t)(Int, Vector, 1) == 2
 end
 
+# types that are `===` can hold different `TypeVar`s: code that is specialized for one of
+# them must not use the variables of another one
+let varindex(T) = findfirst(p -> p === T.var, T.body.parameters)
+    own(U::Type{T}, v) where {T} = U.var === v
+    applied(U::Type{T}) where {T} = (U{Int}.var === U.body.var,
+        Tuple{U}.parameters[1].var === U.var, Union{U,Int}.b.var === U.var)
+    field(U::Type{T}, v) where {T} = fieldtype(U, 1).b.var === v
+    for _ in 1:2
+        U = Pair{A,Ref{B}} where {A,B}
+        @test varindex(Array{T,1} where T) == 1
+        @test own(U, U.var)
+        @test applied(U) === (true, true, true)
+        @test field(Union{Tuple{Int},Tuple{U}}, U.var)
+    end
+end
+# `T` is the same object in a method and in its closures
+let varindex(::Type{T}) where {T} = findfirst(p -> p === T.var, T.body.parameters)
+    @test varindex(Array{T,1} where T) == 1
+end
+
 # inferring a top-level expression must not change its source, which may run again
 let thk = Meta.lower(@__MODULE__, :(let s = 0; for i in 1:3; s += i; end; s; end))
     src = thk.args[1]::Core.CodeInfo
