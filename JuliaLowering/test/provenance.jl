@@ -209,6 +209,66 @@ end
     @test myframe_i == 2
     # TODO: line field may disappear
     @test frames[myframe_i].line == 200
+
+    # A value that is converted to a declared type (that of a method or a field) is
+    # evaluated and converted at its own location, not at that of the type
+    for (name, loc, src) in [
+            (:f_rettype_last, (3, 5), """
+             function f_rettype_last(x)::Int
+                 y = x
+                 sin(y, "a")
+             end
+             """),
+            (:f_rettype_return, (2, 22), """
+             function f_rettype_return(x)::Int
+                 x == 1 && return sin(x, "a")
+                 return 2
+             end
+             """),
+            (:f_rettype_convert, (3, 12), """
+             function f_rettype_convert(x)::Int
+                 y = x
+                 return "a"
+             end
+             """),
+            (:f_rettype_finally, (3, 16), """
+             function f_rettype_finally(x)::Int
+                 try
+                     return "a"
+                 finally
+                     x + 1
+                 end
+             end
+             """),
+            (:NewArg, (5, 13), """
+             struct NewArg
+                 a::Int
+                 function NewArg(x)
+                     y = x
+                     new(sin(y, "a"))
+                 end
+             end
+             """),
+            (:NewConvert, (5, 16), """
+             struct NewConvert
+                 a::Int
+                 b::Int
+                 function NewConvert(x)
+                     new(x, "a")
+                 end
+             end
+             """)]
+        JuliaLowering.include_string(test_mod, src)
+        f = Base.invokelatest(getglobal, test_mod, name)
+        frames = try
+            Base.invokelatest(f, 1)
+            @test false=="expected error"
+        catch
+            stacktrace(catch_backtrace())
+        end
+        fl = Base.StackTraces.frame_location(frames[findfirst(x->x.func===name, frames)])
+        @test (fl.line, fl.col) == loc
+    end
 end
 
 @testset "Code interpolated into code from another source" begin
