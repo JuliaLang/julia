@@ -3507,6 +3507,19 @@ struct Sub61876B{T<:Real} <: Wrapper61876{T} end
 @test !(Sub61876A.body <: Wrapper61876)
 @test typejoin(Sub61876A, Sub61876B) <: Wrapper61876
 
+# a free TypeVar must not be confused with a bound one that has the same identity, even if
+# it only occurs in the bound of a variable that is bound outside of that one
+let V = TypeVar(:V)
+    for (A, B) in Any[
+            (Tuple{R} where R<:V, UnionAll(V, Tuple{Ref{V}})),
+            (Ref{R} where R<:V, UnionAll(V, Ref{Ref{V}})),
+            (Tuple{R, R} where R<:V, UnionAll(V, Tuple{V, Tuple{}})), # overflowed the stack
+            (Tuple{Tuple{Ref{Any}, Int}}, Tuple{UnionAll(V, Tuple{Ref{V}, R})} where R<:V)]
+        @test !(A <: B)
+        @test typeintersect(A, B) === typeintersect(B, A) === Union{}
+    end
+end
+
 # issue #61876: typeintersect with an innervar whose bound references the
 # outer var previously triggered `assert(btemp->root != vb)` in finish_unionall.
 struct B61876{T,N,R} <: AbstractArray{T,N} end
