@@ -1378,8 +1378,8 @@ function __dot__(x::Expr)
     if x.head === :call && dottable(x.args[1])
         Expr(:., dotargs[1], Expr(:tuple, dotargs[2:end]...))
     elseif x.head === :comparison
-        Expr(:comparison, (iseven(i) && dottable(arg) && arg isa Symbol && isoperator(arg) ?
-                               Symbol('.', arg) : arg for (i, arg) in pairs(dotargs))...)
+        Expr(:comparison, (iseven(i) && dottable(x.args[i]) ? dotoperator(arg) : arg
+                           for (i, arg) in pairs(dotargs))...)
     elseif x.head === :$
         x.args[1]
     elseif x.head === :tuple # don't add dots to `(x=..., y=...)` named tuples or arguments
@@ -1416,6 +1416,11 @@ function __dot__(x::Expr)
         end
     end
 end
+# add a dot to an operator in a chained comparison. If it is not an operator symbol, but `isa`
+# or an expression from another macro (such as `Base.FastMath.lt_fast`), its dotted form is
+# `Expr(:., op)`, like that of a standalone operator
+dotoperator(op) = op isa Symbol && isoperator(op) ? Symbol('.', op) :
+                  Meta.isexpr(op, :., 1) ? op : Expr(:., op)
 """
     @. expr
 

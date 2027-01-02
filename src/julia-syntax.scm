@@ -45,9 +45,9 @@
 ;; so make sure we don't skip the initialization of its variable by short-circuiting.
 ;; returns (inits . e), with the operand replaced by its variable
 (define (init-dotop-arg e)
-  (cond ((or (dotop-named? (car e)) (not (length> e 2)))
+  (cond ((or (dotted-comparison-op? (car e)) (not (length> e 2)))
          (cons '() e))
-        ((not (dotop-named? (caddr e)))
+        ((not (dotted-comparison-op? (caddr e)))
          (let ((next (init-dotop-arg (cddr e))))
            (cons (car next) (list* (car e) (cadr e) (cdr next)))))
         ((or (not (pair? (cadr e))) (ssavalue? (cadr e)))
@@ -57,6 +57,12 @@
            (cons `((= ,s ,(cadr e)))
                  (list* (car e) s (cddr e)))))))
 
+;; whether a comparison operator is dotted: either .op or (|.| op), where
+;; op can be any expression. (call (|.| op) a b) is a fusing dot call.
+(define (dotted-comparison-op? op)
+  (or (dotop-named? op)
+      (and (length= op 2) (eq? (car op) '|.|))))
+
 ;; generate first comparison call, converting e.g. (a < b < c)
 ;; to ((call < a b) b < c)
 (define (compare-one e)
@@ -64,7 +70,7 @@
          (rest  (cdddr e))
          (arg2  (if (and (pair? arg) (not (ssavalue? arg)) (pair? rest))
                     (make-ssavalue) arg))
-         (next  (if (or (null? rest) (dotop-named? (cadr e)))
+         (next  (if (or (null? rest) (dotted-comparison-op? (cadr e)))
                     (cons '() rest)
                     (init-dotop-arg rest)))
          (inits (if (eq? arg arg2)
@@ -78,7 +84,7 @@
 (define (expand-scalar-compare e)
   (comp-accum e
               (lambda (a b) `(&& ,a ,b))
-              (lambda (x) (or (not (length> x 2)) (dotop-named? (cadr x))))
+              (lambda (x) (or (not (length> x 2)) (dotted-comparison-op? (cadr x))))
               compare-one))
 
 ;; convert a series of scalar and vector comparisons into & calls,
@@ -89,7 +95,7 @@
               (lambda (a b) `(call .& ,a ,b))
               (lambda (x) (not (length> x 2)))
               (lambda (e)
-                (if (dotop-named? (cadr e))
+                (if (dotted-comparison-op? (cadr e))
                     (compare-one e)
                     (expand-scalar-compare e)))))
 

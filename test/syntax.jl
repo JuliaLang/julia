@@ -3592,6 +3592,28 @@ end == 4
     @test ncalls_in_lowered(:((.!)(1 .< A .< 2)), GlobalRef(Base, :materialize)) == 1
 end
 
+@testset "chained comparison with `Expr(:., op)` as operator" begin
+    # `op` can be any expression, and `Expr(:., op)` is the same as `.op`
+    lt = Expr(:., :(Base.:<))
+    todotted(x) = x === :.< ? lt : x isa Expr ? Expr(x.head, map(todotted, x.args)...) : x
+    fl_eval(ex) = Core.eval(@__MODULE__,
+        Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0))[1])
+    for ex in (:([1, 5] .< [2, 4] .< [3, 6]),
+               :(.!([1, 5] .< [2, 4] .< [3, 6])),
+               :(1 < 2 .< [1, 3]),
+               :([1, 3] .< 2 < 3),
+               :(let log = []
+                     f(x) = (push!(log, x); x)
+                     (f(1) .< f(2) .< f(3), f(4) < f(0) < f(5) .< f(6), log)
+                 end))
+        dotted = todotted(ex)
+        @test dotted != ex
+        @test Core.eval(@__MODULE__, dotted) == Core.eval(@__MODULE__, ex)
+        @test fl_eval(dotted) == fl_eval(ex)
+    end
+    @test ncalls_in_lowered(todotted(:(.!(1 .< A .< 2))), GlobalRef(Base, :materialize)) == 1
+end
+
 # issue #39705
 @eval f39705(x) = $(Expr(:||)) && x
 @test f39705(1) === false
