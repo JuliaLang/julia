@@ -6293,6 +6293,46 @@ end
     ]
         @test @inferred(f40177(T)) == fieldtype(T, 1)
     end
+
+    # the result must cover every field if the field is not known
+    fieldtype_tfunc(@nospecialize(s0), @nospecialize(name)) =
+        Compiler.widenconst(Compiler.fieldtype_tfunc(Compiler.fallback_lattice, s0, name))
+    for T in Any[
+        Union{Tuple{Int,Int}, Tuple{Float64}}, # not all members have the field
+        Union{Tuple{Int,Float64}, Tuple{Float64,Int}},
+        Union{Tuple{Int,Int}, Tuple{Int,Float64}},
+        Union{Tuple{Int}, Tuple{Float64,Float64}, Tuple{String,String,String}},
+        Union{Tuple{Vararg{Int}}, Tuple{Float64,Float64}},
+        Union{Tuple{Vector{T}}, Tuple{Set{T}}} where T,
+        Union{Tuple{Vector{T}}, Tuple{Vector,Int}} where T,
+        Union{Complex{Int}, Pair{Int,Float64}, Nothing},
+        Union{UnitRange{Int}, Tuple{Symbol,Vararg{Any}}},
+    ]
+        for name in (1, 2, 3, :re, :first, :start)
+            ft = try
+                fieldtype(T, name)
+            catch
+                continue
+            end
+            for s0 in Any[Const(T), Core.TypeEgal{T}, Type{T}, Type{<:T}]
+                @test ft isa fieldtype_tfunc(s0, Const(name))
+                @test ft isa fieldtype_tfunc(s0, typeof(name))
+                @test ft isa fieldtype_tfunc(s0, Any)
+            end
+        end
+    end
+    @test fieldtype_tfunc(Const(Union{Tuple{Int,Int}, Tuple{Int}, Nothing}), Int) == Core.TypeEgal{Int}
+    f_unknown_field(x, i) = x isa fieldtype(Union{Tuple{Int,Int}, Tuple{Float64}}, i)
+    @test [f_unknown_field(2.0, i) for i in 1:2] == [true, false]
+    g_unknown_field(i) = fieldtype(Union{Tuple{Int,Float64}, Tuple{Float64,Int}}, i) === Union{Int,Float64}
+    @test [g_unknown_field(i) for i in 1:2] == [true, true]
+
+    # types that are only `==` to the argument may have field types that are only `==`
+    let T = Union{Tuple{Vector}, Tuple{Set}}, S = Union{Tuple{Vector{T}}, Tuple{Set{T}}} where T
+        @test S isa Type{T}
+        @test fieldtype(S, 1) !== fieldtype(T, 1)
+        @test fieldtype(S, 1) isa fieldtype_tfunc(Type{T}, Const(1))
+    end
 end
 
 # issue #41908
