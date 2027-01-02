@@ -2722,6 +2722,27 @@ end
     @test getindex((typemax(UInt64)//one(UInt64):typemax(UInt64)//one(UInt64)), 1) == typemax(UInt64)//one(UInt64)
 end
 
+@testset "indexing a range whose elements are farther apart than floatmax" begin
+    r = range(-1e308, 1e308, length=3)
+    @test @inferred(r[1:2:3]) == view(r, 1:2:3) == [-1e308, 1e308]
+    @test r[3:-2:1] == [1e308, -1e308]
+    r = range(-1e308, 1e308, length=2)
+    @test r[2:2] == r[2:5:2] == r[false:true] == [1e308]
+    @test only(r[Base.IdentityUnitRange(2:2)]) == 1e308
+    @test r[2:-1:1] == [1e308, -1e308]
+
+    # Here, the elements are closer to each other, but far from the smallest one
+    for (start, stop) in ((-1.7e308, 1.3e308), (1.3e308, -1.6e308), (-floatmax(), 1e307)), n in 2:9
+        r = range(start, stop, length=n)
+        v = collect(r)
+        @test all(isfinite, v)
+        @test all(Iterators.product(1:n, 1:n, 1:n)) do (i, j, k)
+            s = i:copysign(k, j-i):j
+            all(isapprox.(r[s], v[s], rtol=eps()))
+        end
+    end
+end
+
 @testset "Issue #30006" begin
     @test Base.Slice(Base.OneTo(5))[Int32(1)] == Int32(1)
     @test Base.Slice(Base.OneTo(3))[Int8(2)] == Int8(2)
