@@ -1941,6 +1941,26 @@ function persistent_dict_elim_multiple_phi2(c::Bool)
 end
 @test persistent_dict_elim_multiple_phi2(true) == 1
 
+const KV_ALIAS_SV = Base.ScopedValues.ScopedValue(0)
+kv_alias_sv(s2::Base.ScopedValues.ScopedValue{Int}) =
+    Base.ScopedValues.@with KV_ALIAS_SV => 1 s2 => 2 KV_ALIAS_SV[]
+function kv_alias_pdict(k::Symbol)
+    d = Base.PersistentDict(:a => 1)
+    d = Base.PersistentDict(d, k => 2)
+    return d[:a]
+end
+function kv_dynamic_set(d::Base.PersistentDict, k::Symbol, v::Int)
+    d2 = Core.OptimizedGenerics.KeyValue.set(d, k, v)
+    return Core.OptimizedGenerics.KeyValue.get(d2, k)
+end
+@testset "KeyValue lifting" begin
+    # keyvalue_predecessors must not skip potentially-aliasing KeyValue.set calls
+    @test any(isinvoke(:get), code_typed1(kv_alias_sv, (Base.ScopedValues.ScopedValue{Int},)).code)
+    @test any(isinvoke(:get), code_typed1(kv_alias_pdict, (Symbol,)).code)
+    # keyvalue_predecessors must not crash on dynamic :call to KeyValue.set
+    @test code_typed1(kv_dynamic_set, (Base.PersistentDict, Symbol, Int)) isa Core.CodeInfo
+end
+
 # Test CFG simplify with try/catch blocks
 let code = Any[
         # Block 1
@@ -2744,3 +2764,28 @@ end
 @test lift_single_value_phi(1) === 1
 @test lift_single_value_phi(2) === nothing
 @test lift_single_value_phi(3) === 3
+
+@testset "cfg_simplify! phi edge count" begin
+    # cfg_simplify! must count every expanded PhiNode edge so simple_dce! does not delete live defs
+    r = Ref(0)
+    side1 = @noinline () -> (r[] += 1; nothing)
+    side2 = @noinline () -> (r[] += 2; nothing)
+    getbool = @noinline (n::Int) -> (r[] += n; isodd(n))
+    callee = @inline function (b::Bool, n::Int)
+        x = true
+        y = false
+        while n > 0
+            n -= 1
+            y = x
+            x = getbool(n)
+            b ? side1() : side2()
+        end
+        y && @goto done
+        @label done
+        return x
+    end
+    outer(b::Bool, n::Int) = callee(b, n)
+    src = code_typed1(outer, (Bool, Int))
+    ret = last(src.code)
+    @test ret isa Core.ReturnNode && ret.val isa Core.SSAValue && src.ssavaluetypes[ret.val.id] === Bool
+end

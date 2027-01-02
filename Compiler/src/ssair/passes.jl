@@ -5,6 +5,12 @@ function is_known_call(@nospecialize(x), @nospecialize(func), ir::Union{IRCode,I
     return _global_call_singleton(x.args[1], ir) === func
 end
 
+function is_known_invoke(@nospecialize(x), @nospecialize(func), ir::Union{IRCode,IncrementalCompact})
+    isexpr(x, :invoke) || return false
+    length(x.args) < 2 && return false
+    return _global_call_singleton(x.args[2], ir) === func
+end
+
 function is_known_invoke_or_call(@nospecialize(x), @nospecialize(func), ir::Union{IRCode,IncrementalCompact})
     isinvoke = isexpr(x, :invoke)
     (isinvoke || isexpr(x, :call)) || return false
@@ -1006,8 +1012,7 @@ function lift_leaves_keyvalue(compact::IncrementalCompact, @nospecialize(key),
         cache_key = leaf
         if isa(leaf, AnySSAValue)
             (def, leaf) = walk_to_def(compact, leaf)
-            if is_known_invoke_or_call(def, Core.OptimizedGenerics.KeyValue.set, compact)
-                @assert isexpr(def, :invoke)
+            if is_known_invoke(def, Core.OptimizedGenerics.KeyValue.set, compact)
                 if length(def.args) in (5, 6)
                     set_key = def.args[end-1]
                     set_val_idx = length(def.args)
@@ -1035,8 +1040,7 @@ end
 
 function keyvalue_predecessors(@nospecialize(key), 𝕃ₒ::AbstractLattice)
     function(@nospecialize(def), compact::IncrementalCompact)
-        if is_known_invoke_or_call(def, Core.OptimizedGenerics.KeyValue.set, compact)
-            @assert isexpr(def, :invoke)
+        if is_known_invoke(def, Core.OptimizedGenerics.KeyValue.set, compact)
             if length(def.args) in (5, 6)
                 collection = def.args[end-2]
                 set_key = def.args[end-1]
@@ -1053,11 +1057,15 @@ function keyvalue_predecessors(@nospecialize(key), 𝕃ₒ::AbstractLattice)
             else
                 return nothing
             end
-            if set_key === key || (egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact)) == Const(true))
+            if set_key === key
                 # This is an actual def
                 return nothing
             end
-            return Any[collection]
+            eq = egal_tfunc(𝕃ₒ, argextype(key, compact), argextype(set_key, compact))
+            if eq === Const(false)
+                return Any[collection]
+            end
+            return nothing
         end
         return phi_or_ifelse_predecessors(def, compact)
     end
@@ -1067,7 +1075,7 @@ struct KeyValueWalker <: WalkerCallback
     compact::IncrementalCompact
 end
 function (walker_callback::KeyValueWalker)(@nospecialize(def), @nospecialize(_defssa::AnySSAValue))
-    if is_known_invoke_or_call(def, Core.OptimizedGenerics.KeyValue.set, walker_callback.compact)
+    if is_known_invoke(def, Core.OptimizedGenerics.KeyValue.set, walker_callback.compact)
         @assert length(def.args) in (5, 6)
         return LiftedValue(def.args[end-2])
     end
@@ -2801,7 +2809,7 @@ function cfg_simplify!(ir::IRCode)
                                     val = process_phinode_value(phi.values, old_index, late_fixup, already_inserted, compact.result_idx, ssa_rename, used_ssas, new_new_used_ssas, true, nothing)
                                     for p in 1:np
                                         push!(values, val)
-                                        p > 2 && count_added_node!(compact, val)
+                                        p > 1 && count_added_node!(compact, val)
                                     end
                                 else
                                     resize!(values, length(values)+np)
