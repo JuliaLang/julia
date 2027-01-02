@@ -2106,6 +2106,15 @@ let
     @test dest[] == (7,8,9)
 end
 
+# a tuple passed as Ref{Any} is a single value, not an array of its elements
+let cf = @cfunction(identity, Any, (Ref{Any},))
+    @test ccall(cf, Any, (Ref{Any},), ("a", 2)) === ("a", 2)
+    @test ccall(cf, Any, (Ref{Any},), (1, 2)) === (1, 2)
+    for t in Any[("a", "b"), (:a, (1, 2)), (1,), ()]
+        @test ccall(cf, Any, (Ref{Any},), t) === t
+    end
+end
+
 # issue #61320: the size argument of memcpy/memset/memmove may be declared with a
 # signed integer type; this should be reinterpreted as Csize_t rather than
 # treated as an ABI violation (which previously compiled to a trap)
