@@ -71,5 +71,18 @@ Julia bundles the following external programs and libraries:
 - [ZLIB](https://zlib.net/zlib_license.html)
 - [ZSTD](https://github.com/facebook/zstd/blob/v1.5.7/LICENSE)
 
+The HTML manual that Julia bundles contains the following fonts, scripts and stylesheets:
+
+- [FONT AWESOME](https://github.com/FortAwesome/Font-Awesome/blob/6.x/LICENSE.txt) [MIT, and OFL-1.1 for the fonts]
+- [HEADROOM.JS](https://github.com/WickyNilliams/headroom.js/blob/master/LICENSE) [MIT]
+- [HIGHLIGHT.JS](https://github.com/highlightjs/highlight.js/blob/main/LICENSE) [BSD-3]
+- [JQUERY](https://github.com/jquery/jquery/blob/main/LICENSE.txt) [MIT]
+- [JQUERY UI](https://github.com/jquery/jquery-ui/blob/main/LICENSE.txt) [MIT]
+- [JULIAMONO](https://github.com/cormullion/juliamono/blob/master/LICENSE) [OFL-1.1]
+- [KATEX](https://github.com/KaTeX/KaTeX/blob/main/LICENSE) [MIT, and OFL-1.1 for the fonts]
+- [LATO](https://github.com/betsol/lato-font/blob/master/README.md#licenses) [MIT, and OFL-1.1 for the fonts]
+- [MINISEARCH](https://github.com/lucaong/minisearch/blob/master/LICENSE.txt) [MIT]
+- [REQUIREJS](https://github.com/requirejs/requirejs/blob/master/LICENSE) [MIT]
+
 On some platforms, distributions of Julia contain SSL certificate authority certificates,
 released under the [Mozilla Public License](https://en.wikipedia.org/wiki/Mozilla_Public_License).
