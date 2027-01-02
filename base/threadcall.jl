@@ -86,6 +86,8 @@ function do_threadcall(wrapper::F, result::Ref{T}) where {F, T}
     # pass as Ptr{Cvoid} to pass that stable address
     ctx = RefValue{Any}(wrapper)
 
+    # throw before the work is queued: its notification schedules this task
+    check_switch_allowed()
     # wait for a worker thread to be available
     acquire(threadcall_restrictor)
     try

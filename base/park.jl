@@ -122,6 +122,9 @@ exactly like the entry check) as well as every remaining registration
 fired recheck whose self-claim *loses* returns `true`: the concurrent
 claimer's wake delivers the outcome.
 
+Throws before it arms `w` where task switches are not allowed (see
+`check_switch_allowed`).
+
 The driver takes and releases no locks: protection the caller holds is
 held throughout - which is what makes the enqueue/recheck window sound -
 and lock choreography around the suspend is plain caller code. The one
@@ -130,6 +133,7 @@ path (self-protecting; a done-but-still-linked predicate would re-fire
 on every `repark!` until its notify drains).
 """
 function park!(ws, w::WaitEntry, first::Bool)
+    check_switch_allowed()
     ct = current_task()
     _arm_wait(ct, w)                                     # 3
     fx = _enqueue_until_fired(ws, w, first)              # 4
@@ -189,6 +193,7 @@ does not satisfy this contract: notification removes the slot required by
 its recheck. Multi-task waits must enqueue pending tasks with [`park!`](@ref).
 """
 function repark!(ws, w::WaitEntry)
+    check_switch_allowed()
     ct = current_task()
     _arm_wait(ct, w)
     fx = _recheck_until_fired(ws, w)

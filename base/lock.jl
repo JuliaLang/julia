@@ -276,6 +276,7 @@ function wait_no_relock(c::GenericCondition, tok::MaybeToken)
     ws = src === nothing ? (c,) : (c, SourceWait(src, 0x00))
     local w::WaitEntry, parked::Bool
     try
+        check_switch_allowed() # see `wait(::GenericCondition, ::MaybeToken)`
         w = src === nothing ? _cached_wait_entry(ct) : _cancel_wait_entry(ct, src, 0x00)
         parked = park!(ws, w, false)
     catch

@@ -1469,6 +1469,19 @@ function deliver_claimed_value_wake!(t::Task, w::WaitEntry, @nospecialize(val))
     return nothing
 end
 
+# Throw the error of `jl_switch` if this is a context in which it refuses every task switch.
+# Everything that blocks the current task has to check this before it changes any state of the
+# task, because it could not clean up after the refusal: a finalizer can run on top of a task
+# that is parked in `wait`, so the wait registration, or the wakeup that is already queued, can
+# belong to that `wait`.
+function check_switch_allowed()
+    GC.in_finalizer() &&
+        error("task switch not allowed from inside gc finalizer")
+    ccall(:jl_is_in_pure_context, Int8, ()) == 0 ||
+        error("task switch not allowed from inside staged nor pure functions")
+    return nothing
+end
+
 """
     yield()
 
@@ -1477,6 +1490,7 @@ function is still runnable, and will be restarted immediately if there are no ot
 tasks.
 """
 function yield()
+    check_switch_allowed()
     ct = current_task()
     enq_work(ct)
     try
@@ -1705,6 +1719,7 @@ end
 checktaskempty = Partr.multiq_check_empty
 
 function wait()
+    check_switch_allowed()
     ct = current_task()
     # [task] user_time -yield-or-done-> wait_time
     record_running_time!(ct)
