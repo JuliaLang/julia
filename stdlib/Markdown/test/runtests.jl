@@ -1978,6 +1978,38 @@ end
     @test Markdown.latex(table) == "\\begin{tabular}\n{l | l}\na & b \\\\\n\\hline\n\\sout{s} & <b>x</b> \\\\\n\\end{tabular}\n"
 end
 
+@testset "rst rendering of images" begin
+    # Image nodes had no rst method, so rendering any Markdown containing an image
+    # as reStructuredText threw a MethodError
+    # a paragraph containing only an image is rendered as a block-level image directive
+    for (input, output) in (
+        "![alt text](pic.png)"          => ".. image:: pic.png\n   :alt: alt text\n",
+        "![](pic.png)"                  => ".. image:: pic.png\n",
+        "text\n\n![a](b.png)\n\nmore"    => "text\n\n.. image:: b.png\n   :alt: a\n\nmore\n",
+        "* ![a](b.png)"                 => "* .. image:: b.png\n     :alt: a\n",
+        "1. ![a](b.png)"                => "1. .. image:: b.png\n      :alt: a\n",
+        "> ![a](b.png)"                 => "    .. image:: b.png\n       :alt: a\n\n",
+        "!!! note\n    ![a](b.png)"      => ".. note::\n   .. image:: b.png\n      :alt: a\n\n",
+        "[^1]: ![a](b.png)\n\ntext[^1]"  => ".. [1]\n   .. image:: b.png\n      :alt: a\n\n\ntext[1]_\n",
+        # reStructuredText has no inline image syntax, so inline images keep the Markdown syntax
+        "see ![a](b.png) here"          => "see ![a](b.png) here\n",
+        "# ![a](b.png)"                 => "![a](b.png)\n***********\n\n",
+        "| a |\n|---|\n| ![a](b.png) |"  => "+-------------+\n| a           |\n+=============+\n| ![a](b.png) |\n+-------------+\n",
+        "[![](i.png)](l)"               => "`![](i.png) <l>`_\n",
+        )
+        @test Markdown.rst(Markdown.parse(input)) == output
+    end
+    # block-level Image nodes, including multi-line alt text
+    @test Markdown.rst(Markdown.Image("d.png", "direct")) == ".. image:: d.png\n   :alt: direct\n"
+    @test Markdown.rst(Markdown.Image("d.png", "")) == ".. image:: d.png\n"
+    @test Markdown.rst(Markdown.MD([Markdown.Image("d.png", "direct")])) == ".. image:: d.png\n   :alt: direct\n"
+    @test Markdown.rst(Markdown.Image("pic.png", "line one\nline two")) ==
+        ".. image:: pic.png\n   :alt: line one\n         line two\n"
+    # blank lines in alt text would end the directive's option block, so they are dropped
+    @test Markdown.rst(Markdown.Image("pic.png", "line one\n\nline three")) ==
+        ".. image:: pic.png\n   :alt: line one\n         line three\n"
+end
+
 @testset "only spaces and tabs separate thematic breaks and end HTML blocks" begin
     # other Unicode whitespace is ordinary text in block structure, unlike `Base.isspace`
     for sp in (" ", "\t")
