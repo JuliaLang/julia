@@ -65,9 +65,17 @@ OPENBLAS_CFLAGS += -fno-asynchronous-unwind-tables
 endif
 endif
 
+OPENBLAS_LDFLAGS := $(RPATH_ESCAPED_ORIGIN)
+
+# openblas-winexit.patch removes the destructor that stops the worker threads, so
+# `dlclose` must not unmap the code that they run
+ifneq (,$(filter $(OS),Linux FreeBSD OpenBSD))
+OPENBLAS_LDFLAGS += -Wl,-z,nodelete
+endif
+
 OPENBLAS_BUILD_OPTS += CFLAGS="$(CFLAGS) $(OPENBLAS_CFLAGS)"
 OPENBLAS_BUILD_OPTS += FFLAGS="$(FFLAGS) $(OPENBLAS_FFLAGS)"
-OPENBLAS_BUILD_OPTS += LDFLAGS="$(LDFLAGS) $(RPATH_ESCAPED_ORIGIN)"
+OPENBLAS_BUILD_OPTS += LDFLAGS="$(LDFLAGS) $(OPENBLAS_LDFLAGS)"
 
 # Debug OpenBLAS
 ifeq ($(OPENBLAS_DEBUG), 1)
