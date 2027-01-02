@@ -8699,6 +8699,20 @@ end
     @test Base.infer_exception_type(setindex!, (Base.RefValue{Int}, Int)) == Union{}
 end
 
+# checked division of values with different types throws an `ErrorException`
+for f in (Core.Intrinsics.checked_sdiv_int, Core.Intrinsics.checked_udiv_int,
+          Core.Intrinsics.checked_srem_int, Core.Intrinsics.checked_urem_int)
+    is_error = @eval (x, y) -> try
+        $f(x, y)
+    catch e
+        e isa ErrorException
+    end
+    @test Base.invokelatest(is_error, 1, 0x01) === true
+    @test Base.invokelatest(is_error, "a", "a") === true
+    @test Base.invokelatest(is_error, 1, 0) === false
+    @test Base.infer_exception_type((@eval (x, y) -> $f(x, y)), (Int, Int)) === DivideError
+end
+
 # semi-concrete interpretation accuracy
 # https://github.com/JuliaLang/julia/issues/50037
 @inline countvars50037(bitflags::Int, var::Int) = bitflags >> 0
