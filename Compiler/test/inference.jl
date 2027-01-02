@@ -391,10 +391,12 @@ end
 
         leaf = Compiler.LocalInferenceProof(Compiler.WorldRange(world), Core.svec(ci2))
         root = Compiler.LocalInferenceProof(Compiler.WorldRange(world), Core.svec(leaf, leaf))
+        # adding a proof doesn't search the edges, as that would take quadratic time;
+        # repeated proofs are only dropped once the edges are materialized
         internal_edges = Any[]
         Compiler.add_inference_proof!(internal_edges, root)
         Compiler.add_inference_proof!(internal_edges, root)
-        @test internal_edges == Any[root]
+        @test internal_edges == Any[root, root]
         @test Compiler.materialize_inference_edges(internal_edges) == Core.svec(ci2)
 
         duplicate_leaf = Compiler.LocalInferenceProof(
