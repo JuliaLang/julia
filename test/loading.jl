@@ -2325,6 +2325,101 @@ end
             @test occursin("Hello x-package ext-to-ext!", String(read(cmd)))
         end
 
+        # An extension of a dependency of a trigger, which is loaded wherever the trigger is
+        mktempdir() do dir
+            solvers, matrices, other = ("e4000000-0000-0000-0000-00000000000$i" for i in 1:3)
+            for (path, content) in (
+                    "Solvers/Project.toml" => """
+                        name = "Solvers"
+                        uuid = "$solvers"
+                        version = "0.1.0"
+
+                        [weakdeps]
+                        Matrices = "$matrices"
+
+                        [extensions]
+                        SolversMatricesExt = "Matrices"
+                        """,
+                    "Solvers/src/Solvers.jl" => "module Solvers; function solve end; end",
+                    "Solvers/ext/SolversMatricesExt.jl" =>
+                        "module SolversMatricesExt; using Solvers, Matrices; Solvers.solve(::Matrices.M) = :solved; end",
+                    "Matrices/Project.toml" => """
+                        name = "Matrices"
+                        uuid = "$matrices"
+                        version = "0.1.0"
+
+                        [deps]
+                        Solvers = "$solvers"
+                        """,
+                    "Matrices/src/Matrices.jl" =>
+                        "module Matrices; import Solvers; struct M end; solve() = Solvers.solve(M()); end",
+                    "Other/Project.toml" => """
+                        name = "Other"
+                        uuid = "$other"
+                        version = "0.1.0"
+
+                        [weakdeps]
+                        Matrices = "$matrices"
+
+                        [extensions]
+                        OtherMatricesExt = "Matrices"
+                        """,
+                    "Other/src/Other.jl" => "module Other; end",
+                    "Other/ext/OtherMatricesExt.jl" =>
+                        "module OtherMatricesExt; using Other, Matrices; const result = Matrices.solve(); end",
+                    "Env/Project.toml" => """
+                        [deps]
+                        Matrices = "$matrices"
+                        Other = "$other"
+                        """,
+                    "Env/Manifest.toml" => """
+                        manifest_format = "2.0"
+
+                        [[deps.Matrices]]
+                        deps = ["Solvers"]
+                        path = "../Matrices"
+                        uuid = "$matrices"
+                        version = "0.1.0"
+
+                        [[deps.Other]]
+                        path = "../Other"
+                        uuid = "$other"
+                        version = "0.1.0"
+                        weakdeps = ["Matrices"]
+
+                            [deps.Other.extensions]
+                            OtherMatricesExt = "Matrices"
+
+                        [[deps.Solvers]]
+                        path = "../Solvers"
+                        uuid = "$solvers"
+                        version = "0.1.0"
+                        weakdeps = ["Matrices"]
+
+                            [deps.Solvers.extensions]
+                            SolversMatricesExt = "Matrices"
+                        """)
+                file = joinpath(dir, path)
+                mkpath(dirname(file))
+                write(file, content)
+            end
+            for disable_parallel_precompile in (false, true)
+                mkdepottempdir() do depot
+                    code = """
+                    Base.disable_parallel_precompile = $disable_parallel_precompile
+                    using Other, Matrices
+                    print(Base.get_extension(Other, :OtherMatricesExt).result)
+                    """
+                    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code`
+                    cmd = addenv(cmd,
+                        "JULIA_LOAD_PATH" => joinpath(dir, "Env"),
+                        "JULIA_DEPOT_PATH" => depot * sep,
+                    )
+                    @test read(cmd, String) == "solved"
+                end
+            end
+        end
+
         # Extensions for "parent" dependencies
         # (i.e. an `ExtAB`  where A depends on / loads B, but B provides the extension)
 
