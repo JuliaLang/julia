@@ -686,6 +686,11 @@ function batch_inline!(ir::IRCode, todo::Vector{Pair{Int,Any}}, propagate_inboun
 
         ir = finish(compact)
     end
+    if !isempty(state.dead_blocks)
+        # An inlined callee never returns. Drop the blocks that this made unreachable, and restore
+        # the order of the others
+        ir = domsort_ssa!(ir, construct_domtree(ir))
+    end
     return ir
 end
 

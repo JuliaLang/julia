@@ -245,6 +245,10 @@ function verify_ir(ir::IRCode, print::Bool=true,
         terminator = ir[SSAValue(last_end)][:stmt]
 
         bb_unreachable(domtree, idx) && continue
+        if domtree.idoms_bb[idx] > idx
+            @verify_error "Block $idx comes before its immediate dominator $(domtree.idoms_bb[idx])"
+            raise_error()
+        end
         if isa(terminator, ReturnNode)
             if !isempty(block.succs)
                 @verify_error "Block $idx ends in return or unreachable, but has successors"
