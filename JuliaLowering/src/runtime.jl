@@ -19,7 +19,7 @@ end
 # World set with `activate!`, or 0
 const _lowering_world = Ref{UInt}(0)
 
-@inline function __script_exit_invoke_in_lowering_world(f::F, @nospecialize(args...)) where {F}
+@noinline function __script_exit_invoke_in_lowering_world(f::F, @nospecialize(args...)) where {F}
     w = _lowering_world[]
     @static if VERSION >= v"1.14.0-DEV.2635"
         w == 0 || return _invoke_in_world(w, f, args...)

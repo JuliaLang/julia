@@ -160,7 +160,7 @@ function Base.showerror(io::IO, exc::MacroExpansionError)
     end
 end
 
-__script_entry_macro(@nospecialize(f), @nospecialize(args...)) = f(args...)
+@noinline __script_entry_macro(@nospecialize(f), @nospecialize(args...)) = f(args...)
 
 function _eval_dot(world::UInt, ex::SyntaxTree)
     if head(ex) === :. && numchildren(ex) == 2
@@ -200,7 +200,7 @@ function eval_macro_name(ctx, mctx::MacroContext, st0::SyntaxTree)
             ctx4, st4 = convert_closures(ctx3, st3)
             _ctx5, st5 = linearize_ir(ctx4, st4)
             expr_form  = to_lowered_expr(st5)
-            ccall(:jl_toplevel_eval, Any, (Any, Any), mod, expr_form)
+            __script_entry_eval_lowered(mod, expr_form)
         end
     catch err
         rethrow(MacroExpansionError(mctx, st, "Macro not found", err))
