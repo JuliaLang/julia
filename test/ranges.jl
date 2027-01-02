@@ -3440,10 +3440,30 @@ const EXAMPLE_RANGES = AbstractRange[
     'a':'z',
     LinRange(0.3376448676263234, 1.509664528429199, 3),
     range(0.3376448676263234, step=0.5860098304014378, length=3),
+    # Some of these share the first and the last element, but not those in between
+    0:0.1:0.30000000000000004,
+    range(0, 0.30000000000000004, length=4),
+    0:0.1:0.5000000000000001,
+    LinRange(0.0, 0.8, 5),
+    LinRange(0.0, 1.0, 6),
+    StepRange{Date,Period}(Date(2019, 1, 1), Month(1), Date(2019, 4, 1)),
+    StepRange{Date,Period}(Date(2019, 1, 1), Day(30), Date(2019, 4, 1)),
+    # `==` and `isequal` disagree about the first elements
+    StepRangeLen(NaN, 1.0, 3),
+    StepRangeLen(NaN, 1.0, 4),
+    UnitRange(-0.0, 2.0),
+    UnitRange(0.0, 2.0),
 ]
 
 @testset "cmp(::AbstractRange, ::AbstractRange)" begin
     for a in EXAMPLE_RANGES, b in EXAMPLE_RANGES
         @test try cmp(a, b) catch e; e end == try cmp(collect(a), collect(b)) catch e; e end
     end
+
+    # Too long to compare all elements
+    n = Int64(10)^15
+    @test cmp(1:n, 1:n) == 0
+    @test cmp(1:n, 1:n+1) == -1
+    @test cmp(n:-2:1, n:-2:3) == 1
+    @test cmp(1:2:n, 1:3:n) == -1
 end
