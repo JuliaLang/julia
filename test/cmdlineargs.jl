@@ -2077,6 +2077,35 @@ end
     cmd = `$(Base.julia_cmd()) --hard-heap-limit=30M -E "mutable struct ListNode; v::Int64; next::Union{ListNode, Nothing}; end\n
         l = ListNode(0, nothing); while true; l = ListNode(0, l); end"`
     @test !success(cmd)
+    # one buffer above the limit, and no request for memory after it
+    cmd = `$(Base.julia_cmd()) --startup-file=no --hard-heap-limit=30M -e "
+        f(n) = (x = Memory{UInt8}(undef, n); ccall(:_exit, Cvoid, (Cint,), 0); x)
+        precompile(f, (Int,)); f(parse(Int, ARGS[1]))" $(2^28)`
+    @test !success(cmd)
+
+    # Keep 15 MiB live across eight threads. Counting the idle workers' partial
+    # batches must put the final 114 MiB allocation over the 128 MiB limit.
+    code = """
+        function fill_workers!(buffers, n)
+            Threads.@threads :static for i in 1:8
+                buffers[2i-1] = Memory{UInt8}(undef, n)
+                buffers[2i] = Memory{UInt8}(undef, 7n ÷ 8)
+            end
+        end
+        function test()
+            buffers = Vector{Memory{UInt8}}(undef, 17)
+            fill_workers!(buffers, 1024)
+            GC.gc()
+            fill_workers!(buffers, 2^20)
+            buffers[17] = Memory{UInt8}(undef, 114 * 2^20)
+            GC.@preserve buffers ccall(:_exit, Cvoid, (Cint,), 0)
+        end
+        test()
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no -t8,0 --hard-heap-limit=128M -e $code`
+    ok, _, err = readchomperrors(cmd)
+    @test !ok
+    @test occursin("Heap size exceeded hard limit", err)
 end
 end
 

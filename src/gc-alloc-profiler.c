@@ -332,7 +332,7 @@ void jl_gc_foreach_alloc_profile_root(jl_alloc_profile_root_cb_t f, void *env) J
 
 // == callback called into by the outside ==
 
-void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *type) JL_NOTSAFEPOINT
+jl_value_t *_maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t *type) JL_NOTSAFEPOINT
 {
     jl_task_t *ct = jl_current_task;
     // draw the sample before joining the recorder count: the RNG is thread-local, so
@@ -342,7 +342,7 @@ void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t 
     // sampling of the allocations in flight across the restart.
     if (cong(UINT64_MAX, &ct->ptls->rngseed) >
             jl_atomic_load_relaxed(&g_alloc_profile.sample_threshold))
-        return;
+        return val;
 
     size_t thread_id = jl_atomic_load_relaxed(&ct->tid);
     _Atomic(int) *recording = recorder_counter(thread_id);
@@ -371,4 +371,5 @@ void _maybe_record_alloc_to_profile(jl_value_t *val, size_t size, jl_datatype_t 
 
 done:
     jl_atomic_fetch_add(recording, -1);
+    return val;
 }

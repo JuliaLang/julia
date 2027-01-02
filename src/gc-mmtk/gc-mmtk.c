@@ -300,6 +300,11 @@ JL_DLLEXPORT void jl_gc_enable_from_nonmutator(int on)
     }
 }
 
+void jl_gc_collect_at_next_alloc(jl_ptls_t ptls)
+{
+    // only the stock GC calls `jl_safepoint_request_gc`
+}
+
 JL_DLLEXPORT int jl_gc_is_globally_enabled(void)
 {
     return mmtk_is_collection_enabled();
