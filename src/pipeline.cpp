@@ -597,6 +597,7 @@ static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, Optim
         FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));
         FPM.addPass(LoopDistributePass());
         FPM.addPass(InjectTLIMappings());
+        JULIA_PASS(FPM.addPass(UnifyLoopAddrspacesPass()));
         FPM.addPass(LoopVectorizePass());
         FPM.addPass(InferAlignmentPass());
         FPM.addPass(LoopLoadEliminationPass());

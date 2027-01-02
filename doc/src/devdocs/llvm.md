@@ -300,7 +300,7 @@ The GC root placement pass makes use of several invariants, which need
 to be observed by the frontend and are preserved by the optimizer.
 
 First, only the following address space casts are allowed:
-- 0->{Tracked,Derived,CalleeRooted}: It is allowable to decay an untracked pointer to any of the
+- 0->{Tracked,Derived,CalleeRooted,Loaded}: It is allowable to decay an untracked pointer to any of the
   others. However, do note that the optimizer has broad license to not root
   such a value. It is never safe to have a value in address space 0 in any part
   of the program if it is (or is derived from) a value that requires a GC root.
