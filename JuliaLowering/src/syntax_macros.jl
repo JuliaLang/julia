@@ -13,6 +13,41 @@
 
 # These methods extend macros of `Base`, so only the copy of JuliaLowering in
 # `Base` defines them; a package copy would overwrite them.
+
+"""
+Build a `Syntax` object with the provenance and hygiene information of the call
+itself.  Like `Expr(head, args...)`, quoting code is often an easier method of
+doing this, but `@syntax` is not limited to surface syntax.
+
+Every node in a `Syntax` tree must have the same type, unlike Expr.  For
+convenience, two kinds of non-syntax in `args` are converted automatically:
+- quoted identifiers (e.g. `:x`)
+- values (e.g. `1`, `true`)
+All other arguments are expected to evaluate to `Syntax`.
+
+"""
+function var"@syntax"(__context__::MacroContext, head, args...)
+    mc = __context__.macrocall
+    args_out = map(args) do a
+        @stm a begin
+            [:inert [:identifier]] -> @mknode(a; head=:syntaxinert)
+            [:value] -> @ast _ a [:call Syntax::value
+                [:inert "value"::identifier] nothing::value a.value::value
+                [:syntaxinert a] mc.context::value
+            ]
+            _ -> a
+        end
+    end
+    # TODO: enforce scope layer has same base? I suppose we can wait until
+    # macro expansion fixes or rejects it...
+    # TODO: throw a nice error for non-syntax? (although typeerror will
+    # eventually get equivalent provenance)
+    @ast _ mc [:call Base._debug_check_attrs::value
+               [:call Syntax::value
+                head [:ref Syntax::value args_out...] nothing::value
+                [:syntaxinert mc] mc.context::value]]
+end
+
 if parentmodule(JuliaLowering) === Base
 
 function Base.var"@nospecialize"(__context__::MacroContext, exs::SyntaxTree...)
