@@ -239,6 +239,17 @@ end
             @test occursin(r"lacks: [^.]*\bsse2\b", v[3])
         end
     end
+
+    # Test that a `cpu_target` beyond the host is limited to the host's features, issue #65613
+    if Sys.ARCH !== :i686 # there, Julia doesn't detect the host's features
+        script = "print(first(Base.current_image_targets()).features_en)"
+        native, beyond = map(("native", "native," * ccall(:jl_cpu_codegen_features, String, ()))) do cpu_target
+            readchomperrors(`$(Base.julia_cmd(; cpu_target)) --startup-file=no -e $script`)
+        end
+        @test native[1]
+        @test beyond[1]
+        @test beyond[2] == native[2]
+    end
 end
 
 let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`,
