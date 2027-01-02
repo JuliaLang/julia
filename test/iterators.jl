@@ -691,6 +691,27 @@ end
     @test @inferred isempty(partition(1:0, 1))
     @test @inferred isempty(partition(CartesianIndices((0,1)), 1))
 end
+@testset "partition without integer overflow (#65807)" begin
+    M = typemax(Int)
+    # The indices of the partitions. Not `collect`, which would trust `length`.
+    function parts(c, n)
+        ps = UnitRange{Int}[]
+        for p in partition(c, n)
+            push!(ps, p isa SubArray ? only(parentindices(p)) : p)
+            length(ps) > 5 && break
+        end
+        @test length(partition(c, n)) == length(ps)
+        return ps
+    end
+    for n in (4, M - 1, M), i in (-1, 1, 3, M - 3)
+        @test parts(IdentityUnitRange(i:i+3), n) == [i:i+3]
+        @test parts(OffsetArray([1, 2, 3, 4], i - 1), n) == [i:i+3]
+    end
+    @test parts(1:M, M) == [1:M]
+    @test parts(1:M, M - 1) == [1:M-1, M:M]
+    @test parts(IdentityUnitRange(M-4:M), 2) == [M-4:M-3, M-2:M-1, M:M]
+    @test parts(OffsetArray([1, 2, 3, 4], M - 4), 3) == [M-3:M-1, M:M]
+end
 @testset "exact partition eltypes" for a in (Base.OneTo(24), 1:24, 1:1:24, LinRange(1,10,24), .1:.1:2.4, Vector(1:24),
                                              CartesianIndices((4, 6)), Dict((1:24) .=> (1:24)))
     P = partition(a, 2)
