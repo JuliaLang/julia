@@ -1947,6 +1947,121 @@ end
        Vector{Int}
 end
 
+@testset "closures in declared types" begin
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        function f(a)
+            x::typeof(map(y -> y + 1.0, a)) = a
+            x
+        end
+        f([1])
+        """)::Vector{Float64} == [1.0]
+        @test ev(Module(), "x::first(Float64 for _ in 1:1) = 1; x") === 1.0
+        # The closure `g` is defined before the declaration of `x`
+        @test ev(Module(), """
+        function f()
+            g() = (x = 2)
+            T = Float64
+            x::T = 1
+            g()
+            x
+        end
+        f()
+        """) === 2.0
+    end
+
+    # TODO: JuliaLowering doesn't support closures in a type that is evaluated in
+    # more than one place yet
+    @test fl_eval(Module(), """
+    function f(a, c)
+        local x::typeof(map(y -> y + c, a))
+        g() = (h() = (x = a); h(); x)
+        r = g()
+        if c == 1
+            x = [2]
+        else
+            x = [3]
+        end
+        (r, x)
+    end
+    (f([1], 1), f([1], 1.0), f([1], 2.0))
+    """) == (([1], [2]), ([1.0], [2.0]), ([1.0], [3.0]))
+    @test fl_eval(Module(), """
+    function f(b)
+        local x::((T, y = b; k = 1) -> k == y ? T : Any)(Int; k = 2)
+        g() = (x = 1.0)
+        r = g()
+        x = 2.0
+        (r, x)
+    end
+    (f(2), f(3))
+    """) === ((1.0, 2), (1.0, 2.0))
+    @test fl_eval(Module(), """
+    function f(@nospecialize(v))
+        v::typeof(map((y::(Union{T, Missing} where T)) -> y + 1.0, [1])) = v
+        g() = v
+        x::typeof(map((y::(Union{T, Missing} where T)) -> y, v)) = g()
+        g2() = (x = [2]; nothing)
+        (fieldtypes(typeof(g)), x, g2(), x)
+    end
+    f([1])
+    """) == ((Any,), [1.0], nothing, [2.0])
+
+    # Local variables in the type belong to each function that evaluates it
+    @test fl_eval(Module(), """
+    function f()
+        local x::(let S = Float64; (() -> S)(); end)
+        local y::(Vector{T} where T<:Real)
+        local z::typeof(y)
+        g() = (x = 1; y = [2.0]; (() -> (z = [3]))(); nothing)
+        (sort!([fieldnames(typeof(g))...]), g(), x, y, z)
+    end
+    f()
+    """) == ([:x, :y, :z], nothing, 1.0, [2.0], [3.0])
+
+    # Assignments in the type happen each time it's evaluated
+    @test fl_eval(Module(), """
+    function f()
+        n = 0
+        x::(n += 1; m = n; Float64) = 1
+        g() = (x = 2)
+        (m, g(), m, n, x)
+    end
+    f()
+    """) === (1, 2, 2, 2, 2.0)
+
+    # Variables in the type can be undefined or assigned later
+    for ev in (fl_eval, jl_eval)
+        for c in ("c", "(() -> c)()")
+            @test_throws UndefVarError ev(Module(), """
+            function f(b, v)
+                local c
+                if b
+                    c = v
+                end
+                x::typeof($c) = 1
+                x
+            end
+            f(false, "")
+            """)
+        end
+        @test ev(Module(), """
+        function f()
+            local c, g
+            x::(g = () -> c; Any) = 1
+            c = 5
+            g()
+        end
+        f()
+        """) === 5
+    end
+
+    # A type that is never evaluated
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), "let; local x::typeof(() -> 1); 2; end") === 2
+    end
+end
+
 @testset "(AI) regression tests: inner function gets its value after method def" begin
     ex_local_alias = :(let
         A{T} = Vector{T}
