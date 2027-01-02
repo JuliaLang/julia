@@ -49,6 +49,37 @@ function issue_54275_test()
     @test !live_bytes_has_grown_too_much
 end
 
+@noinline function live_bytes_after_gc(f)
+    x = f()
+    GC.gc(true)
+    return GC.@preserve x Base.gc_live_bytes()
+end
+
+function live_bytes_test()
+    # At least 30 MB each: malloc'd arrays, large objects and small objects. With MMTk, small
+    # objects may add nothing, since they can fill the gaps in blocks that are counted already.
+    for (f, adds_bytes) in ((() -> [zeros(UInt8, 10^7) for _ in 1:3], true),
+                            (() -> ["a"^10^7 for _ in 1:3], true),
+                            (() -> Any[(i, i, i) for i in Int64(1):10^6], Base.USING_STOCK_GC))
+        live_bytes_after_gc(f) # compile
+        baseline = live_bytes_after_gc(Returns(nothing))
+        live_bytes = live_bytes_after_gc(f) - baseline
+        adds_bytes && @test live_bytes > 25_000_000
+        @test live_bytes_after_gc(Returns(nothing)) - baseline < 5_000_000
+    end
+end
+
+noop_thread(::Ptr{Cvoid}) = nothing
+
+function adopted_thread_gc_bytes_test()
+    before = Base.gc_bytes()
+    tid = Ref{UInt}(0)
+    threadfun = @cfunction(noop_thread, Cvoid, (Ptr{Cvoid},))
+    @test 0 == @ccall uv_thread_create(tid::Ptr{UInt}, threadfun::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint
+    @test 0 == @ccall gc_safe=true uv_thread_join(tid::Ptr{UInt})::Cint
+    @test Base.gc_bytes() - before < 10_000_000
+end
+
 function full_sweep_reasons_test()
     GC.gc()
     reasons = Base.full_sweep_reasons()
@@ -277,16 +308,24 @@ function weakref_generations_test()
     @test weakrefs_cleared(wrs)
 end
 
+@testset "issue-54275" begin
+    issue_54275_test()
+end
+
+@testset "Base.gc_live_bytes" begin
+    live_bytes_test()
+end
+
+@testset "a new thread has no allocations" begin
+    adopted_thread_gc_bytes_test()
+end
+
 #FIXME: Issue #57103 disabling tests for MMTk, since
 # they rely on information that is specific to the stock GC.
 @static if Base.USING_STOCK_GC
 @testset "GC page metrics" begin
     run_nonzero_page_utilization_test()
     run_pg_size_test()
-end
-
-@testset "issue-54275" begin
-    issue_54275_test()
 end
 
 @testset "Full GC reasons" begin

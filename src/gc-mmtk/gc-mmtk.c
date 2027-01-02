@@ -233,6 +233,7 @@ void jl_init_thread_heap(struct _jl_tls_states_t *ptls) JL_NOTSAFEPOINT {
     // Call post_bind to maintain a list of active mutators and to reclaim the old mutator (which is no longer needed)
     mmtk_post_bind_mutator(&ptls->gc_tls.mmtk_mutator, mmtk_mutator);
     memset(&ptls->gc_tls_common.gc_num, 0, sizeof(ptls->gc_tls_common.gc_num));
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
 }
 
 void jl_free_thread_gc_state(struct _jl_tls_states_t *ptls) {
@@ -496,8 +497,10 @@ JL_DLLEXPORT int jl_gc_auto_full_collection_is_enabled(void)
 
 
 int64_t last_gc_total_bytes = 0;
-int64_t last_live_bytes = 0; // live_bytes at last collection
-int64_t live_bytes = 0;
+int64_t live_bytes = 0; // memory in use after the last collection
+// Size of the malloc'd buffers that the GC has to free, which MMTk does not see. Buffers that
+// were allocated since the last collection are only in the `alloc_acc` of their thread.
+static int64_t malloced_buffer_bytes = 0;
 
 // FIXME: The functions combine_thread_gc_counts and reset_thread_gc_counts
 // are currently nearly identical for mmtk and for stock. However, the stats
@@ -520,6 +523,7 @@ static void combine_thread_gc_counts(jl_gc_num_t *dest, int update_heap) JL_NOTS
             dest->bigalloc += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.bigalloc);
             dest->freed += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.free_acc);
             if (update_heap) {
+                malloced_buffer_bytes += jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc);
                 jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc, 0);
                 jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.free_acc, 0);
             }
@@ -536,13 +540,12 @@ void reset_thread_gc_counts(void) JL_NOTSAFEPOINT
     for (int i = 0; i < gc_n_threads; i++) {
         jl_ptls_t ptls = gc_all_tls_states[i];
         if (ptls != NULL) {
-            // don't reset `pool_live_bytes` here
+            // don't reset `pool_live_bytes` here, nor `alloc_acc`, which `combine_thread_gc_counts` takes
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd, -(int64_t)gc_num.interval);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.realloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.poolalloc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.bigalloc, 0);
-            jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc, 0);
             jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.free_acc, 0);
         }
     }
@@ -576,11 +579,20 @@ JL_DLLEXPORT int64_t jl_gc_pool_live_bytes(void) {
     return 0;
 }
 
+// Count a malloc'd buffer that `jl_gc_free_memory` will free, by its usable size
+static void count_malloced_buffer(jl_ptls_t ptls, size_t sz) JL_NOTSAFEPOINT
+{
+    jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc,
+        jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.alloc_acc) + sz);
+}
+
+// The GC takes over a malloc'd buffer of this usable size
 void jl_gc_count_allocd(size_t sz) JL_NOTSAFEPOINT
 {
     jl_ptls_t ptls = jl_current_task->ptls;
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.allocd,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.allocd) + sz);
+    count_malloced_buffer(ptls, sz);
 }
 
 void jl_gc_count_freed(size_t sz) JL_NOTSAFEPOINT
@@ -602,7 +614,7 @@ void jl_gc_reset_alloc_count(void) JL_NOTSAFEPOINT
 }
 
 JL_DLLEXPORT int64_t jl_gc_live_bytes(void) {
-    return last_live_bytes;
+    return live_bytes;
 }
 
 JL_DLLEXPORT void jl_gc_get_total_bytes(int64_t *bytes) JL_NOTSAFEPOINT
@@ -782,6 +794,7 @@ static void jl_gc_free_memory(jl_genericmemory_t *m, int isaligned) JL_NOTSAFEPO
     else
         free(d);
     gc_num.freed += freed_bytes;
+    malloced_buffer_bytes -= freed_bytes;
     gc_num.freecall++;
 }
 
@@ -1022,7 +1035,10 @@ JL_DLLEXPORT void* jl_gc_get_stackbase(int16_t tid) {
     return ptls2->stackbase;
 }
 
+// Called at the end of each pause, while the world is still stopped
 JL_DLLEXPORT void jl_gc_update_stats(uint64_t inc, size_t mmtk_live_bytes, bool is_nursery_gc) {
+    combine_thread_gc_counts(&gc_num, 1);
+    reset_thread_gc_counts();
     gc_num.total_time += inc;
     gc_num.pause += 1;
     gc_num.full_sweep += !(is_nursery_gc);
@@ -1030,7 +1046,7 @@ JL_DLLEXPORT void jl_gc_update_stats(uint64_t inc, size_t mmtk_live_bytes, bool 
     gc_num.allocd += jl_atomic_exchange_relaxed((_Atomic(int64_t)*)&gc_num.deferred_alloc, 0);
     gc_num.total_allocd += gc_num.allocd;
     gc_num.allocd = 0;
-    live_bytes = mmtk_live_bytes;
+    live_bytes = mmtk_live_bytes + malloced_buffer_bytes;
 }
 
 #define jl_genericmemory_data_owner_field_addr(a) ((jl_value_t**)((jl_genericmemory_t*)(a) + 1))
@@ -1391,6 +1407,7 @@ JL_DLLEXPORT void *jl_gc_managed_malloc(size_t sz)
     jl_atomic_store_relaxed(&ptls->gc_tls_common.gc_num.malloc,
         jl_atomic_load_relaxed(&ptls->gc_tls_common.gc_num.malloc) + 1);
     jl_atomic_fetch_add_relaxed(&JULIA_MALLOC_BYTES, allocsz);
+    count_malloced_buffer(ptls, memory_block_usable_size(b, 1));
 #ifdef _OS_WINDOWS_
     SetLastError(last_error);
 #endif
