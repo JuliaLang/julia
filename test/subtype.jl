@@ -3037,6 +3037,29 @@ let S = Tuple{Val, Val{T}} where {T}, R = Tuple{Val{Val{T}}, Val{T}} where {T},
     @testintersect(Tuple{Val{A}, A} where {B, A<:Union{Val{B}, GenericMemory{:not_atomic,Int,B}}}, S{1}, R{1})
 end
 
+# a lower bound that is invalid for the value of another variable is no constraint
+invalid_lb(::Type{T}, ::Vector{M}) where {T, M>:Complex{T}} = 1
+invalid_lb(::Type, ::Any) = 2
+invalid_lb_dispatch(r) = invalid_lb(String, r[])
+let A = Tuple{Type{String}, Any}
+    @test Tuple{Type{String}, Vector{Any}} <: Tuple{Type{T}, Vector{M}} where {T, M>:Complex{T}}
+    @testintersect(A, Tuple{Type{T}, Vector{M}} where {T, M>:Complex{T}}, Tuple{Type{String}, Vector})
+    @testintersect(A, Tuple{Type{T}, Vector{M}} where {T, Complex{T}<:M<:Number}, Tuple{Type{String}, Vector{<:Number}})
+    @testintersect(A, Tuple{Type{T}, Vector{M} where M>:Complex{T}} where {T}, Tuple{Type{String}, Vector})
+    @testintersect(Tuple{Val{'a'}, Any}, Tuple{Val{N}, Vector{M}} where {N, M>:NTuple{N,Int}}, Tuple{Val{'a'}, Vector})
+    # the bound of a variable that is still in the environment
+    @testintersect(Tuple{Type{String}, Vector{S}, Ref{S}} where {S},
+                   Tuple{Type{T}, Vector{M}, Ref} where {T, M>:Complex{T}},
+                   Tuple{Type{String}, Vector{S}, Ref{S}} where {S})
+    @testintersect(Pair{String,S} where {S}, Pair{T,M} where {T, M>:Complex{T}}, Pair{String})
+    # a valid bound is kept, and an invalid type elsewhere still matches nothing
+    @testintersect(Tuple{Type{Int}, Any}, Tuple{Type{T}, Vector{M}} where {T, M>:Complex{T}}, Tuple{Type{Int}, Vector{>:Complex{Int}}})
+    @testintersect(A, Tuple{Type{T}, Ref{Vector{M} where M>:Complex{T}}} where {T}, Union{})
+    @testintersect(Tuple{Type{String}, Ref{S}} where {S}, Tuple{Type{T}, Ref{Complex{T}}} where {T}, Union{})
+    # compiled code finds the same method as dynamic dispatch
+    @test invalid_lb(String, Any[]) == invalid_lb_dispatch(Ref{Any}(Any[])) == 1
+end
+
 #issue 54516
 let S = Tuple{Val{<:T}, Union{Int,T}} where {T},
     T = Tuple{Union{Int,T}, Val{<:T}} where {T}
