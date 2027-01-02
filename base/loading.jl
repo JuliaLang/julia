@@ -588,6 +588,27 @@ function prime_extension(parent::PkgId, ext::String, triggers::Vector{PkgId})
     return
 end
 
+# The extensions that `ext` may load while it is precompiled, or `nothing` if it is not an extension.
+# `Precompilation.build_dep_graph` has the same rule, but takes what a trigger loads from the
+# manifest. Here, the triggers are loaded, and their cache files tell.
+function loadable_extensions_for(ext::PkgId)
+    triggers = get(EXT_PRIMED, ext, nothing)
+    triggers === nothing && return nothing
+    loadable = PkgId[ext′ for (ext′, triggers′) in EXT_PRIMED if triggers′ ⊊ triggers]
+    for trigger in triggers
+        origin = get(pkgorigins, trigger, nothing)
+        cachepath = origin === nothing ? nothing : origin.cachepath
+        (cachepath === nothing || !isfile(cachepath)) && continue
+        loaded = Set{PkgId}(first(dep) for dep in parse_cache_header(cachepath)[3])
+        push!(loaded, trigger)
+        issubset(triggers, loaded) && continue
+        for (ext′, triggers′) in EXT_PRIMED
+            trigger in triggers′ && issubset(triggers′, loaded) && push!(loadable, ext′)
+        end
+    end
+    return unique!(loadable)
+end
+
 loading_extension::Bool = false
 loadable_extensions::Union{Nothing,Vector{PkgId}} = nothing
 precompiling_extension::Bool = false
@@ -2331,16 +2352,7 @@ function __require_prelocked(pkg::PkgId, env)
                         if !generating_output() && !parallel_precompile_attempted[] && !disable_parallel_precompile && @isdefined(Precompilation)
                             return missing # call the driver below, when the lock file is released
                         end
-                        triggers = get(EXT_PRIMED, pkg, nothing)
-                        loadable_exts = nothing
-                        if triggers !== nothing # extension
-                            loadable_exts = PkgId[]
-                            for (ext′, triggers′) in EXT_PRIMED
-                                if triggers′ ⊊ triggers
-                                    push!(loadable_exts, ext′)
-                                end
-                            end
-                        end
+                        loadable_exts = loadable_extensions_for(pkg)
                         # no precompile session will report this build, so announce it here
                         local verbosity = isinteractive() ? CoreLogging.Info : CoreLogging.Debug
                         @logmsg verbosity "Precompiling $(pkg_log_name(pkg))$(list_reasons(reasons))"
