@@ -354,6 +354,11 @@ end
 
     const critical = MyLevel(10000)
     const debug_verbose = MyLevel(-10000)
+
+    # A level with its own label
+    struct Trace end
+    Base.convert(::Type{LogLevel}, ::Trace) = LogLevel(500)
+    Base.show(io::IO, ::Trace) = print(io, "Trace")
 end
 
 @testset "Custom log levels" begin
@@ -362,6 +367,13 @@ end
         @logmsg LogLevelTest.debug_verbose "blah"
     end
     @test length(logs) == 0
+
+    buf = IOBuffer()
+    with_logger(SimpleLogger(buf)) do
+        @logmsg LogLevelTest.Trace() "blah" _module=Main _file="a.jl" _line=1
+        @logmsg LogLevelTest.debug_verbose "blah"
+    end
+    @test String(take!(buf)) == "┌ Trace: blah\n└ @ Main a.jl:1\n"
 end
 
 
