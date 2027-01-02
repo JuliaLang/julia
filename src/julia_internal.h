@@ -2322,6 +2322,38 @@ STATIC_INLINE int is_valid_intrinsic_elptr(jl_value_t *ety)
 {
     return ety == (jl_value_t*)jl_any_type || (jl_is_concrete_type(ety) && !jl_is_layout_opaque(((jl_datatype_t*)ety)->layout) && !jl_is_array_type(ety));
 }
+
+// The LLVM address space of the pointer type `t`, or -1 if `t` is not a pointer type
+STATIC_INLINE int64_t bitcast_addrspace(jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (jl_is_cpointer_type(t))
+        return 0;
+    if (jl_is_llvmpointer_type(t)) {
+        jl_value_t *as = jl_tparam1(t);
+        if (jl_is_int32(as))
+            return jl_unbox_int32(as);
+        if (jl_is_int64(as))
+            return jl_unbox_int64(as);
+    }
+    return -1;
+}
+
+// Whether the address spaces of the primitive types `to` and `from` allow a bitcast.
+// A pointer in one of the address spaces of the GC (10 to 13, see `AddressSpace` in
+// llvm-codegen-shared.h) is not an integer in LLVM, and only a few address space casts
+// are valid for it (see "Invariants" in doc/src/devdocs/llvm.md).
+// Keep this in sync with `bitcast_addrspaces_valid` in Compiler/src/tfuncs.jl.
+STATIC_INLINE int bitcast_addrspaces_valid(jl_value_t *to, jl_value_t *from) JL_NOTSAFEPOINT
+{
+    int64_t to_as = bitcast_addrspace(to);
+    int64_t from_as = bitcast_addrspace(from);
+    int to_gc = 10 <= to_as && to_as <= 13;
+    int from_gc = 10 <= from_as && from_as <= 13;
+    if (to_as == from_as || (!to_gc && !from_gc))
+        return 1;
+    return from_as == 0 || (from_as == 10 && (to_as == 11 || to_as == 12));
+}
+
 // `bitcast` needs types of the same width. Only a `Bool`, which has one bit, can also be cast
 // from and to types of 8 bits, since it is stored in a byte.
 STATIC_INLINE int jl_bitcast_size_matches(jl_datatype_t *from, jl_datatype_t *to) JL_NOTSAFEPOINT

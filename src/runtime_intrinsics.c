@@ -445,6 +445,8 @@ jl_value_t *jl_bitcast(jl_value_t *ty, jl_value_t *v)
         jl_error("bitcast: value not a primitive type");
     if (!jl_bitcast_size_matches((jl_datatype_t*)jl_typeof(v), (jl_datatype_t*)ty))
         jl_error("bitcast: argument bitsize does not match bitsize of target type");
+    if (!bitcast_addrspaces_valid(ty, jl_typeof(v)))
+        jl_error("bitcast: invalid conversion to or from a pointer in a GC address space");
     if (ty == jl_typeof(v))
         return v;
     if (ty == (jl_value_t*)jl_bool_type)

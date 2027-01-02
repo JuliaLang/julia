@@ -1107,6 +1107,55 @@ end
 end
 end
 
+# issue #63896: an integer cannot be converted to or from a pointer in one of the address
+# spaces of the GC (10 to 13). Codegen used to emit an `inttoptr` for it, and the GC
+# invariant verifier aborted the process.
+@testset "bitcast with GC address spaces" begin
+    to_addrspace(::Val{AS}, x) where {AS} = Core.bitcast(Core.LLVMPtr{UInt8,AS}, x)
+    roundtrip(::Val{AS}, x::T) where {AS,T} = Core.bitcast(T, Core.bitcast(Core.LLVMPtr{UInt8,AS}, x))
+    from_addrspace(::Val{AS}, x::Ptr) where {AS} = Core.bitcast(UInt, Core.bitcast(Core.LLVMPtr{UInt8,AS}, x))
+    constant(::Val{AS}) where {AS} = Core.bitcast(Core.LLVMPtr{UInt8,AS}, UInt(1))
+    caught(::Val{AS}, x) where {AS} = try
+        Core.bitcast(Core.LLVMPtr{UInt8,AS}, x)
+        false
+    catch
+        true
+    end
+    err = ErrorException("bitcast: invalid conversion to or from a pointer in a GC address space")
+    fp = Core.bitcast(sizeof(Ptr) == 8 ? Float64 : Float32, UInt(1))
+    for AS in 10:13
+        @test_throws err to_addrspace(Val(AS), UInt(1))
+        @test_throws err to_addrspace(Val(AS), fp)
+        @test_throws err roundtrip(Val(AS), UInt(1))
+        @test_throws err roundtrip(Val(AS), C_NULL)
+        @test_throws err from_addrspace(Val(AS), C_NULL)
+        @test_throws err constant(Val(AS))
+        @test_throws err Core.bitcast(Core.LLVMPtr{UInt8,AS}, UInt(1))
+        @test caught(Val(AS), UInt(1))
+    end
+    for AS in (0, 1, 3)
+        @test roundtrip(Val(AS), UInt(1)) === UInt(1)
+        @test roundtrip(Val(AS), fp) === fp
+        @test roundtrip(Val(AS), C_NULL) === C_NULL
+        @test from_addrspace(Val(AS), C_NULL) === UInt(0)
+        @test !caught(Val(AS), UInt(1))
+    end
+    # the address space casts that are valid for the GC still work
+    load_tracked(p) = Base.llvmcall("""
+        %v = load i32, ptr addrspace(10) %0
+        ret i32 %v""", Int32, Tuple{Core.LLVMPtr{Int32,10}}, p)
+    load_derived(p) = Base.llvmcall("""
+        %v = load i32, ptr addrspace(11) %0
+        ret i32 %v""", Int32, Tuple{Core.LLVMPtr{Int32,11}}, p)
+    f(p) = load_tracked(Core.bitcast(Core.LLVMPtr{Int32,10}, p))
+    g(p) = load_derived(Core.bitcast(Core.LLVMPtr{Int32,11}, p))
+    h(p) = load_derived(Core.bitcast(Core.LLVMPtr{Int32,11}, Core.bitcast(Core.LLVMPtr{Int32,10}, p)))
+    r = Ref(Int32(42))
+    GC.@preserve r begin
+        @test f(pointer_from_objref(r)) === g(pointer_from_objref(r)) === h(pointer_from_objref(r)) === Int32(42)
+    end
+end
+
 # Test unsafe_store! on union values with inline_roots (split representation)
 @testset "pointerset union with inline_roots" begin
     struct PointersetMixedGC

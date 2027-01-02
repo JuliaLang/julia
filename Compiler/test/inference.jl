@@ -5466,6 +5466,27 @@ f_apply_cglobal(args...) = Core.Intrinsics.cglobal(args...)
 f37532(T, x) = (Core.bitcast(Ptr{T}, x); x)
 @test Base.return_types(f37532, Tuple{Any, Int}) == Any[Int]
 
+# issue #63896: `bitcast` throws for an integer and a pointer in a GC address space
+let P = Core.LLVMPtr{Int8}
+    for AS in (10, 11, 12, 13, Int32(11), Int64(11))
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, UInt])
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{UInt}, P{AS}])
+        @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Ptr{Int8}}, P{AS}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, Ptr{Int8}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}}, P{Int32(0)}])
+        @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{Core.LLVMPtr{Int,AS}}, P{AS}])
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, UInt) === Union{}
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, Ptr{Int8}) === P{AS}
+        @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}}, Any) === P{AS}
+    end
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{11}}, P{10}])
+    @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{10}}, P{11}])
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{1}}, UInt])
+    @test Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{UInt}, P{1}])
+    @test !Compiler.intrinsic_nothrow(Core.bitcast, Any[Type{P{AS}} where AS, UInt])
+    @test Compiler.bitcast_tfunc(Compiler.fallback_lattice, Type{P{AS}} where AS, UInt) === P
+end
+
 # issue #37638
 @test only(Base.return_types(() -> (nothing, Any[]...)[2])) isa Type
 
