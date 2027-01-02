@@ -1647,6 +1647,20 @@ end
     end
 end
 
+@testset "two_mul fallback with tiny factors, issue #65908" begin
+    a = 3.603465253120074e295
+    b = 3.159983676721289e-308
+    expected = (a * b, -2.2420775429197073e-44)
+    @test Base.two_mul_fallback(a, b) === expected
+    @test Base.two_mul(a, b) === expected
+    @test Base.mul12(a, b) === expected
+    @test big(expected[1]) + big(expected[2]) == big(a) * big(b)
+    for (sa, sb) in ((1, 1), (1, -1), (-1, 1), (-1, -1))
+        hi, lo = Base.two_mul_fallback(sa * a, sb * b)
+        @test big(hi) + big(lo) == big(sa * a) * big(sb * b)
+    end
+end
+
 @testset "pow" begin
     # tolerance by type for regular powers
     POW_TOLS = Dict(Float16=>[.51, .51, .51, 2.0, 1.5],

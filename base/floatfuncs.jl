@@ -373,18 +373,37 @@ function two_mul(x::T, y::T) where {T<:Number}
     xy, fma(x, y, -xy)
 end
 
+@inline function two_mul_dekker(x::Float64, y::Float64, xy::Float64)
+    xhi, xlo = splitbits(x)
+    yhi, ylo = splitbits(y)
+    ylohi, ylolo = splitbits(ylo)
+    return xlo*ylohi - (((xy - xhi*yhi) - xlo*yhi) - xhi*ylo) + ylolo*xlo
+end
+
+@assume_effects :consistent @inline function two_mul_fallback(x::Float64, y::Float64)
+    xy = x*y
+    # The split-based algorithm requires the split parts and intermediate products
+    # to stay in the normal range. Rescale tiny operands to [1, 2) when the product
+    # is large enough for the residual to be representable.
+    if (isless(abs(x), 0x1p-969) | isless(abs(y), 0x1p-969)) &
+            isfinite(xy) & !isless(abs(xy), 0x1p-969)
+        bias = Math._exponent_finite_nonzero(x) + Math._exponent_finite_nonzero(y)
+        issubnormal(x) && (x *= 0x1p52)
+        issubnormal(y) && (y *= 0x1p52)
+        x = reinterpret(Float64, (reinterpret(UInt64, x) & ~Base.exponent_mask(Float64)) | Base.exponent_one(Float64))
+        y = reinterpret(Float64, (reinterpret(UInt64, y) & ~Base.exponent_mask(Float64)) | Base.exponent_one(Float64))
+        return xy, ldexp(two_mul_dekker(x, y, x*y), bias)
+    end
+    return xy, two_mul_dekker(x, y, xy)
+end
+
 @assume_effects :consistent @inline function two_mul(x::Float64, y::Float64)
     if Core.Intrinsics.have_fma(Float64)
         xy = x*y
         return xy, fma_float(x, y, -xy)
     end
     # fma-free fallback; `fma_emulated` relies on this branch never calling `fma`
-    xhi, xlo = splitbits(x)
-    yhi, ylo = splitbits(y)
-    xy = x*y
-    ylohi, ylolo = splitbits(ylo)
-    xylo = xlo*ylohi - (((xy - xhi*yhi) - xlo*yhi) - xhi*ylo) + ylolo*xlo
-    return xy, xylo
+    return two_mul_fallback(x, y)
 end
 
 @assume_effects :consistent @inline function two_mul(x::T, y::T) where T<:Union{Float16, Float32}
