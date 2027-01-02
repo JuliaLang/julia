@@ -1241,7 +1241,7 @@ Stacktrace processing pipeline:
    - CapturedException only keeps a limit of 100 frames by processing before display
 4. `process_backtrace` filters a trace for internal implementation or redundant frames and summarizes repeated single frames:
     - frames from a `__script_exit*` to the next `__script_entry*` removed
-    - `kwcall` frames removed
+    - `kwcall` frames removed, unless they are the only frame for the called function
     - `include`-related stack frames removed
     - code loading (`using`/`import`) stack frames collapsed to the frame that entered loading
     - Some frames that have the same location info are merged
@@ -1319,23 +1319,41 @@ function _backtrace_collapse_and_count_repeated_frames(frames::Vector{StackFrame
     return tracecount
 end
 
+# Remove the frame of a `Core.kwcall` method, usually an internal keyword sorter, if the
+# trace has a better frame for the same call. Otherwise, for example if a default value threw,
+# it is the only frame for the called function (`show_spec_sig` prints it as a call of that).
 function _backtrace_remove_kwcall_frames!(trace)
-    todelete = findall(trace) do (frame, _)
-        code = StackTraces.frame_mi(frame)
-        if code isa MethodInstance
-            def = code.def
-            if def isa Method && def.name !== :kwcall && def.sig <: Tuple{typeof(Core.kwcall),NamedTuple,Any,Vararg}
-                # hide kwcall() methods, which are probably internal keyword sorter methods
-                # (we print the internal method instead, after demangling
-                # the argument list, since it has the right line number info)
-                return true
+    kept_frames = trues(length(trace))
+    callee = nothing # the method that the current frame called
+    for i in eachindex(trace)
+        frame::StackFrame, _ = trace[i]
+        m = StackTraces.frame_method_or_module(frame)
+        if m isa Method
+            if StackTraces.is_kwcall_method(m) && _is_redundant_kwcall(m, callee)
+                kept_frames[i] = false
             end
-        else # this branch may not be needed, from before current keyword argument handling
-            frame.func === :kwcall && return true
+            callee = m
+        elseif frame.func === :kwcall
+            # this branch may not be needed, from before current keyword argument handling
+            kept_frames[i] = false
+        elseif frame.func !== Symbol("macro expansion") # this is part of the next frame
+            callee = nothing
         end
-        return false
     end
-    deleteat!(trace, todelete)
+    keepat!(trace, kept_frames)
+end
+
+function _is_redundant_kwcall(m::Method, callee::Union{Method,Nothing})
+    # `invokelatest(f; kws...)` and the like: without keywords, there is no frame for a builtin
+    m.sig <: Tuple{typeof(Core.kwcall),NamedTuple,Core.Builtin,Vararg} && return true
+    callee === nothing && return false
+    # the method with the body (printed after demangling the argument list)
+    callee.nkw > 0 && return true
+    # a keyword sorter that got the default values of optional positional arguments from `m`
+    StackTraces.is_kwcall_method(callee) && callee.nargs > m.nargs && callee.name === m.name &&
+        callee.file === m.file && callee.line == m.line && return true
+    # the error is that there is no method for these keywords, as if `m` was not called
+    return callee.name === :kwerr && callee.module === Base
 end
 
 # For improved user experience, filter out frames for include() implementation
