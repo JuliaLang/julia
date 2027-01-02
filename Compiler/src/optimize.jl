@@ -351,10 +351,29 @@ _topmod(sv::OptimizationState) = _topmod(sv.mod)
 is_stmt_inline(stmt_flag::UInt32) = has_flag(stmt_flag, IR_FLAG_INLINE)
 is_stmt_noinline(stmt_flag::UInt32) = has_flag(stmt_flag, IR_FLAG_NOINLINE)
 
-# `Expr(:new)` throws unless the value of `Targ` is a `DataType`, but a `Type{T}`-typed value
-# may be a `UnionAll` or `Union` rep that is `==` to `T` (#61323). So we require the type of
-# `Targ` to be a subtype of `DataType`, or `Targ` to be the result of `Core.apply_type` fully
-# applying a constant `UnionAll` type constructor whose body is a non-tuple `DataType`.
+# Whether a runtime value of type `w` is guaranteed to contain no free `TypeVar`s.
+function is_closed_type_param_type(@nospecialize(w))
+    if isa(w, Union)
+        return is_closed_type_param_type(w.a) && is_closed_type_param_type(w.b)
+    end
+    w === Core.TypeofBottom && return true
+    !hasintersect(w, Union{Type, TypeVar, Core.TypeofVararg}) && return true
+    return is_closed_type_value(w)
+end
+
+# Whether the runtime value of `arg` is guaranteed to contain no free `TypeVar`s.
+function is_closed_type_param(@nospecialize(arg), src::Union{IRCode,IncrementalCompact})
+    t = argextype(arg, src)
+    isa(t, Const) && return !has_free_typevars(t.val)
+    is_closed_type_param_type(widenconst(t)) && return true
+    return isa(arg, SSAValue) && is_known_call(src[arg][:stmt], typeof, src)
+end
+
+# `Expr(:new)` throws unless the value of `Targ` is a concrete `DataType` (no free `TypeVar`s),
+# and a `Type{T}`-typed value may be a `UnionAll` or `Union` rep that is `==` to `T` (#61323).
+# So we require the type of `Targ` to be a subtype of `DataType`, or `Targ` to be the result of
+# `Core.apply_type` fully applying a closed constant `UnionAll` type constructor whose body is
+# a non-tuple `DataType` to parameter values guaranteed to contain no free `TypeVar`s.
 # Other `Core.apply_type` calls may return something else, e.g. `Core.apply_type(Union, T)`
 # returns `T` itself.
 function is_new_type_datatype(@nospecialize(atyp), @nospecialize(Targ),
@@ -364,7 +383,13 @@ function is_new_type_datatype(@nospecialize(atyp), @nospecialize(Targ),
     def === nothing && return false
     stmt, body, tvars = def
     isa(body, DataType) && body.name !== Tuple.name || return false
-    return length(stmt.args) - 2 == length(tvars)
+    length(stmt.args) - 2 == length(tvars) || return false
+    tc = (argextype(stmt.args[2], src)::Const).val
+    has_free_typevars(tc) && return false
+    for i in 3:length(stmt.args)
+        is_closed_type_param(stmt.args[i], src) || return false
+    end
+    return true
 end
 
 # If `Targ` is defined by a `Core.apply_type` call on a constant `UnionAll` type constructor,
