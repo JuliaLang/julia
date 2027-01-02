@@ -144,6 +144,8 @@ function valid_st1(st::SyntaxTree)
 end
 
 vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
+    (_, when=lowers_to_too_large(st)) ->
+        @fail(without_children(st), "expression too large")
     [:identifier] -> vst1_ident(vcx, st)
     [:value] -> pass()
     [:block xs...] -> allv(vst1, vcx, xs)
@@ -979,6 +981,9 @@ vst1_assign(vcx, st; in_const = false) = @stm st begin
     # `vst1_assign_lhs_nontuple` also accepts call forms, but that is a lowering
     # bug where the "function body" is evaluated immediately
     ([:(=) l r], when=is_eventually_call(l)) -> vst1_function(vcx, st)
+    # This may not create the tuple on the right, so don't limit its size here
+    [:(=) [:tuple _...] [:tuple _...]] ->
+        vst1_assign_lhs(vcx, st[1]; in_const) & vst1_tuple(vcx, st[2])
     [:(=) l r] -> vst1_assign_lhs(vcx, l; in_const) & vst1(vcx, r)
     [:(=) _...] -> @fail(st, "malformed assignment")
     _ -> unknown()
@@ -1085,6 +1090,28 @@ function maxlen(err_st::SyntaxTree, sl, n::Int)
     length(sl) <= n ? pass() :
         @fail(err_st, string(
             "expected at most ", n, " argument", (n === 1 ? "" : "s")))
+end
+
+# hack: protect the interpreter on 32-bit, where the arguments of a call can
+# overflow the stack.  `_to_lowered_expr` applies this limit to all lowered code.
+const MAX_LOWERED_ARGS = 520000
+
+# Whether `st` is sure to exceed the limit once it is lowered.  Checked early,
+# because lowering something this large takes long.  Splats and keyword arguments
+# are moved to calls of their own, so with those we can't be sure.  (This also
+# rejects what lowering would only drop, such as the arguments of `new` if there
+# are more than fields, or the type of a local that is never assigned.)
+lowers_to_too_large(st) = numchildren(st) > MAX_LOWERED_ARGS &&
+    head(st) in (:call, :new, :tuple, :curly, :string, :ref,
+                 :vect, :hcat, :vcat, :typed_hcat, :typed_vcat) &&
+    !any(c->head(c) in (:..., :kw, :(=), :parameters), children(st))
+
+# The original form of `st` without its children, for errors about its size.
+# This also drops the provenance, or else `showerror` would print all of it.
+function without_children(st)
+    st = prov_end(st)
+    is_leaf(st) && return st
+    return @mknode(st; source=first_linenode(st), children=SyntaxList())
 end
 
 vst1_splat_or_val(vcx, st) = @stm st begin

@@ -3610,7 +3610,9 @@ end
     @test f() == 1
     ex = Expr(:vcat)
     ex.args = fill!(Vector{Any}(undef, 600000), 1)
-    @test_throws "expression too large" eval(ex)
+    err = @test_throws "expression too large" eval(ex)
+    # the message shouldn't contain the whole expression
+    @test sizeof(sprint(showerror, err.value)) < 1000
 end
 
 # issue 25678

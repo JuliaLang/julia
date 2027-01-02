@@ -260,3 +260,47 @@ end
     @test !vst1_ok(Expr(:(=), Expr(:call, :f), Expr(:block, Expr(:toplevel))))
     @test vst1_ok(Expr(:let, Expr(:block), Expr(:block, Expr(:toplevel))))
 end
+
+@testset "too many arguments" begin
+    local (; expr_to_est, valid_st1, validation_ok) = JuliaLowering
+    n = 520001
+    # Repeat the last argument of `ex` until there are `n`
+    function repeat_last(ex::Expr, n)
+        st = expr_to_est(ex)
+        cs = children(st)
+        @mknode(st; children=[cs; fill(cs[end], n - length(cs))])
+    end
+    ok(ex, n) = validation_ok(valid_st1(repeat_last(ex, n)))
+
+    # These lower to a call with at least as many arguments
+    for h in (:call, :new, :tuple, :curly, :string, :ref, :vect, :hcat, :vcat,
+              :typed_hcat, :typed_vcat)
+        @test ok(Expr(h, :x, 1), 10)
+        @test !ok(Expr(h, :x, 1), n)
+    end
+
+    # These don't, or not always
+    @test ok(Expr(:block, 1), n)
+    @test ok(Expr(:local, :x), n)
+    @test ok(Expr(:tuple, :(x...), 1), n)
+    @test ok(Expr(:call, :f, Expr(:kw, :x, 1), 1), n)
+
+    # A large tuple in other expressions
+    large = repeat_last(Expr(:tuple, :x), n)
+    ok_with_large(ex) = validation_ok(valid_st1(
+        @mknode(expr_to_est(ex); children=fill(large, length(ex.args)))))
+    @test !ok_with_large(Expr(:return, 1))
+    @test ok_with_large(Expr(:inert, 1))
+    @test ok_with_large(Expr(:(=), 1, 1))
+
+    # The error shouldn't show all of the arguments
+    for f in (st->JuliaLowering.lower(Main, st), JuliaLowering._to_lowered_expr)
+        err = try
+            f(repeat_last(Expr(:call, :f, 1), n))
+        catch e
+            e
+        end
+        @test err isa LoweringError && err.msg == "expression too large"
+        @test sizeof(sprint(showerror, err)) < 1000
+    end
+end
