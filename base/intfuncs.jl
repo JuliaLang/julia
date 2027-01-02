@@ -1410,13 +1410,35 @@ Base.@assume_effects :terminates_locally function binomial(n::T, k::T) where T<:
     nn += one(T)
     rr = T(2)
     while rr <= k
-        xt = div(widemul(x, nn), rr)
-        x = xt % T
-        x == xt || throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
+        x, overflow = binomial_step(T, x, nn, rr)
+        overflow && throw(OverflowError(LazyString("binomial(", n0, ", ", k0, ") overflows")))
         rr += one(T)
         nn += one(T)
     end
     copysign(x, sgn)
+end
+
+# For `x == binomial(n - 1, k - 1)` with `2 <= k <= n ÷ 2`, compute
+# `binomial(n, k) == x * n ÷ k` as a `T`, and whether it overflows.
+function binomial_step(::Type{T}, x, n, k) where T<:Integer
+    xt = div(widemul(x, n), k)
+    return xt % T, xt % T != xt
+end
+# `widemul` would give a `BigInt` for these types
+function binomial_step(::Type{T}, x::T, n::T, k::T) where T<:Union{Int128,UInt128}
+    # Nothing is negative here, so use unsigned division, which does without `BigInt` on
+    # 32-bit systems too
+    ux, un, uk = unsigned(x), unsigned(n), unsigned(k)
+    if leading_zeros(ux) + leading_zeros(un) > 128 # x * n < 2^127
+        return div(ux * un, uk) % T, false
+    end
+    # Split x into q * k + r, so that x * n ÷ k == q * n + r * n ÷ k. Only q * n and the sum
+    # can overflow: r * n == n at most for k == 2, and for k >= 3, n < 2^65 and k <= 128
+    # follow from binomial(n - 1, 2) <= x < 2^128 and 2^(k - 1) <= x < 2^128.
+    q, r = divrem(ux, uk)
+    qn, overflow1 = mul_with_overflow(q, un)
+    y, overflow2 = add_with_overflow(qn, div(r * un, uk))
+    return y % T, overflow1 | overflow2 | (y > typemax(T) % UInt128)
 end
 
 """
