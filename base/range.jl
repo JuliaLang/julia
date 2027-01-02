@@ -1511,12 +1511,19 @@ function _findin(r::AbstractRange{<:Integer}, span::AbstractUnitRange{<:Integer}
     lr = last(r)
     if isempty(r) || isempty(span) || max(fr, lr) < fspan || min(fr, lr) > lspan
         ifirst, ilast = 1, 0
-    elseif step(r) >= 0
-        ifirst = searchsortedfirst(r, fspan)
-        ilast = searchsortedlast(r, lspan)
     else
-        ifirst = searchsortedfirst(r, lspan, Reverse)
-        ilast = searchsortedlast(r, fspan, Reverse)
+        # `searchsortedfirst` and `searchsortedlast` need a range whose indices start at 1
+        p = has_offset_axes(r) ? r[firstindex(r):lastindex(r)] : r
+        if step(r) >= 0
+            ifirst = searchsortedfirst(p, fspan)
+            ilast = searchsortedlast(p, lspan)
+        else
+            ifirst = searchsortedfirst(p, lspan, Reverse)
+            ilast = searchsortedlast(p, fspan, Reverse)
+        end
+        offset = Int(firstindex(r)) - 1
+        ifirst += offset
+        ilast += offset
     end
     r isa AbstractUnitRange ? (ifirst:ilast) : (ifirst:1:ilast)
 end

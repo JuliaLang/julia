@@ -443,6 +443,16 @@ end
             @test isempty(findall(in(u:(u + 5)), 1:typemax(Int)))
         end
 
+        # ranges whose indices do not start at 1
+        for r in Any[Base.IdentityUnitRange(2:5), Base.IdentityUnitRange(-3:0), Base.IdentityUnitRange(3:2),
+                     Base.IdentityUnitRange(Int8(-128):Int8(127)), Base.Slice(-1:3),
+                     OffsetArrays.IdOffsetRange(1:4, -3), OffsetArrays.IdOffsetRange(values=7:9, indices=-1:1)],
+            span in Any[3:4, -10:10, 1:1, 4:100, -2:-1, 20:30, -30:-20, 5:4, Int8(0):Int8(3), Base.IdentityUnitRange(2:4)]
+            inds = @inferred(findall(in(span), r))
+            @test inds isa UnitRange{Int}
+            @test inds == [i for i in keys(r) if r[i] in span]
+        end
+
         let spans = Any[
                 Int8(-128):Int8(-100), Int8(-50):Int8(50), Int8(50):Int8(127), Int8(10):Int8(5),
                 UInt8(0):UInt8(50), UInt8(100):UInt8(255), UInt8(10):UInt8(5),
