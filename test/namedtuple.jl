@@ -162,6 +162,19 @@ end
 
 @test merge(NamedTuple(), [:a=>1, :b=>2, :c=>3, :a=>4, :c=>5]) == (a=4, b=2, c=5)
 @test merge((c=0, z=1), [:a=>1, :b=>2, :c=>3, :a=>4, :c=>5]) == (c=5, z=1, a=4, b=2)
+@test merge((c=0, z=1), zip([:a, :c], [1, 2])) == (c=2, z=1, a=1)
+@test merge((c=0, z=1), zip(Any[:a, :c], [1, 2])) == (c=2, z=1, a=1)
+@test @inferred((x -> merge((c=0, z=1), zip((:a, :c), (x, 2))))(1.5)) === (c=2, z=1, a=1.5)
+
+# names that are not Symbols
+for name in ("a", 1)
+    err = TypeError(Symbol("keyword argument or named tuple field name"), "", Symbol, name)
+    for itr in ([name=>1], Any[:b=>2, name=>1], Dict(name=>1), zip([name], [1]), zip((:b, name), (2, 1)))
+        @test_throws err merge((c=0,), itr)
+        @test_throws err NamedTuple(itr)
+        @test_throws err (; itr...)
+    end
+end
 
 # https://github.com/JuliaLang/julia/issues/59292
 @test merge((; a = 1), Base.Pairs((; b = 2, c = 3), (:b,))) == (a = 1, b = 2)

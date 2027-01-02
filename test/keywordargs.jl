@@ -82,6 +82,18 @@ kwdelegator(ones;kw...) = kwf1(ones;kw...)
 end
 # dictionaries as keywords
 @test kwf1(4; Dict(:hundreds=>9, :tens=>5)...) == 954
+@testset "splatted names that are not Symbols" begin
+    err(name) = TypeError(Symbol("keyword argument or named tuple field name"), "", Symbol, name)
+    for name in ("tens", 1, Int)
+        @test_throws err(name) kwf1(4; Dict(name=>5)...)
+        @test_throws err(name) kwf1(4; hundreds=9, [(name, 5)]...)
+        @test_throws err(name) kwf1(4; Any[:hundreds=>9, name=>5]...)
+        @test_throws err(name) kwf1(4; zip([name], [5])...)
+        @test_throws err(name) kwf1(4; zip((:hundreds, name), (9, 5))...)
+    end
+    @test sprint(showerror, err("tens")) ==
+        "TypeError: in keyword argument or named tuple field name, expected Symbol, got a value of type String"
+end
 
 @testset "with inner function" begin
     function kwf_maker()
