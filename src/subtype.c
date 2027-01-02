@@ -6708,7 +6708,7 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                             if (xoffset < 0)
                                 return xlb;
                             else
-                                return jl_box_long(jl_unbox_long(ylb) - xoffset);
+                                return jl_box_long(jl_unbox_long(xlb) - xoffset);
                         }
                     }
                     return jl_bottom_type;
