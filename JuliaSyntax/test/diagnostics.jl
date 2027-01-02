@@ -139,6 +139,38 @@ end
         Diagnostic(4, 3, :error, "`..` here is interpreted as a binary operator. A space is required if followed by another operator.")
 end
 
+# `begin` is an index inside `T[...]`, so it doesn't start a block (#46364, #37058)
+@testset "`begin ... end` block inside `T[...]`" begin
+    hint = " (inside `T[...]`, `begin` is an index; use `let; ... end` for a block)"
+    @test diagnostic("T[begin 1 end]", only_first=true) ==
+        Diagnostic(10, 9, :error, "Expected `]`" * hint)
+    @test diagnostic("T[begin\n x = 1; x\nend for i in y]", only_first=true) ==
+        Diagnostic(19, 18, :error, "Expected `]`" * hint)
+    @test diagnostic("T[x->begin; -x end]", only_first=true) ==
+        Diagnostic(15, 14, :error, "Expected `]`" * hint)
+    @test diagnostic("T[1, begin\n 2\nend]") ==
+        Diagnostic(11, 10, :error, "Expected `]` or `,`" * hint)
+    @test diagnostic("T[1, begin -2\nend]") ==
+        Diagnostic(14, 13, :error, "Expected `]` or `,`" * hint)
+    @test diagnostic("T[(1, x->x^2), (2, x->begin x^2 end)]") ==
+        Diagnostic(28, 27, :error, "Expected `)` or `,`" * hint)
+    @test diagnostic("T[1, begin (2) end]", only_first=true) ==
+        Diagnostic(11, 11, :error, "whitespace is not allowed here" * hint)
+    @test diagnostic("T[x ? begin 1 end : 2]", only_first=true) ==
+        Diagnostic(12, 11, :error, "`:` expected in `?` expression" * hint)
+    # What the hint suggests
+    @test diagnostic("T[let; 1 end, (2, let; 3 end), x ? let; (4) end : 5]",
+                     allow_multiple=true) == []
+
+    # No hint if `begin` is not the problem
+    @test diagnostic("a[begin:end-1 end]", only_first=true) ==
+        Diagnostic(14, 13, :error, "Expected `]`")
+    @test diagnostic("a[begin, 1\nend]") == Diagnostic(11, 10, :error, "Expected `]` or `,`")
+    @test diagnostic("a[1, x.begin\nx.end]") == Diagnostic(13, 12, :error, "Expected `]` or `,`")
+    @test diagnostic("a[f(begin ), 1\nend]") == Diagnostic(15, 14, :error, "Expected `]` or `,`")
+    @test diagnostic("a[1, begin ") == Diagnostic(11, 10, :error, "Expected `]` or `,`")
+end
+
 @testset "parser warnings" begin
     @test diagnostic("@(A)", only_first=true) ==
         Diagnostic(2, 4, :warning, "parenthesizing macro names is unnecessary")
