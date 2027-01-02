@@ -2211,6 +2211,32 @@ end
 @test mkpath("") == ""
 @test mkpath("/") == "/"
 
+if !Sys.iswindows()
+    @testset "mv and cp show what a symlink refers to if it is the same file" begin
+        mktempdir() do dir
+            cd(dir) do
+                mkdir("d")
+                write(joinpath("d", "file"), "file")
+                # relative to the directory of the link, not to the current one
+                symlink("file", joinpath("d", "link"))
+                symlink("link", joinpath("d", "link2"))
+                symlink("d", "dlink")
+                symlink(joinpath("..", "d", "file"), joinpath("d", "uplink"))
+                path = realpath(joinpath("d", "file"))
+                msg = ["`src` refers to: $path\n", "`dst` refers to: $path\n"]
+                paths = [joinpath("d", "file"), joinpath("d", "link"), joinpath("d", "link2"),
+                         joinpath("d", "uplink"), joinpath("dlink", "link")]
+                for src in paths, dst in paths
+                    @test_throws msg mv(src, dst; force=true)
+                    @test_throws msg cp(src, dst; force=true)
+                    @test_throws msg cp(src, dst; force=true, follow_symlinks=true)
+                end
+                @test read(path, String) == "file"
+            end
+        end
+    end
+end
+
 # issue #30588
 @test realpath(".") == realpath(pwd())
 mktempdir() do dir
