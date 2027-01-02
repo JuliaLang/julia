@@ -583,6 +583,74 @@ end
     _test_atomic_setonce_replace(String, "abc", "cab")
 end
 
+# `mem[i, j]` is the element `2(j - 1) + i` of `mem.mem`
+struct AtomicMatrix60340 <: AbstractMatrix{Int}
+    mem::AtomicMemory{Int}
+end
+Base.size(A::AtomicMatrix60340) = (2, length(A.mem) ÷ 2)
+Base.getindex_atomic(A::AtomicMatrix60340, order::Symbol, i::Int, j::Int) =
+    Base.getindex_atomic(A.mem, order, 2(j - 1) + i)
+
+module AtomicMacros60340
+macro plus1(i)
+    return :($(esc(i)) + 1)
+end
+macro next(mem, i)
+    return :(@atomic $(esc(mem))[@plus1($(esc(i)))])
+end
+macro last(mem)
+    return :(@atomic $(esc(mem))[end])
+end
+end
+
+@testset "`begin` and `end` in the indices of `@atomic` (#60340)" begin
+    mem = AtomicMemory{Int}(undef, 3)
+    for i in 1:3
+        @atomic mem[i] = 10i
+    end
+    @test (@atomic mem[begin]) == 10
+    @test (@atomic mem[end]) == 30
+    @test (@atomic :monotonic mem[end - 1]) == 20
+    @test (@atomic mem[identity(@something(nothing, end))]) == 30
+    @test (@atomic mem[begin] = 11) == 11
+    @test (@atomic mem[end] += 1) == 31
+    @test (@atomic mem[end] + 1) == (31 => 32)
+    @test (@atomic :acquire_release max(mem[end], 33)) == (32 => 33)
+    @test (@atomicswap mem[end] = 34) == 33
+    @test (@atomicreplace mem[end] 34 => 35) == (old = 34, success = true)
+    @test (@atomicreplace mem[end] Pair(34, 36)) == (old = 35, success = false)
+    @test !(@atomiconce mem[begin] = 12)
+    @test mem == [11, 20, 35]
+
+    # the memory is evaluated once, and before the new value
+    log = []
+    @test (@atomic (push!(log, :mem); mem)[end] = (push!(log, :val); 3)) == 3
+    @test log == [:mem, :val]
+
+    # In nested indexing expressions, `end` belongs to the innermost one
+    outer = [1, 2, 3, 4]
+    @test outer[@atomic mem[end]] == 3
+    @test outer[(@atomic mem[end] = end)] == 4
+    @test (@atomic mem[outer[end] - 1]) == 4
+    @test (@atomic mem[(@atomic mem[end]) - end]) == 11
+    mems = Dict(4 => mem)
+    @test outer[@atomic get(mems, end, nothing)[end]] == 4
+    @test (@view outer[(@atomic mem[end]):end]) == [4]
+
+    # several indices, and splatting
+    A = AtomicMatrix60340(AtomicMemory{Int}(undef, 6))
+    for i in 1:6
+        @atomic A.mem[i] = i
+    end
+    @test (@atomic A[begin, end]) == 5
+    @test (@atomic A[end, begin]) == 2
+    @test (@atomic A[(2,)..., end]) == 6
+
+    # `@atomic` in the result of a macro, whose module has a macro that this one does not have
+    @test (AtomicMacros60340.@next mem 1) == 20
+    @test outer[AtomicMacros60340.@last mem] == 4
+end
+
 let a = ARefxy{Union{Nothing,Integer}}()
     @test_throws ConcurrencyViolationError @atomiconce :not_atomic a.x = 2
     @test true === @atomiconce a.x = 1

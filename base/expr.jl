@@ -1469,40 +1469,38 @@ julia> @atomic mem[1] max 5 # again change the first value of mem to the max val
 """
 macro atomic(ex)
     if !isa(ex, Symbol) && !is_expr(ex, :(::))
-        return make_atomic(QuoteNode(:sequentially_consistent), ex)
+        return make_atomic(__module__, QuoteNode(:sequentially_consistent), ex)
     end
     return esc(Expr(:atomic, ex))
 end
 macro atomic(order, ex)
     order isa QuoteNode || (order = esc(order))
-    return make_atomic(order, ex)
+    return make_atomic(__module__, order, ex)
 end
 macro atomic(a1, op, a2)
-    return make_atomic(QuoteNode(:sequentially_consistent), a1, op, a2)
+    return make_atomic(__module__, QuoteNode(:sequentially_consistent), a1, op, a2)
 end
 macro atomic(order, a1, op, a2)
     order isa QuoteNode || (order = esc(order))
-    return make_atomic(order, a1, op, a2)
+    return make_atomic(__module__, order, a1, op, a2)
 end
-function make_atomic(order, ex)
+function make_atomic(mod::Module, order, ex)
     @nospecialize
     if ex isa Expr
         if isexpr(ex, :., 2)
             l, r = esc(ex.args[1]), esc(ex.args[2])
             return :(getproperty($l, $r, $order))
         elseif isexpr(ex, :call, 3)
-            return make_atomic(order, ex.args[2], ex.args[1], ex.args[3])
+            return make_atomic(mod, order, ex.args[2], ex.args[1], ex.args[3])
         elseif isexpr(ex, :ref)
-            x, idcs = esc(ex.args[1]), map(esc, ex.args[2:end])
-            return :(getindex_atomic($x, $order, $(idcs...)))
+            return make_atomic_ref(mod, ex, :getindex_atomic, order)
         elseif ex.head === :(=)
             l, r = ex.args[1], esc(ex.args[2])
             if is_expr(l, :., 2)
                 ll, lr = esc(l.args[1]), esc(l.args[2])
                 return :(setproperty!($ll, $lr, $r, $order))
             elseif is_expr(l, :ref)
-                x, idcs = esc(l.args[1]), map(esc, l.args[2:end])
-                return :(setindex_atomic!($x, $order, $r, $(idcs...)))
+                return make_atomic_ref(mod, l, :setindex_atomic!, order, r)
             end
         end
         if length(ex.args) == 2
@@ -1527,22 +1525,47 @@ function make_atomic(order, ex)
                 end
             end
             if @isdefined(op)
-                return Expr(:ref, make_atomic(order, ex.args[1], op, ex.args[2]), 2)
+                return Expr(:ref, make_atomic(mod, order, ex.args[1], op, ex.args[2]), 2)
             end
         end
     end
     error("could not parse @atomic expression $ex")
 end
-function make_atomic(order, a1, op, a2)
+function make_atomic(mod::Module, order, a1, op, a2)
     @nospecialize
     if is_expr(a1, :., 2)
         a1l, a1r, op, a2 = esc(a1.args[1]), esc(a1.args[2]), esc(op), esc(a2)
         return :(modifyproperty!($a1l, $a1r, $op, $a2, $order))
     elseif is_expr(a1, :ref)
-        x, idcs, op, a2 = esc(a1.args[1]), map(esc, a1.args[2:end]), esc(op), esc(a2)
-        return :(modifyindex_atomic!($x, $order, $op, $a2, $(idcs...)))
+        return make_atomic_ref(mod, a1, :modifyindex_atomic!, order, esc(op), esc(a2))
     end
     error("@atomic modify expression missing field access or indexing")
+end
+# For the `:ref` expression `ex`, i.e. `x[idcs...]`, make the call `func(x, args..., idcs...)`.
+# Lowering will not see that `idcs` are indices, so replace `begin` and `end` in them here.
+function make_atomic_ref(mod::Module, ex::Expr, func::Symbol, args...)
+    @nospecialize
+    x, idcs = ex.args[1], ex.args[2:end]
+    # The replacement expands the macros in `idcs` as if they were written in `mod`, which is wrong
+    # if another macro made this expression, so do it only if there is something to replace.
+    if any(has_ref_begin_end, idcs)
+        # `begin` and `end` in `x` belong to an enclosing `:ref`, so keep `x` out of the replacement
+        S = gensym(:x)
+        ex = replace_ref_begin_end!(mod, Expr(:ref, S, idcs...))::Expr
+        if isexpr(ex, :block) # assigns temporary variables and ends with the new `:ref`
+            ref = pop!(ex.args)::Expr
+            filter!(a -> !isa(a, LineNumberNode), ex.args) # keep the line of the macro call
+            call = Expr(:call, func, esc(ref.args[1]), args..., map(esc, ref.args[2:end])...)
+            return Expr(:block, esc(:(local $S = $x)), esc(ex), call)
+        end
+        idcs = ex.args[2:end]
+    end
+    return Expr(:call, func, esc(x), args..., map(esc, idcs)...)
+end
+# Whether the index `ex` contains a `begin` or `end` that does not belong to a `:ref` inside of it
+function has_ref_begin_end(@nospecialize ex)
+    isa(ex, Expr) || return ex === :begin || ex === :end
+    return any(has_ref_begin_end, isexpr(ex, :ref) ? ex.args[1:1] : ex.args)
 end
 
 
@@ -1595,12 +1618,12 @@ julia> @atomic mem[1] # fetch the first value of mem, with sequential consistenc
 """
 macro atomicswap(order, ex)
     order isa QuoteNode || (order = esc(order))
-    return make_atomicswap(order, ex)
+    return make_atomicswap(__module__, order, ex)
 end
 macro atomicswap(ex)
-    return make_atomicswap(QuoteNode(:sequentially_consistent), ex)
+    return make_atomicswap(__module__, QuoteNode(:sequentially_consistent), ex)
 end
-function make_atomicswap(order, ex)
+function make_atomicswap(mod::Module, order, ex)
     @nospecialize
     is_expr(ex, :(=), 2) || error("@atomicswap expression missing assignment")
     l, val = ex.args[1], esc(ex.args[2])
@@ -1608,8 +1631,7 @@ function make_atomicswap(order, ex)
         ll, lr = esc(l.args[1]), esc(l.args[2])
         return :(swapproperty!($ll, $lr, $val, $order))
     elseif is_expr(l, :ref)
-        x, idcs = esc(l.args[1]), map(esc, l.args[2:end])
-        return :(swapindex_atomic!($x, $order, $val, $(idcs...)))
+        return make_atomic_ref(mod, l, :swapindex_atomic!, order, val)
     end
     error("@atomicswap expression missing field access or indexing")
 end
@@ -1691,16 +1713,16 @@ julia> @atomic mem[1] # fetch the first value of mem, with sequential consistenc
 macro atomicreplace(success_order, fail_order, ex, old_new)
     fail_order isa QuoteNode || (fail_order = esc(fail_order))
     success_order isa QuoteNode || (success_order = esc(success_order))
-    return make_atomicreplace(success_order, fail_order, ex, old_new)
+    return make_atomicreplace(__module__, success_order, fail_order, ex, old_new)
 end
 macro atomicreplace(order, ex, old_new)
     order isa QuoteNode || (order = esc(order))
-    return make_atomicreplace(order, order, ex, old_new)
+    return make_atomicreplace(__module__, order, order, ex, old_new)
 end
 macro atomicreplace(ex, old_new)
-    return make_atomicreplace(QuoteNode(:sequentially_consistent), QuoteNode(:sequentially_consistent), ex, old_new)
+    return make_atomicreplace(__module__, QuoteNode(:sequentially_consistent), QuoteNode(:sequentially_consistent), ex, old_new)
 end
-function make_atomicreplace(success_order, fail_order, ex, old_new)
+function make_atomicreplace(mod::Module, success_order, fail_order, ex, old_new)
     @nospecialize
     if is_expr(ex, :., 2)
         ll, lr = esc(ex.args[1]), esc(ex.args[2])
@@ -1712,13 +1734,12 @@ function make_atomicreplace(success_order, fail_order, ex, old_new)
             return :(replaceproperty!($ll, $lr, $old_new::Pair..., $success_order, $fail_order))
         end
     elseif is_expr(ex, :ref)
-        x, idcs = esc(ex.args[1]), map(esc, ex.args[2:end])
         if is_expr(old_new, :call, 3) && old_new.args[1] === :(=>)
             exp, rep = esc(old_new.args[2]), esc(old_new.args[3])
-            return :(replaceindex_atomic!($x, $success_order, $fail_order, $exp, $rep, $(idcs...)))
+            return make_atomic_ref(mod, ex, :replaceindex_atomic!, success_order, fail_order, exp, rep)
         else
             old_new = esc(old_new)
-            return :(replaceindex_atomic!($x, $success_order, $fail_order, $old_new::Pair..., $(idcs...)))
+            return make_atomic_ref(mod, ex, :replaceindex_atomic!, success_order, fail_order, :($old_new::Pair...))
         end
     end
     error("@atomicreplace expression missing field access or indexing")
@@ -1794,16 +1815,16 @@ julia> @atomic mem[1]
 macro atomiconce(success_order, fail_order, ex)
     fail_order isa QuoteNode || (fail_order = esc(fail_order))
     success_order isa QuoteNode || (success_order = esc(success_order))
-    return make_atomiconce(success_order, fail_order, ex)
+    return make_atomiconce(__module__, success_order, fail_order, ex)
 end
 macro atomiconce(order, ex)
     order isa QuoteNode || (order = esc(order))
-    return make_atomiconce(order, order, ex)
+    return make_atomiconce(__module__, order, order, ex)
 end
 macro atomiconce(ex)
-    return make_atomiconce(QuoteNode(:sequentially_consistent), QuoteNode(:sequentially_consistent), ex)
+    return make_atomiconce(__module__, QuoteNode(:sequentially_consistent), QuoteNode(:sequentially_consistent), ex)
 end
-function make_atomiconce(success_order, fail_order, ex)
+function make_atomiconce(mod::Module, success_order, fail_order, ex)
     @nospecialize
     is_expr(ex, :(=), 2) || error("@atomiconce expression missing assignment")
     l, val = ex.args[1], esc(ex.args[2])
@@ -1811,8 +1832,7 @@ function make_atomiconce(success_order, fail_order, ex)
         ll, lr = esc(l.args[1]), esc(l.args[2])
         return :(setpropertyonce!($ll, $lr, $val, $success_order, $fail_order))
     elseif is_expr(l, :ref)
-        x, idcs = esc(l.args[1]), map(esc, l.args[2:end])
-        return :(setindexonce_atomic!($x, $success_order, $fail_order, $val, $(idcs...)))
+        return make_atomic_ref(mod, l, :setindexonce_atomic!, success_order, fail_order, val)
     end
     error("@atomiconce expression missing field access or indexing")
 end
