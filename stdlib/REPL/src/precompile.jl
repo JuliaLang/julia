@@ -93,12 +93,14 @@ function repl_workload()
     $CTRL_R$CTRL_C#
     ? reinterpret
     using Ra\t$CTRL_C
+    prin\t$CTRL_C
     \\alpha\t$CTRL_C
     \e[200~paste here ;)\e[201~"$CTRL_C
     $UP_ARROW$DOWN_ARROW$CTRL_C
     123\b\b\b$CTRL_C
     \b\b$CTRL_C
     f(x) = x03
+    begin\e\r3 end
     f(1,2)
     [][1]
     cd("complete_path\t\t$CTRL_C

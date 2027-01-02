@@ -328,12 +328,15 @@ mutable struct PromptState <: ModeState
     # this would better be Threads.Atomic{Float64}, but not supported on some platforms
     beeping::Float64
     # this option is to detect when code is pasted in non-"bracketed paste mode" :
-    last_newline::Float64 # register when last newline was entered
+    # register when last newline was entered, Inf if the next character has arrived already
+    last_newline::Float64
     # this option is to speed up output
     refresh_wait::Union{Timer,Nothing}
     # closing brackets and quotes that were inserted automatically and that the input
     # after the cursor still starts with, see `auto_closed_after_cursor`
     auto_closed::String
+    # the input was drawn without highlighting, see `highlight_now`
+    highlight_pending::Bool
 end
 
 struct Modifiers
@@ -349,6 +352,17 @@ options(s::PromptState) =
     else
         REPL.GlobalOptions::Options
     end
+
+# whether the next key press has arrived already, e.g. because text was pasted
+input_waiting(s::PromptState) = bytesavailable(terminal(s))::Union{Int,Cint} > 0
+
+# Highlighting redraws the whole input, which is too slow to do for every character of text
+# that arrives at once without "bracketed paste mode". So insertions leave it out while more
+# input is waiting, and `prompt!` catches up on it if the last key press doesn't redraw.
+highlight_now(s::PromptState) = options(s).style_input && !input_waiting(s)
+
+highlight_if_pending(s::PromptState) = s.highlight_pending && !input_waiting(s) && refresh_line(s)
+highlight_if_pending(::ModeState) = nothing
 
 semantic_prompt_markers(p::Prompt) =
     isdefined(p, :repl) && p.repl !== nothing ? REPL.semantic_prompt_markers(p.repl) : nothing
@@ -840,7 +854,8 @@ refresh_multi_line(termbuf::TerminalBuffer, term, s::ModeState; kw...) = (@asser
 
 function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf::IOBuffer,
                             state::InputAreaState, prompt = "";
-                            indent::Int = 0, region_active::Bool = false, show_cursor::Bool = true)
+                            indent::Int = 0, region_active::Bool = false, show_cursor::Bool = true,
+                            highlight::Bool = true)
     _clear_input_area(termbuf, state)
 
     cols = width(terminal)
@@ -888,7 +903,7 @@ function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal, buf
                 (isdefined(prompt_obj, :repl) && prompt_obj.repl !== nothing ?
                     prompt_obj.repl.options.style_input : false)
 
-            if enable_style_input && prompt_obj !== nothing
+            if highlight && enable_style_input && prompt_obj !== nothing
                 append!(passes, prompt_obj.styling_passes)
             end
 
@@ -1265,11 +1280,11 @@ function edit_insert(s::PromptState, c::StringLike)
             if buf.data[pos] == _space
                 #tabulators are already expanded to space
                 #this expansion may take longer than auto_indent_time_threshold which breaks the timing
-                s.last_newline = time()
+                register_input_time(s)
             else
                 #if characters after new line are coming in very fast
                 #its probably copy&paste => switch auto-indent off for the next coming new line
-                if ! options(s).auto_indent_tmp_off && time() - s.last_newline < options(s).auto_indent_time_threshold
+                if ! options(s).auto_indent_tmp_off && max(0.0, time() - s.last_newline) < options(s).auto_indent_time_threshold
                     options(s).auto_indent_tmp_off = true
                 end
             end
@@ -1283,8 +1298,9 @@ function edit_insert(s::PromptState, c::StringLike)
     end
     str = string(c)
     edit_insert(buf, str)
+    highlight = highlight_now(s)
     if '\n' in str
-        refresh_line(s)
+        refresh_multi_line(s; highlight)
     else
         after = options(s).auto_refresh_time_delay
         termbuf = terminal(s)
@@ -1294,15 +1310,16 @@ function edit_insert(s::PromptState, c::StringLike)
         offset += position(buf) - beginofline(buf) # size of current line
         spinner = '\0'
         delayup = !eof(buf) || old_wait
-        # Disable fast path when syntax highlighting is enabled
-        use_fast_path = offset + textwidth(str) <= w && !(after == 0 && delayup) && !options(s).style_input
+        # The fast path doesn't highlight
+        use_fast_path = offset + textwidth(str) <= w && !(after == 0 && delayup) && !highlight
         if use_fast_path
             # Avoid full update when appending characters to the end
             # and an update of curs_row isn't necessary (conservatively estimated)
             write(termbuf, str)
+            s.highlight_pending = options(s).style_input
             spinner = ' ' # temporarily clear under the cursor
         elseif after == 0
-            refresh_line(s)
+            refresh_multi_line(s; highlight)
             delayup = false
         else # render a spinner for each key press
             if old_wait || length(str) != 1
@@ -1324,6 +1341,10 @@ function edit_insert(s::PromptState, c::StringLike)
             end
         end
     end
+    # the time that this took is no pause in the text that is being pasted
+    if ! options(s).auto_indent_bracketed_paste && options(s).auto_indent_tmp_off
+        register_input_time(s)
+    end
     nothing
 end
 const spin_seq = ("⋯", "⋱", "⋮", "⋰")
@@ -1337,6 +1358,11 @@ function edit_insert(buf::IOBuffer, c::StringLike)
         return sizeof(s)
     end
 end
+
+# Updating s.last_newline should happen after a refresh, which can take an unpredictable
+# amount of time and makes "paste detection" unreliable. If the next character has arrived
+# already, it came in fast, no matter when it is handled.
+register_input_time(s::PromptState) = (s.last_newline = input_waiting(s) ? Inf : time(); nothing)
 
 # align: number of ' ' to insert after '\n'
 # if align < 0: align like line above
@@ -1354,11 +1380,9 @@ function edit_insert_newline(s::PromptState, align::Int = 0 - options(s).auto_in
     end
     align < 0 && (align = 0)
     edit_insert(buf, '\n' * ' '^align)
-    refresh_line(s)
-    # updating s.last_newline should happen after refresh_line(s) which can take
-    # an unpredictable amount of time and makes "paste detection" unreliable
+    refresh_multi_line(s; highlight = highlight_now(s))
     if ! options(s).auto_indent_bracketed_paste
-        s.last_newline = time()
+        register_input_time(s)
     end
     nothing
 end
@@ -2714,13 +2738,15 @@ function show(io::IO, s::PrefixSearchState)
 end
 
 function refresh_multi_line(termbuf::TerminalBuffer, terminal::UnixTerminal,
-                            s::Union{PromptState,PrefixSearchState}; beeping::Bool=false, show_cursor::Bool=true)
+                            s::Union{PromptState,PrefixSearchState}; beeping::Bool=false, show_cursor::Bool=true,
+                            highlight::Bool=true)
     beeping || cancel_beep(s)
     ias = refresh_multi_line(termbuf, terminal, buffer(s), s.ias, s;
                              indent = s.indent,
                              region_active = is_region_active(s),
-                             show_cursor)
+                             show_cursor, highlight)
     s.ias = ias
+    s isa PromptState && (s.highlight_pending = !highlight && options(s).style_input)
     return ias
 end
 
@@ -3321,7 +3347,7 @@ run_interface(::Prompt) = nothing
 
 init_state(terminal, prompt::Prompt) =
     PromptState(terminal, prompt, IOBuffer(), :off, nothing, IOBuffer[], 1, InputAreaState(1, 1),
-                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "")
+                #=indent(spaces)=# -1, Threads.SpinLock(), 0.0, -Inf, nothing, "", false)
 
 function init_state(terminal, m::ModalInterface)
     s = MIState(m, Main, m.modes[1], false, IdDict{Any,Any}())
@@ -3466,6 +3492,7 @@ function prompt!(term::TextTerminal, prompt::ModalInterface, s::MIState = init_s
                 # try/catch block
                 try
                     status = fcn(s, kdata)
+                    highlight_if_pending(state(s))
                 catch e
                     @error "Error in the keymap" exception=e,catch_backtrace()
                     # try to cleanup and get `s` back to its original state before returning
