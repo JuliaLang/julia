@@ -637,12 +637,143 @@ function ifelse_excluded_string(x) # `y` never is a `String`, but its type inclu
 end
 @test ifelse_excluded_string(1) === "default"
 
+# ifelse with a value that isn't selected and has another type: a split union without data, and a box
+function ifelse_no_data(c, r, s)
+    x = Core.ifelse(c, r[], s[])
+    return Core.ifelse(x isa Int, x, 2)
+end
+@test ifelse_no_data(true, Ref{Union{Nothing,typeof(sin)}}(nothing), Ref{Union{Int,Function}}(1)) === 2
+function ifelse_other_box(r, z)
+    x = r[]
+    w = ifelse(x isa Tuple{String,Int}, x, z)
+    GC.gc()
+    return w
+end
+@test ifelse_other_box(Ref{Any}(4096), ("b", 2)) === ("b", 2)
+
 # issue 29864
 const c29864 = VecElement{Union{Int,Nothing}}(2)
 @noinline f29864() = c29864
 @noinline g29864() = VecElement{Union{Int,Nothing}}(3)
 @test f29864().value === 2
 @test g29864().value === 3
+
+# LLVM must not load a reference before the check that shows that the object has one there. Each program is
+# for another way to get this wrong, see `objref_slot_p11_func` in src/codegen.cpp.
+# In a subprocess, because the GC crashed.
+let str = """
+    mutable struct Num; n::Int; end
+    mutable struct Obj; o::Num; end
+    mutable struct Two; n::Int; o::Num; end
+    mutable struct HasNum; x::Num; end
+    mutable struct HasTwo; x::Two; end
+    mutable struct HasObj; x::Obj; end
+    mutable struct HasVecElement; x::VecElement{Num}; end
+    mutable struct Cell; @atomic x::Obj; end
+    struct NumObj; n::Int; o::Num; end
+    struct ObjNum; o::Num; n::Int; end
+    mutable struct Inline{T}; const x::T; end
+    function load(f::F, r, x, z, b) where F
+        r[] = x # LLVM knows the size of this object
+        y = f(r, z)
+        GC.gc()
+        return b ? y : 1
+    end
+    r, z, o = Ref{Any}(), Obj(Num(1)), Num(2)
+    # two types for one object
+    two_types(r, z) = (n = (r[]::Two).n; y = r[]; (y isa Obj ? y.o : z.o, n))
+    @assert load(two_types, r, Two(4096, o), z, true) === (z.o, 4096)
+    # two types that both have a reference, but in different places
+    two_references(r, z) = (x = r[]::Two; t = (x.n, x.o); y = r[]; (y isa Obj ? y.o : z.o, t))
+    @assert load(two_references, r, Two(4096, o), z, true) === (z.o, (4096, o))
+    # the same for what is loaded from the object
+    two_references_inside(r, z) = (x = (r[]::HasTwo).x; t = (x.n, x.o); y = r[]; (y isa HasObj ? y.x.o : z.o, t))
+    @assert load(two_references_inside, r, HasTwo(Two(4096, o)), z, true) === (z.o, (4096, o))
+    # the same for an array, which starts with a pointer to the data
+    two_references_array(r, z) = (t = (r[]::Vector{Num})[1]; y = r[]; (y isa Obj ? y.o : z.o, t))
+    @assert load(two_references_array, r, [o], z, true) === (z.o, o)
+    # two types for one object in a struct that is stored inline
+    inline_struct(r, z) = (n = (r[]::Inline{NumObj}).x.n; y = r[]; (y isa Inline{ObjNum} ? y.x.o : z.x.o, n))
+    @assert load(inline_struct, r, Inline(NumObj(4096, o)), Inline(ObjNum(o, 1)), true) === (o, 4096)
+    # the reference in `x` is loaded for both types
+    second_level(r, z) = (n = (r[]::HasNum).x.n; y = r[]; (y isa HasObj ? y.x.o : z.o, n))
+    @assert load(second_level, r, HasNum(Num(4096)), z, true) === (z.o, 4096)
+    # LLVM replaces the load of `c.x` by the value that was stored
+    function stored_value(r, z)
+        n = (r[]::Num).n
+        y = r[]
+        c = Cell(z)
+        y isa Obj && @atomic :monotonic c.x = y
+        return (@atomic :monotonic c.x).o, n
+    end
+    @assert load(stored_value, r, Num(4096), z, true) === (z.o, 4096)
+    # a type that only holds after the check, here without a layout
+    no_layout(r, z) = (y = r[]; y isa Tuple{Vararg{Num}} ? (@inbounds y[1]) : nothing)
+    @assert load(no_layout, r, 4096, z, true) === nothing
+    # a `VecElement`, which is only the reference in LLVM
+    vec_element(r, z) = (y = r[]; y isa HasVecElement ? y.x : nothing)
+    @assert load(vec_element, r, 4096, z, true) === nothing
+    # a φ-node
+    phi_node(r, z) = (y = r[]; y isa Obj || (y = z); y.o)
+    @assert load(phi_node, r, Num(4096), z, true) === z.o
+    # `ifelse` with an object of another type that isn't selected
+    not_selected(r, z) = (y = r[]; ifelse(y isa Tuple{Num}, y, z))
+    @assert load(not_selected, r, 4096, (o,), true) === (o,)
+    # the owner of a `Memory` that has none
+    function memory_owner(r, z)
+        r[] = m = Memory{Int}(undef, 1)
+        m[1] = 4096
+        GC.gc()
+        o = @ccall jl_genericmemory_owner(m::Any)::Any
+        GC.gc()
+        return z[1] ? (o, 1) : 1
+    end
+    @assert load(memory_owner, r, 0, (true,), true) === (r[], 1)
+    # the conversion of a box to a split union
+    to_split_union(r, z) = (u = r[]::Float64; y = r[]; w = y isa Union{Float64,Tuple{Num}} ? y : z; w isa Tuple{Num} ? w[1] : u)
+    @assert load(to_split_union, r, 2.0e-320, (o,), true) === 2.0e-320
+    """
+    # `--check-bounds=yes` would ignore the `@inbounds`, and then LLVM leaves the load where it is
+    @test success(`$(Base.julia_cmd()) -O2 --check-bounds=auto --startup-file=no -e $str`)
+end
+
+# an element that is loaded in an alias scope
+const_element(r) = (v = r[]; v isa Vector{Tuple{String}} ? (Base.Experimental.@aliasscope Base.Experimental.Const(v)[1]) : nothing)
+@test occursin("julia.objref_slot.p13", get_llvm(const_element, Tuple{Base.RefValue{Any}}, true, false, false))
+
+# a value with a reference that is in a register, and not in memory
+mutable struct AtomicPair; @atomic t::Tuple{String,Int}; end
+swap_pair!(a, b) = @atomicswap a.t = @atomic b.t
+@test swap_pair!(AtomicPair(("a", 1)), AtomicPair(("b", 2))) === ("a", 1)
+
+# An object whose type is known without a check doesn't need `julia.objref_slot`. With it, LLVM would load
+# `c.s` again after each store to `c.n`, and the loop would remain.
+mutable struct UnitCounter; s::String; n::Int; end
+count_units(c, k) = (for _ in 1:k; c.n += ncodeunits(c.s); end)
+if !is_debug_build && opt_level >= 2 && !coverage
+    @test !occursin("phi", get_llvm(count_units, Tuple{UnitCounter,Int}, false))
+end
+
+# LLVM knows that a store to a field leaves the other fields of the object alone. Otherwise, the loop would remain.
+mutable struct UnitCounter2; s::String; n::Int; last::Tuple{String,Int}; end
+count_units2(cs, s, k) = (c = cs[1]; for i in 1:k; c.n += ncodeunits(c.s); c.last = (s, i); end)
+# The write barrier of another GC can keep the loop
+if !is_debug_build && opt_level >= 2 && !coverage && Base.USING_STOCK_GC
+    @test !occursin("phi", get_llvm(count_units2, Tuple{Vector{UnitCounter2},String,Int}, false))
+end
+
+# Values that go from a field of one object to a field of another one, over a copy on the stack
+mutable struct FieldsA; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+mutable struct FieldsB; k::Int; x::NTuple{4,Int}; y::Tuple{String,Int}; z::Tuple{Int,String,Int,Int}; end
+function swap_fields!(a, b)
+    x, y, z = b.x, b.y, b.z
+    b.x, b.y, b.z = a.x, a.y, a.z
+    a.x, a.y, a.z = x, y, z
+    return a.x, a.y, a.z, b.x, b.y, b.z
+end
+let v = ((1, 2, 3, 4), ("a", 5), (6, "b", 7, 8)), w = ((9, 10, 11, 12), ("c", 13), (14, "d", 15, 16))
+    @test swap_fields!(FieldsA(v...), FieldsB(0, w...)) === (w..., v...)
+end
 
 # test sret pointing into a struct containing a tracked pointer
 # reduced from TerminalLoggers/ProgressLogging

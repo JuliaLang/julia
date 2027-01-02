@@ -163,9 +163,9 @@ entry:
 }
 
 ; Intrinsics that neither access memory nor have side effects (here
-; llvm.maximum and llvm.fma) are pure computation and do not drop the reset
-; context; the untagged call after them still does.
-define double @test_pure_intrinsics(<2 x double> %a, <2 x double> %b, double %x) "julia.ipo_reset_safe" {
+; llvm.maximum, llvm.fma and julia.objref_slot) are pure computation and do
+; not drop the reset context; the untagged call after them still does.
+define double @test_pure_intrinsics(<2 x double> %a, <2 x double> %b, ptr addrspace(11) %obj) "julia.ipo_reset_safe" {
 entry:
 ; CHECK-LABEL: @test_pure_intrinsics
 ; CHECK-NOT: store
@@ -178,12 +178,14 @@ entry:
   %pgcstack = call ptr @julia.get_pgcstack()
   %m = call <2 x double> @llvm.maximum.v2f64(<2 x double> %a, <2 x double> %b)
   %e = extractelement <2 x double> %m, i64 0
-  %f = call double @llvm.fma.f64(double %e, double %x, double %x)
+  %slot = call ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11) %obj)
+  %f = call double @llvm.fma.f64(double %e, double %e, double %e)
   call void @some_unsafe_call()
   ret double %f
 }
 declare <2 x double> @llvm.maximum.v2f64(<2 x double>, <2 x double>)
 declare double @llvm.fma.f64(double, double, double)
+declare ptr addrspace(11) @julia.objref_slot.p11(ptr addrspace(11))
 
 ; In a function with cancellation points of its own, an allocation site
 ; between the region's publication and the next drop is annotated (not

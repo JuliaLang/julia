@@ -530,6 +530,8 @@ static Value *emit_unbox(jl_codectx_t &ctx, Type *to, const jl_cgval_t &x, Maybe
         jl_is_concrete_type(x.typ) ? Align(julia_alignment(x.typ)) :
         jl_Module->getDataLayout().getABITypeAlign(to);
     jl_aliasinfo_t ai = x.aliasinfo;
+    if (x.inline_roots.empty() && CountTrackedPointers(to).count && needs_objref_slot(x))
+        return emit_unbox(ctx, to, load_references(ctx, x), align);
     if (!x.inline_roots.empty()) {
         AllocaInst *combined = emit_static_alloca(ctx, to, alignment);
         setName(ctx.emission_context, combined, [&]() {
@@ -557,6 +559,12 @@ static void emit_unbox_store(jl_codectx_t &ctx, const jl_cgval_t &x, Value *dest
         // this can happen when a branch yielding a different type ends
         // up being dead code, and type inference knows that the other
         // branch's type is the only one that matters.
+        return;
+    }
+
+    if (isa<AllocaInst>(dest) && x.inline_roots.empty() && jl_type_hasptr(x.typ) && needs_objref_slot(x)) {
+        // LLVM can replace loads from a copy on the stack by loads from `x`
+        recombine_value(ctx, load_references(ctx, x), dest, dest_ai, align_dst, isVolatile);
         return;
     }
 
@@ -1312,6 +1320,7 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     setName(ctx.emission_context, isfalse, "ifelse_cond");
     jl_value_t *t1 = x.typ;
     jl_value_t *t2 = y.typ;
+    const jl_cgval_t oldx = x, oldy = y;
     if (jl_egal(t1, t2)) {
         t2 = t1; // equal unions can be different objects, but the code below compares addresses
     }
@@ -1358,9 +1367,22 @@ static jl_cgval_t emit_ifelse(jl_codectx_t &ctx, jl_cgval_t c, jl_cgval_t x, jl_
     if (!isboxed) {
         if (type_is_ghost(llt1))
             return x;
-        ifelse_result = ctx.builder.CreateSelect(isfalse,
-                emit_unbox(ctx, llt1, y),
-                emit_unbox(ctx, llt1, x));
+        auto unbox = [&] (const jl_cgval_t &v, const jl_cgval_t &oldv) JL_CANSAFEPOINT {
+            // v may only be known to be a t1 if v is selected. Otherwise its pointer may lead to an object
+            // of another type, or be NULL if v comes from a split union and has no box or no data. Only
+            // load from it if v is selected: NULL can't be read, a smaller object may end at an unmapped
+            // page, and what would be read from a box as a reference may be anything. The GC would mark it
+            // if LLVM moves the select below behind a safepoint.
+            Value *selected = nullptr;
+            if (!v.constant && oldv.typ != t1)
+                selected = &v == &x ? ctx.builder.CreateNot(isfalse) : isfalse;
+            return emit_guarded_test(ctx, selected, Constant::getNullValue(llt1), [&] () JL_CANSAFEPOINT {
+                return emit_unbox(ctx, llt1, v);
+            });
+        };
+        Value *y_unbox = unbox(y, oldy);
+        Value *x_unbox = unbox(x, oldx);
+        ifelse_result = ctx.builder.CreateSelect(isfalse, y_unbox, x_unbox);
     }
     else {
         Value *x_tindex = x.TIndex;
