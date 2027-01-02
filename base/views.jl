@@ -197,6 +197,19 @@ function replace_ref_begin_end_!(__module__::Module, ex, withex, escs::Int)
     return ex, used_withex
 end
 
+# For a macro that has to expand the macros in its argument `ex` first: the result of
+# `f(__source__, __module__, ex)` with the expanded `ex`. If the call of the macro is in the result of
+# another macro, `macroexpand(__module__, ex)` would look for them in the wrong module: their names belong
+# to the module of that macro, or in escaped parts of `ex` to one further out, but `__module__` is always
+# the outermost one. Only the macro expander knows them all. So let it expand `ex`, and then call `f` as a
+# macro in place of this one.
+function with_expanded_arg(f, __source__::LineNumberNode, __module__::Module, @nospecialize(ex))
+    contains_macrocall(ex) || return f(__source__, __module__, ex)
+    return esc(Expr(:macrocall, f, __source__, Expr(:macroexpanded, ex)))
+end
+contains_macrocall(@nospecialize ex) =
+    isa(ex, Expr) && (ex.head === :macrocall || any(contains_macrocall, ex.args))
+
 """
     @view A[inds...]
 
@@ -248,6 +261,9 @@ julia> A
 macro view(ex)
     Meta.isexpr(ex, :ref) || throw(ArgumentError(
         "Invalid use of @view macro: argument must be a reference expression A[...]."))
+    return with_expanded_arg(view_macro, __source__, __module__, ex)
+end
+function view_macro(::LineNumberNode, __module__::Module, @nospecialize(ex))
     ex = replace_ref_begin_end!(__module__, ex)
     # NOTE We embed `view` as a function object itself directly into the AST.
     #      By doing this, we prevent the creation of function definitions like
@@ -368,5 +384,7 @@ julia> A
 ```
 """
 macro views(x)
-    esc(_views(replace_ref_begin_end!(__module__, x)))
+    return with_expanded_arg(views_macro, __source__, __module__, x)
 end
+views_macro(::LineNumberNode, __module__::Module, @nospecialize(x)) =
+    esc(_views(replace_ref_begin_end!(__module__, x)))

@@ -916,6 +916,41 @@ end
     end
 end
 
+@testset "(AI) (macroexpanded ex) as the argument of a macro call" begin
+    lib = @newmod(macroexpanded_lib, test_mod)
+    inner = @newmod(macroexpanded_inner, test_mod)
+    outer = @newmod(macroexpanded_outer, test_mod)
+    use = @newmod(macroexpanded_use, test_mod)
+    for (m, s) in ((lib, :lib), (inner, :inner), (outer, :outer), (use, :use))
+        fl_eval(m, :(macro where(); $(QuoteNode(QuoteNode(s))); end))
+    end
+    # Return the expanded argument as a value
+    fl_eval(lib, quote
+        quoted(::LineNumberNode, ::Module, ex) = QuoteNode(ex)
+        macro expanded(ex)
+            esc(Expr(:macrocall, quoted, __source__, Expr(:macroexpanded, ex)))
+        end
+    end)
+    fl_eval(inner, :(macro m(ex); :($$lib.@expanded (@where, $(esc(ex)))); end))
+    fl_eval(outer, :(macro m(ex); :($$inner.@m (@where, $(esc(ex)))); end))
+    Core.@latestworld
+
+    q(s) = QuoteNode(s)
+    for ev in (fl_eval, (m, ex)->jl_eval(m, ex; edition=JL_OLD_EDITION), jl_eval)
+        @test ev(use, :($lib.@expanded @where)) === q(:use)
+        @test ev(use, :($lib.@expanded (@where, 1))) == Expr(:tuple, q(:use), 1)
+        # Every macro name is looked up in the module where it was written
+        @test ev(use, :($inner.@m @where)) == Expr(:tuple, q(:inner), esc(q(:use)))
+        @test ev(use, :($outer.@m @where)) ==
+            Expr(:tuple, q(:inner), esc(Expr(:tuple, q(:outer), esc(q(:use)))))
+        err = try ev(use, :($outer.@m @only_in_outer)); nothing; catch e; e; end
+        while err isa Union{LoadError, MacroExpansionError}
+            err = err isa LoadError ? err.error : err.err
+        end
+        @test err isa UndefVarError && err.scope === use
+    end
+end
+
 @test JuliaLowering.include_string(test_mod, "@ccall strlen(\"foo\"::Cstring)::Csize_t") == 3
 @test JuliaLowering.include_string(test_mod, "@ccall gc_safe=true strlen(\"asdf\"::Cstring)::Csize_t") == 4
 @test JuliaLowering.include_string(test_mod, """
