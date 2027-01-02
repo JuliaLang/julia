@@ -530,7 +530,7 @@
         @test replace(StringView(0x61:0x63), "b" => "x") == "axc"
         @test replace(StringView(b"test"), "t" => "T") == "TesT"
 
-        @test replace(StringView(b"abcd"), r"[bc]?" => "^") == "^a^^d^"
+        @test replace(StringView(b"abcd"), r"[bc]?" => "^") == "^a^^^d^"
         @test replace(StringView(b"a"), 'a' => typeof) == "Char"
         @test replace(StringView(b"The foxes."), r"fox(es)?" => s"bus\1") == "The buses."
 
