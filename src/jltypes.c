@@ -4506,8 +4506,8 @@ static int has_value_member(jl_value_t *t, jl_typeenv_t *env) JL_NOTSAFEPOINT
     return 0;
 }
 
-// Instantiate the bounds of a type variable. Return 0 if a bound is invalid and can't be replaced, and
-// 2 if `Union{}` replaced an invalid upper bound.
+// Instantiate the bounds of a type variable. Return 0 if a bound is invalid and can't be replaced,
+// and 2 if `Union{}` replaced an invalid upper bound.
 static int inst_bounds(jl_value_t **lb, jl_value_t **ub, jl_typeenv_t *env, jl_typestack_t *stack, int check, int nothrow) JL_CANSAFEPOINT
 {
     // set nothrow <= 1 to ensure lb's accuracy.
@@ -4581,9 +4581,10 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
         else {
             if (lb == ua->var->lb && var == ua->var->ub && !unionall_captures(ua, env))
                 var = (jl_value_t*)ua->var;
-            // If the upper bound was invalid, `Union{}` itself takes the place of the variable, and the
-            // `where` is dropped below. But an unused `where` is kept there, so it needs a variable.
-            // A valid bound can be `Union{}`, too, but `Tuple{T} where T<:Union{}` is a type.
+            // If the upper bound was invalid, `Union{}` itself takes the place of the variable, and
+            // the `where` is dropped below. But an unused `where` is kept there, so it needs a
+            // variable. A valid bound can be `Union{}`, too, but `Tuple{T} where T<:Union{}` is a
+            // type.
             else if (nothrow != 2 || valid != 2 || !jl_has_typevar(ua->body, ua->var))
                 var = (jl_value_t*)jl_new_typevar(ua->var->name, lb, var);
             jl_typeenv_t newenv = { ua->var, var, env };
