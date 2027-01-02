@@ -2,6 +2,7 @@
 
 using Base: llvmcall
 using InteractiveUtils: code_llvm
+using Libdl
 
 #function add1234(x::Tuple{Int32,Int32,Int32,Int32})
 #    llvmcall("""%3 = add <4 x i32> %1, %0
@@ -389,6 +390,69 @@ end
     end
     @test host_ccall() === nothing
     @test host_ir() === nothing
+end
+
+# A symbol that does not exist is an error when the code that uses it runs, as for a `ccall`
+@testset "missing external symbols" begin
+    missing_ir(x) = llvmcall(("""
+        declare i64 @llvmcall_missing_ir(i64)
+        define i64 @entry(i64 %x) {
+            %y = call i64 @llvmcall_missing_ir(i64 %x)
+            ret i64 %y
+        }""", "entry"), Int64, Tuple{Int64}, x)
+    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(Int64(1))
+    @test_throws "could not load symbol \"llvmcall_missing_ir\"" missing_ir(Int64(1))
+
+    missing_ccall(c, x) = c ? ccall("extern llvmcall_missing_ccall", llvmcall, Any, (Any,), x) : x
+    @test_throws "could not load symbol \"llvmcall_missing_ccall\"" missing_ccall(true, 1)
+    @test missing_ccall(false, 1) === 1
+
+    missing_var() = llvmcall(("""
+        @llvmcall_missing_var = external global [2 x i32]
+        define i32 @entry() {
+            %x = load i32, ptr getelementptr ([2 x i32], ptr @llvmcall_missing_var, i64 0, i64 1)
+            ret i32 %x
+        }""", "entry"), Int32, Tuple{})
+    @test_throws "could not load symbol \"llvmcall_missing_var\"" missing_var()
+    guarded_var(c) = c ? missing_var() : Int32(1)
+    @test_throws "could not load symbol \"llvmcall_missing_var\"" guarded_var(true)
+    @test guarded_var(false) === Int32(1)
+
+    missing_phi(x) = llvmcall(("""
+        declare void @llvmcall_missing_phi()
+        define ptr @entry(i64 %x) {
+        top:
+            switch i64 %x, label %other [ i64 1, label %exit
+                                          i64 2, label %exit ]
+        other:
+            call void asm sideeffect "", ""()
+            br label %exit
+        exit:
+            %p = phi ptr [ @llvmcall_missing_phi, %top ], [ @llvmcall_missing_phi, %top ], [ null, %other ]
+            ret ptr %p
+        }""", "entry"), Ptr{Cvoid}, Tuple{Int64}, x)
+    @test_throws "could not load symbol \"llvmcall_missing_phi\"" missing_phi(Int64(1))
+
+    @static if !Sys.iswindows()
+        # The JIT cannot link a missing `extern_weak` symbol on Windows
+        missing_weak() = llvmcall(("""
+            declare extern_weak void @llvmcall_missing_weak()
+            define ptr @entry() {
+                ret ptr @llvmcall_missing_weak
+            }""", "entry"), Ptr{Cvoid}, Tuple{})
+        @test missing_weak() === C_NULL
+
+        # The symbol is found once a library that defines it is loaded. This needs a process in
+        # which no other test has loaded that library.
+        script = """
+            using Libdl
+            f() = ccall("extern get_c_int", llvmcall, Cint, ())
+            before = try f() catch err; err end
+            dlopen($(repr(dlpath("libccalltest"))), RTLD_GLOBAL)
+            print(before isa ErrorException, " ", f() isa Cint)
+            """
+        @test read(`$(Base.julia_cmd()) --startup-file=no -e $script`, String) == "true true"
+    end
 end
 
 # Windows unwinds a JIT function with a frame only through its function table entry, and entries

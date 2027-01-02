@@ -1346,6 +1346,11 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     decl->setAttributes(def->getAttributes());
     CallInst *inst = ctx.builder.CreateCall(decl, argvals);
 
+    for (const GlobalObject &GO : Mod->global_objects()) {
+        if (GO.isDeclaration() && !GO.getName().starts_with("llvm."))
+            ctx.emission_context.llvmcall_externs.insert(GO.getName().str());
+    }
+
     // save the module to be linked later.
     // we cannot do this right now, because linking mutates the destination module,
     // which might invalidate LLVM values cached in cgval_t's (specifically constant arrays)
@@ -1363,6 +1368,54 @@ static jl_cgval_t emit_llvmcall(jl_codectx_t &ctx, jl_value_t **args, size_t nar
     }
 
     return mark_julia_type(ctx, inst, retboxed, rtt);
+}
+
+// The JIT cannot recover from linking a module that uses a symbol that does not exist. So for
+// the symbols that JuliaOJIT::markMissingSymbols did not find, emit a lookup before each use, as
+// for a ccall, which throws when it runs if the symbol is still missing. This comes after
+// optimization, which can remove uses, for example by replacing calls to known library functions
+// with instructions.
+void emit_missing_symbol_lookups(Module &M)
+{
+    NamedMDNode *missing = M.getNamedMetadata("julia.missing_symbols");
+    if (!missing)
+        return;
+    for (MDNode *MD : missing->operands()) {
+        StringRef name = cast<MDString>(MD->getOperand(0))->getString();
+        GlobalValue *GV = M.getNamedValue(name);
+        if (!GV || !GV->isDeclaration())
+            continue;
+        // Uses that are left below still fail to link, rather than use a null pointer.
+        GV->setLinkage(GlobalValue::ExternalLinkage);
+        auto emit_lookup = [&](Instruction *before) JL_NOTSAFEPOINT -> Value * {
+            IRBuilder<> irbuilder(before);
+            Value *ptr = irbuilder.CreateCall(prepare_call_in(&M, jldlsym_func),
+                    { ConstantPointerNull::get(getPointerTy(M.getContext())), // f_lib
+                      irbuilder.CreateGlobalString(name),
+                      jl_emit_RTLD_DEFAULT_var(&M) });
+            return irbuilder.CreateAddrSpaceCast(ptr, GV->getType());
+        };
+        convertUsersOfConstantsToInstructions(GV);
+        // This leaves uses in the initializers of other globals, which cannot throw.
+        SmallSetVector<Instruction *, 4> users;
+        for (User *U : GV->users()) {
+            if (auto *I = dyn_cast<Instruction>(U))
+                users.insert(I);
+        }
+        for (Instruction *I : users) {
+            if (auto *phi = dyn_cast<PHINode>(I)) {
+                for (BasicBlock *BB : phi->blocks()) {
+                    if (phi->getIncomingValueForBlock(BB) == GV)
+                        phi->setIncomingValueForBlock(BB, emit_lookup(BB->getTerminator()));
+                }
+                continue;
+            }
+            // The operand of inline assembly may have to be a constant.
+            if (auto *call = dyn_cast<CallBase>(I); call && call->isInlineAsm())
+                continue;
+            I->replaceUsesOfWith(GV, emit_lookup(I));
+        }
+    }
 }
 
 // --- code generator for ccall itself ---
@@ -2461,6 +2514,8 @@ jl_cgval_t function_sig_t::emit_a_ccall(
                     llvmf = jl_Module->getOrInsertFunction(f_name, functype).getCallee();
                     if (!isa<Function>(llvmf) || cast<Function>(llvmf)->isIntrinsic() || cast<Function>(llvmf)->getFunctionType() != functype)
                         llvmf = NULL;
+                    else
+                        ctx.emission_context.llvmcall_externs.insert(f_name.str());
                 }
             }
             else if (f_name.starts_with("llvm.")) {
