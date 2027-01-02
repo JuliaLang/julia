@@ -1272,6 +1272,57 @@ static void JL_NORETURN jl_nonconst_function_name_error(jl_binding_t *b, jl_bind
               name, owner, owner_name);
 }
 
+// Print the name of `m` and of the modules that contain it, as in an `import` of it. Unlike
+// `jl_static_show`, this does not leave out `Main`.
+static void print_module_path(JL_STREAM *s, jl_module_t *m) JL_CANSAFEPOINT
+{
+    if (m->parent != m && m != jl_base_module && m != jl_core_module) {
+        print_module_path(s, m->parent);
+        jl_printf(s, ".");
+    }
+    jl_static_show_symbol(s, m->name);
+}
+
+static NOINLINE void print_constructor_admonition(jl_binding_t *b, jl_module_t *from, int is_implicit) JL_CANSAFEPOINT
+{
+    // People copy the code in the hints, so it must be valid also for an operator or a nested module
+    ios_t name, path, qualifier;
+    ios_mem(&name, 0);
+    ios_mem(&path, 0);
+    ios_mem(&qualifier, 0);
+    jl_static_show_symbol((JL_STREAM*)&name, b->globalref->name);
+    if (from) {
+        print_module_path((JL_STREAM*)&path, from);
+        // `using A.B` makes `B` available, but not `A`. `using A.B: T` makes neither available.
+        if (is_implicit)
+            jl_static_show_symbol((JL_STREAM*)&qualifier, from->name);
+        else
+            print_module_path((JL_STREAM*)&qualifier, from);
+    }
+    else {
+        ios_puts(jl_module_debug_name(from), &path);
+        ios_puts(jl_module_debug_name(from), &qualifier);
+    }
+    ios_putc('\0', &name);
+    ios_putc('\0', &path);
+    ios_putc('\0', &qualifier);
+    jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n",
+        jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod));
+    int line = jl_atomic_load_relaxed(&jl_lineno);
+    if (line > 0)
+        jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), line);
+    jl_printf(JL_STDERR, "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
+                         "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
+                         "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
+                         "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s`.\n",
+        jl_symbol_name(b->globalref->name), path.buf, name.buf,
+        name.buf, name.buf, qualifier.buf, name.buf,
+        path.buf, name.buf);
+    ios_close(&name);
+    ios_close(&path);
+    ios_close(&qualifier);
+}
+
 // Look at the given binding and decide whether to add a new method to an existing generic function
 // or ask for the creation of a new generic function (NULL return), checking various error conditions
 // along the way.
@@ -1327,18 +1378,7 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         }
         else if (!(jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION) &
                                               BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION)) {
-            jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n",
-                jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod));
-            int line = jl_atomic_load_relaxed(&jl_lineno);
-            if (line > 0)
-                jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), line);
-            jl_printf(JL_STDERR, "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
-                                 "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
-                                 "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
-                                 "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s`.\n",
-                jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
-                jl_symbol_name(b->globalref->name), jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
-                jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
+            print_constructor_admonition(b, from, jl_bkind_is_some_implicit(kind));
         }
     }
     return f;
