@@ -3189,6 +3189,18 @@ end
     x = [1, 2, 3]
     x[3], x[1:2]... = x
     @test x == [2, 3, 1]
+
+    x = [1, 2, 3]
+    (x[1], y...) = (7, x...)
+    @test y == (1, 2, 3)
+
+    x = [5, 6]
+    (x[1], y) = (1, x...)
+    @test y == 5
+
+    xs = [[1, 2]]
+    (a, b) = ((xs...)...,)
+    @test (a, b) == (1, 2)
 end
 
 @testset "escaping newlines inside strings" begin
@@ -3526,6 +3538,33 @@ end
     @test res == Foo44013(1, 2)
     @test x == 1
     @test f == 2
+
+    f = Foo44013(1, 2)
+    res = begin (; f::Any, x) = f end
+    @test res == Foo44013(1, 2)
+    @test x == 1
+    @test f == 2
+end
+
+@testset "assignment to a variable on the right hand side" begin
+    x = (1, 2)
+    res = begin (x::Any, y) = x end
+    @test res == (1, 2)
+    @test (x, y) == (1, 2)
+
+    x = ((1, 2), 3)
+    res = begin ((x, y), z) = x end
+    @test res == ((1, 2), 3)
+
+    x = (1, 2)
+    res = (x, y) = x
+    @test res == (1, 2)
+    @test (x, y) == (1, 2)
+
+    x = (1, 2)
+    y = (x, _...) = z = x
+    @test x == 1
+    @test y == z == (1, 2)
 end
 
 @testset "typed globals" begin
@@ -3789,6 +3828,12 @@ end)
         @test isa(exc, ErrorException)
         @test startswith(exc.msg, "syntax:")
     end
+end
+
+# Default value using a static parameter that only appears in the bounds of another one
+let f(x, v::V=[1], t=S) where {S, V<:Vector{S}} = (v, t)
+    @test f(0) == ([1], Int)
+    @test f(0, [0x1]) == ([0x1], UInt8)
 end
 
 # Test that bad lowering does not segfault (ref #50518)

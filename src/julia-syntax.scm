@@ -693,6 +693,8 @@
                       (sp     (filter-sparams (cons 'list passed) sparams))
                       (vals   (list-tail dfl n))
                       (absent (list-tail opt n)) ;; absent arguments
+                      ;; and the static parameters that their types may determine
+                      (absent (append absent (map car (filter-sparams (cons 'list absent) sparams))))
                       (body
                        (if (any vararg? (butlast vals))
                            ;; Forbid splat in all but the final default value
@@ -1668,7 +1670,9 @@
                (rhs  (caddr e)))
       (if (and (assignment? rhs) (not (eventually-call? (cadr rhs))))
           (loop (cons (cadr rhs) lhss) (caddr rhs))
-          (let* ((rr (if (symbol-like? rhs) rhs (make-ssavalue)))
+          (let* ((rr (if (and (symbol-like? rhs) (not (in-lhs? rhs lhss)))
+                         rhs
+                         (make-ssavalue)))
                  (lhss (reverse lhss))
                  (lhs0 (car lhss))
                  (lhss (cdr lhss))
@@ -1870,7 +1874,13 @@
                 ((vararg? R)
                  (let ((temp (make-ssavalue)))
                    `(block ,@(reverse stmts)
-                           ,(make-assignment temp (cadr R))
+                           ;; iterate R first if an assignment might affect it
+                           ,(make-assignment temp (if (or (vararg? (cadr R))
+                                                          (any (lambda (l)
+                                                                 (not (symbol-like? (if (vararg? l) (cadr l) l))))
+                                                               lhss0))
+                                                      `(tuple ,R)
+                                                      (cadr R)))
                            ,@(reverse after)
                            ,(wrap `(= (tuple ,@lhss) ,temp))
                            (unnecessary (tuple ,@(reverse elts) (... ,temp))))))
@@ -1934,10 +1944,27 @@
           (cons (cons (car e) (map arg-to-temp (cdr e)))
                 (reverse a))))))
 
+;; wrap variables that later arguments or keywords may assign to, so they are read first
+(define (protect-variable-args args para)
+  (define (has-effects? x)
+    (if (or (kwarg? x) (vararg? x))
+        (has-effects? (last x))
+        (not (effect-free? x))))
+  (define (protect x)
+    (cond ((symbol? x) `(block ,x))
+          ((or (kwarg? x) (vararg? x)) `(,@(butlast x) ,(protect (last x))))
+          (else x)))
+  (let loop ((args args))
+    (cond ((null? args) '())
+          ((any has-effects? (append (cdr args) para))
+           (cons (protect (car args)) (loop (cdr args))))
+          (else args))))
+
 (define (lower-kw-call f args)
   (let* ((para (if (has-parameters? args) (cdar args) '()))
-         (args (if (has-parameters? args) (cdr args) args)))
-    (let* ((parg-stmts (remove-argument-side-effects `(call ,f ,@args)))
+         (args (if (has-parameters? args) (cdr args) args))
+         (f-args (protect-variable-args (cons f args) para)))
+    (let* ((parg-stmts (remove-argument-side-effects `(call ,@f-args)))
            (call-ex    (car parg-stmts))
            (fexpr      (cadr call-ex))
            (cargs      (cddr call-ex)))
@@ -1945,9 +1972,9 @@
         ,.(cdr parg-stmts)
         ,(receive
           (kws pargs) (separate kwarg? cargs)
-          (lower-kw-call- fexpr (append! kws para) pargs))))))
+          (lower-kw-call- fexpr (append! kws para) pargs f))))))
 
-(define (lower-kw-call- fexpr kw pa)
+(define (lower-kw-call- fexpr kw pa (name fexpr))
   (define (kwcall-unless-empty f pa kw-container-test kw-container)
     `(if (call (top isempty) ,kw-container-test)
          (call ,f ,@pa)
@@ -1958,8 +1985,8 @@
     `(block
       ,@(if (eq? f fexpr) '() `((= ,f, fexpr)))
       (= ,kw-container ,(lower-named-tuple kw
-                                           (lambda (name) (string "keyword argument \"" name
-                                                                  "\" repeated in call to \"" (deparse fexpr) "\""))
+                                           (lambda (kwname) (string "keyword argument \"" kwname
+                                                                  "\" repeated in call to \"" (deparse name) "\""))
                                            "keyword argument"
                                            "keyword argument syntax"
                                            #t))
@@ -2478,7 +2505,16 @@
                      `(call ,@hvncat ,dims ,(tf is-row-first) ,@aflat))
                     `(call ,@hvncat ,(tuplize shape) ,(tf is-row-first) ,@aflat))))))))
 
-(define (maybe-ssavalue lhss x in-lhs?)
+;; does assigning to any of `lhss` set the variable `x`
+(define (in-lhs? x lhss)
+  (any (lambda (l)
+         (cond ((atom? l) (eq? l x))
+               ((memq (car l) '(|...| |::|)) (in-lhs? x (list (cadr l))))
+               ((memq (car l) '(tuple parameters)) (in-lhs? x (cdr l)))
+               (else #f)))
+       lhss))
+
+(define (maybe-ssavalue lhss x)
   (cond ((or (and (not (in-lhs? x lhss)) (symbol? x))
              (ssavalue? x))
           x)
@@ -2491,7 +2527,7 @@
   (if (not (length= lhs 1))
       (error (string "invalid assignment location \"" (deparse `(tuple ,lhs)) "\"")))
   (let* ((lhss (cdar lhs))
-         (xx   (maybe-ssavalue lhss x memq))
+         (xx   (maybe-ssavalue lhss x))
          (ini  (if (eq? x xx) '() (list (sink-assignment xx (expand-forms x))))))
     `(block
        ,@ini
@@ -2581,17 +2617,7 @@
        (tuple-to-assignments lhss x wrap))
       ;; (a, b, ...) = other
       (begin
-        ;; like memq, but if lhs is (... sym), check against sym instead
-        (define (in-lhs? x lhss)
-          (if (null? lhss)
-              #f
-              (let ((l (car lhss)))
-                (cond ((and (pair? l) (eq? (car l) '|...|))
-                       (eq? (cadr l) x))
-                      ((eq? l x) #t)
-                      (else (in-lhs? x (cdr lhss)))))))
-        ;; in-lhs? also checks for invalid syntax, so always call it first
-        (let* ((xx  (maybe-ssavalue lhss x in-lhs?))
+        (let* ((xx  (maybe-ssavalue lhss x))
                (ini (if (eq? x xx) '() (list (sink-assignment xx (expand-forms x)))))
                (n   (length lhss))
                (st  (gensy))

@@ -126,6 +126,29 @@ let
 end
 """) == 1:8
 
+@test jl_eval(test_mod, """
+let
+    n = 0
+    next() = (n += 1)
+    g(args...; kws...) = (args, values(kws))
+    xs = (1, 2)
+    (g(n, next(), n; a = 1),
+     g(n; a = next(), b = n),
+     g(a = n, next(); b = n),
+     g(xs..., (xs = (3, 4); 0); a = 1))
+end
+""") == (((0, 1, 1), (a=1,)), ((1,), (a=2, b=2)), ((3,), (a=2, b=3)), ((1, 2, 0), (a=1,)))
+
+# So is the function
+@test jl_eval(test_mod, """
+let
+    old(x; k) = :old
+    new(x; k) = :new
+    f = old
+    f((f = new; 0); k = 1)
+end
+""") === :old
+
 # literal_pow
 @test JuliaLowering.include_string(test_mod, """
 2^4
@@ -470,6 +493,14 @@ end
         f_optarg_complex_spbounds_rett(Complex(1)), f_optarg_complex_spbounds_rett(Complex(2))
     end
     """) == (Complex(1), Complex(2))
+
+    # defaults using a static param that only appears in another's bounds
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        f_optarg_sp_in_bounds(x, v::V=[1], t=S) where {S, V<:Vector{S}} = (v, t)
+        f_optarg_sp_in_bounds(0), f_optarg_sp_in_bounds(0, [0x1])
+    end
+    """) == (([1], Int), ([0x1], UInt8))
 
     # flisp will evaluate the sparam bound multiple times
     let res = JuliaLowering.include_string(test_mod, """

@@ -258,6 +258,20 @@ end
     end
     """) == ((1, 2), 1, 2, 1, 2)
 
+    # a target may be the variable on the right hand side
+    @test JuliaLowering.include_string(test_mod, """
+    let x = (1, 2)
+        z = (x, y) = x
+        (x, y, z)
+    end
+    """) == (1, 2, (1, 2))
+    @test JuliaLowering.include_string(test_mod, """
+    let x = (a = 1, x = 2)
+        z = (; a, x) = w = x
+        (a, x, w, z)
+    end
+    """) == (1, 2, (a = 1, x = 2), (a = 1, x = 2))
+
     # underscores may be assigned anywhere in a chain, but read never
     @test JuliaLowering.include_string(test_mod, "let; a = _ = 3; a; end") === 3
     @test JuliaLowering.include_string(test_mod, "let; _ = a = 3; a; end") === 3

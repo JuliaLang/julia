@@ -338,6 +338,17 @@ end
             (d = get_next(), f = get_next())...) ==
                 ((1, 3, 5, 6, 7),
                  (a = 2, b = 4, c = 8, d = 9, f = 10))
+    # a variable is read before later arguments and keywords change it
+    counter = 0
+    @test f(counter, get_next(), counter; a=1) == ((0, 1, 1), (a = 1,))
+    @test f(counter; a=get_next(), b=counter) == ((1,), (a = 2, b = 2))
+    @test f(a=counter, get_next(); b=counter) == ((3,), (a = 2, b = 3))
+    xs = (1, 2)
+    @test f(xs..., (xs = (3, 4); 0); a=1) == ((1, 2, 0), (a = 1,))
+    # and so is the function
+    let g = f
+        @test g((g = nothing; 0); a=1) == ((0,), (a = 1,))
+    end
 end
 
 @testset "required keyword arguments" begin

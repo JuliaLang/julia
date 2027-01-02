@@ -513,34 +513,34 @@ f(x; a=1) do y
     y + 2
 end
 #---------------------
-1   (call core.svec)
+1   TestMod.f
 2   (call core.svec)
 3   (call core.svec)
-4   (call core.eval_closure_type TestMod :#5#6 %₁ %₂ %₃)
-5   latestworld
-6   TestMod.#5#6
-7   (new %₆)
-8   TestMod.#5#6
-9   (call core.svec %₈ core.Any)
-10  (call core.svec)
-11  SourceLocation:1
-12  (call core.svec %₉ %₁₀ %₁₁)
-13  (call core.define_method TestMod core.nothing %₁₂
+4   (call core.svec)
+5   (call core.eval_closure_type TestMod :#5#6 %₂ %₃ %₄)
+6   latestworld
+7   TestMod.#5#6
+8   (new %₇)
+9   TestMod.#5#6
+10  (call core.svec %₉ core.Any)
+11  (call core.svec)
+12  SourceLocation:1
+13  (call core.svec %₁₀ %₁₁ %₁₂)
+14  (call core.define_method TestMod core.nothing %₁₃
     --- code_info
     slots: [slot₁/#self#(!read) slot₂/y]
     1   TestMod.+
     2   (call %₁ slot₂/y 2)
     3   (return %₂)
-14  latestworld
-15  (= slot₁/#-># %₇)
-16  slot₁/#->#
-17  (call core.tuple :a)
-18  (call core.apply_type core.NamedTuple %₁₇)
-19  (call core.tuple 1)
-20  (call %₁₈ %₁₉)
-21  TestMod.f
+15  latestworld
+16  (= slot₁/#-># %₈)
+17  slot₁/#->#
+18  (call core.tuple :a)
+19  (call core.apply_type core.NamedTuple %₁₈)
+20  (call core.tuple 1)
+21  (call %₁₉ %₂₀)
 22  TestMod.x
-23  (call core.kwcall %₂₀ %₂₁ %₁₆ %₂₂)
+23  (call core.kwcall %₂₁ %₁ %₁₇ %₂₂)
 24  (return %₂₃)
 
 ########################################

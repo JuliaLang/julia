@@ -27,6 +27,17 @@ function is_same_identifier_like(ex::SyntaxTree, name::AbstractString)
     return head(ex) == :identifier && syntax_name(ex) == name
 end
 
+# Return true if assigning to `lhs`, or to any target in the chain `lhs = ... = rhs`,
+# sets the variable `id`
+function assigns_identifier(lhs::SyntaxTree, id::SyntaxTree)
+    k = head(lhs)
+    k === :(=) ? assigns_identifier(lhs[1], id) ||
+            (head(lhs[2]) === :(=) && assigns_identifier(lhs[2], id)) :
+        k in (:tuple, :parameters) ? any(l -> assigns_identifier(l, id), children(lhs)) :
+        k in (:..., :(::)) ? assigns_identifier(lhs[1], id) :
+        is_same_identifier_like(lhs, id)
+end
+
 # Hack.  Scopes aren't resolved, so only use this where a false positive is
 # still a correct answer.
 function contains_identifier(ex::SyntaxTree, idents::AbstractVector{<:SyntaxTree})
@@ -198,12 +209,16 @@ function tuple_to_assignments(ctx, ex, is_const)
             # Example rhs which need a temporary
             # * `f()` - arbitrary side effects to any binding
             # * `z`   - might throw UndefVarError
-            tmp = emit_assign_tmp(stmts, ctx, r)
+            # * `xs...` - nested splat, which can only appear in a tuple or call
+            tmp = emit_assign_tmp(stmts, ctx,
+                head(r) == :... ? @ast(ctx, rh, [:tuple rh]) : r)
             rh = head(rh) == :... ? @ast(ctx, rh, [:... tmp]) : tmp
         end
         push!(rhs_tmps, rh)
     end
 
+    # Assignments go after `stmts`, which iterates any splat that they can affect
+    assigns = SyntaxList()
     il = 0
     ir = 0
     while il < n_lhs
@@ -238,12 +253,16 @@ function tuple_to_assignments(ctx, ex, is_const)
                 # (x, ys...) = (a,b,c)
                 # (x, ys...) = (a,bs...)
                 # (ys...)    = ()
-                push!(stmts, wrap(@ast ctx ex [:(=) lh[1] middle]))
+                push!(assigns, wrap(@ast ctx ex [:(=) lh[1] middle]))
             else
                 # (x, ys..., z) = (a, b, c, d)
                 # (x, ys..., z) = (a, bs...)
                 # (xs..., y)    = (a, bs...)
-                push!(stmts, wrap(@ast ctx ex [:(=) [:tuple lhs[il:jl]...] middle]))
+                push!(assigns, wrap(@ast ctx ex [:(=) [:tuple lhs[il:jl]...] middle]))
+            end
+            if any(rh -> head(rh) == :..., rhs_tmps[ir:jr])
+                splice!(rhs_tmps, ir:jr, [@ast ctx rhs [:... middle]])
+                jr = ir
             end
             # Continue with the remainder of the list of non-splat terms
             il = jl
@@ -251,16 +270,21 @@ function tuple_to_assignments(ctx, ex, is_const)
         else
             rh = rhs_tmps[ir]
             if head(rh) == :...
-                push!(stmts, wrap(@ast ctx ex [:(=) [:tuple lhs[il:end]...] rh[1]]))
+                if !all(l -> is_identifier_like(head(l) == :... ? l[1] : l), children(lhs))
+                    tmp = emit_assign_tmp(stmts, ctx, @ast(ctx, rh, [:tuple rh]))
+                    rh = rhs_tmps[ir] = @ast(ctx, rh, [:... tmp])
+                end
+                push!(assigns, wrap(@ast ctx ex [:(=) [:tuple lhs[il:end]...] rh[1]]))
                 break
             else
-                push!(stmts, wrap(@ast ctx ex [:(=) lh rh]))
+                push!(assigns, wrap(@ast ctx ex [:(=) lh rh]))
             end
         end
     end
 
     @ast ctx ex [:block
         stmts...
+        assigns...
         [:removable [:tuple rhs_tmps...]]
     ]
 end
@@ -486,9 +510,7 @@ function expand_tuple_destruct(ctx, ex, is_const)
 
     stmts = SyntaxList()
     rhs1 = if is_ssa(ctx, rhs) ||
-            (is_identifier_like(rhs) &&
-             !any(is_same_identifier_like(head(l) == :... ? l[1] : l, rhs)
-                  for l in children(lhs)))
+            (is_identifier_like(rhs) && !assigns_identifier(lhs, rhs))
         rhs
     else
         emit_assign_tmp(stmts, ctx, expand_forms_2(ctx, rhs))
@@ -631,14 +653,14 @@ end
 
 #-------------------------------------------------------------------------------
 # Expansion of array indexing
-function _arg_to_temp(ctx, stmts, ex)
+function _arg_to_temp(ctx, stmts, ex, copy_vars=false)
     k = head(ex)
-    if is_effect_free(ex)
+    if is_effect_free(ex) && !(copy_vars && is_identifier_like(ex))
         ex
     elseif k == :...
-        @ast ctx ex [k _arg_to_temp(ctx, stmts, ex[1])]
+        @ast ctx ex [k _arg_to_temp(ctx, stmts, ex[1], copy_vars)]
     elseif k == :kw
-        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2])]
+        @ast ctx ex [k ex[1] _arg_to_temp(ctx, stmts, ex[2], copy_vars)]
     elseif k === :parameters
         ex
     else
@@ -1375,7 +1397,7 @@ function expand_assignment(ctx, ex, is_const=false)
         rhs_end = rhs; while head(rhs_end) === :(=)
             rhs_end = rhs_end[2]
         end
-        if !is_identifier_like(rhs_end)
+        if !is_identifier_like(rhs_end) || assigns_identifier(ex, rhs_end)
             rr = ssavar(ctx, rhs_end, "rhs")
             assign_rr = @ast ctx rhs_end [:(=) rr rhs_end]
         else
@@ -1762,11 +1784,18 @@ end
 #-------------------------------------------------------------------------------
 # Call expansion
 
+_arg_has_effects(ex) = head(ex) in (:kw, :..., :parameters) ?
+    any(_arg_has_effects, children(ex)) : !is_effect_free(ex)
+
 function expand_kw_call(ctx, st)
     stmts = Syntax[]
-    st = remove_argument_side_effects(ctx, stmts, st)
-    args = copy(st[2:end])
-    func = setmeta(st[1], :is_called, true)
+    last_effect = something(findlast(_arg_has_effects, children(st)), 0)
+    args = SyntaxList()
+    for (i, arg) in enumerate(children(st))
+        # Read a variable now if a later argument or keyword may assign to it.
+        push!(args, _arg_to_temp(ctx, stmts, arg, i < last_effect))
+    end
+    func = setmeta(popfirst!(args), :is_called, true)
     kws = remove_kw_args!(ctx, args)
     @ast ctx st [:block
         stmts...
@@ -2660,15 +2689,11 @@ function optional_positional_defs(ctx, src, mtable, sparams, argl, body, rett)
     opt_names = mapindex(opt_decls, 1)
     opt_defaults = mapindex(opt, 2)
 
-    # the final optarg (index into `opt`) that might reference `sp` in its type
+    # the final optarg (index into `opt`) that might reference `sp` in its type,
+    # or in the bounds of another static param in its type
     sp_known_by = zeros(Int, length(sparams))
-    for sp_i in eachindex(sparams)
-        for (i, arg) in Iterators.reverse(enumerate(opt_decls))
-            if contains_identifier(arg[2], sparams[sp_i][1])
-                sp_known_by[sp_i] = i
-                break
-            end
-        end
+    for (i, arg) in enumerate(opt_decls)
+        sp_known_by[select_used_typevars(SyntaxList(arg[2]), sparams)] .= i
     end
     # `deps[i] = j` is the largest `j<i` such that `opt_decls[j]` may affect the
     # value of `opt_defaults[i]`
