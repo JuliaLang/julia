@@ -1566,6 +1566,18 @@ end"""
 @test repr(Expr(:quote, QuoteNode(Expr(:$, :x)))) == ":(\$(Expr(:quote, :(\$(QuoteNode(:(\$(Expr(:\$, :x)))))))))"
 @test repr(Expr(:quote, Expr(:quote, Expr(:foo)))) == ":(\$(Expr(:quote, :(\$(Expr(:quote, :(\$(Expr(:foo)))))))))"
 
+# LineNumberNode as a value in an expression (#57876)
+for line in (LineNumberNode(1, :file), LineNumberNode(2, Symbol("REPL[1]")), LineNumberNode(3)),
+    ex in (QuoteNode(line), Expr(:quote, line), Expr(:inert, line), Expr(:foo, line, 1))
+
+    for ex in (ex, Expr(:call, :f, ex), QuoteNode(ex), Expr(:quote, ex))
+        @test eval(Meta.parse(repr(ex))) == ex
+    end
+end
+@test repr(QuoteNode(LineNumberNode(1, :file))) == ":(\$(QuoteNode(LineNumberNode(1, :file))))"
+@test repr(Expr(:quote, LineNumberNode(1, :file))) == ":(\$(Expr(:quote, LineNumberNode(1, :file))))"
+@test string(Expr(:call, :f, QuoteNode(LineNumberNode(1, :file)))) == "f(\$(QuoteNode(LineNumberNode(1, :file))))"
+
 # unquoting
 @test_repr "\$y"
 @test_repr "\$\$y"

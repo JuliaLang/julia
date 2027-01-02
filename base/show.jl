@@ -2067,10 +2067,15 @@ function show_unquoted(io::IO, ex::QuoteNode, indent::Int, _prec::Int)
         # QuoteNode does not allows for interpolation, so if ex.value is an
         # Expr it should be shown with quote_level equal to zero.
         # Calling show(io, ex.value) like this implicitly enforce that.
-        show(io, ex.value)
+        show_interpolated_arg(io, ex.value)
         print(io, "))")
     end
 end
+
+# Show an argument of the calls in `$(QuoteNode(x))` and `$(Expr(head, x...))`, which has to
+# evaluate to `x`. `show` prints a LineNumberNode as a comment, so call its constructor.
+show_interpolated_arg(io::IO, @nospecialize(x)) = show(io, x)
+show_interpolated_arg(io::IO, x::LineNumberNode) = show_default(io, x)
 
 function show_quoted_sym(io::IO, sym::Symbol)
     if sym in quoted_syms
@@ -2187,7 +2192,7 @@ function show_unquoted_expr_fallback(io::IO, ex::Expr)
     show(io, ex.head)
     for arg in ex.args
         print(io, ", ")
-        show(io, arg)
+        show_interpolated_arg(io, arg)
     end
     print(io, "))")
 end
