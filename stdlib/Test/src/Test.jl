@@ -2562,7 +2562,9 @@ macro inferred(allow, ex)
     _inferred(ex, __module__, allow)
 end
 function _inferred(ex, mod, allow = :(Union{}))
+    assignments = Any[]
     if Meta.isexpr(ex, :ref)
+        ex, assignments = Base.extract_ref_begin_end(mod, ex)
         ex = Expr(:call, :getindex, ex.args...)
     end
     Meta.isexpr(ex, :call)|| error("@inferred requires a call expression")
@@ -2576,6 +2578,7 @@ function _inferred(ex, mod, allow = :(Union{}))
         quote
             let allow = $(esc(allow))
                 allow isa Type || throw(ArgumentError("@inferred requires a type as second argument"))
+                $(map(esc, assignments)...)
                 $(if any(@nospecialize(a)->(Meta.isexpr(a, :kw) || Meta.isexpr(a, :parameters)), ex.args)
                     # Has keywords
                     # Create the call expression with escaped user expressions
