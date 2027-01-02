@@ -713,6 +713,24 @@ function replace_beginend(ctx, ex, arr, n, splats, is_last)
     end
 end
 
+# Emit a temporary for `ex`, which the expansion of `begin` and `end` in the
+# indices `idxs` refers to.  Closures can't capture an SSA value, so use a local if
+# there may be a `begin` or `end` in one.  (Not every match below is in a closure,
+# e.g. the iterator of a generator is not, but that only costs a slot.)
+function emit_ref_tmp(sctx::StatementListCtx, ex, idxs)
+    is_captured = any(idxs) do idx
+        contains_unquoted(idx) do e
+            head(e) in (:function, :->, :generator) &&
+                contains_identifier(e, "begin", "end")
+        end
+    end
+    is_captured || return emit_assign_tmp(sctx, ex)
+    tmp = newsym(sctx, ex, "")
+    emit(sctx, @ast sctx ex [:local tmp])
+    emit(sctx, @ast sctx ex [:(=) tmp ex])
+    return tmp
+end
+
 # Go through indices and replace the `begin` or `end` symbol
 # `arr` - array being indexed
 # `idxs` - list of indices
@@ -727,7 +745,7 @@ function process_indices(sctx::StatementListCtx, arr, idxs)
         val = replace_beginend(sctx, is_splat ? idx0[1] : idx0,
                                arr, n, splats, n == length(idxs))
         idx = head(val) === :kw || !has_splats || is_simple_atom(sctx, val) ?
-            val : emit_assign_tmp(sctx, val)
+            val : emit_ref_tmp(sctx, val, idxs[n+1:end])
         if is_splat
             push!(splats, idx)
         end
@@ -738,7 +756,7 @@ end
 
 # Expand things like `f()[i,end]`, add to `sctx.stmts` (temporaries for
 # computing indices) and return
-# * `arr` -  The array (may be a temporary ssa value)
+# * `arr` -  The array (may be a temporary ssa value or local)
 # * `idxs` - List of indices
 function expand_ref_components(sctx::StatementListCtx, ex)
     check_no_parameters(ex, "unexpected semicolon in array expression")
@@ -747,7 +765,7 @@ function expand_ref_components(sctx::StatementListCtx, ex)
     arr = ex[1]
     idxs = ex[2:end]
     if any(contains_identifier(e, "begin", "end") for e in idxs)
-        arr = emit_assign_tmp(sctx, arr)
+        arr = emit_ref_tmp(sctx, arr, idxs)
     end
     new_idxs = process_indices(sctx, arr, idxs)
     return (arr, new_idxs)

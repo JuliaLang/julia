@@ -152,6 +152,46 @@ let
 end
 """) == (3, 7, 2, 5)
 
+# begin/end in closures within the index (JuliaLang/julia#48718)
+@test JuliaLowering.include_string(test_mod, """
+[1,2,3,4][(() -> end)()]
+""") === 4
+@test JuliaLowering.include_string(test_mod, """
+let x = [4,3,2,1]
+    (x[[end-i for i in 0:1]], x[map(i -> begin+i, 0:1)], x[(f() = end; f())],
+     x[(() -> [7,8][(() -> end)()] + end - 8)()])
+end
+""") == ([1,2], [4,3], 1, 1)
+@test JuliaLowering.include_string(test_mod, """
+let x = reshape(1:8, 2, 2, 2), inds = (1,2)
+    (x[(() -> end)(), (() -> begin)(), 2], x[inds..., (() -> end)()],
+     x[identity((1,))..., (() -> (begin, end))()...])
+end
+""") == (6, 7, 5)
+@test JuliaLowering.include_string(test_mod, """
+let x = [1,2,3,4]
+    x[(() -> end)()] = 10
+    x[(() -> begin)()] += 10
+    x[[end-i for i in 1:2]] .= 20
+    x[map(i -> end-i, 1:1)] .+= 1
+    x
+end
+""") == [11, 20, 21, 10]
+# Each evaluation has its own array, which is captured without a box
+JuliaLowering.include_string(test_mod, """
+function f_end_closures(xs)
+    fs = []
+    for x in xs
+        x[(push!(fs, () -> end); begin)]
+    end
+    fs
+end
+""")
+let fs = test_mod.f_end_closures([[1], [1,2], [1,2,3]])
+    @test [f() for f in fs] == [1, 2, 3]
+    @test all(f -> only(fieldtypes(typeof(f))) === Vector{Int}, fs)
+end
+
 # begin/end not replaced in some cases
 JuliaLowering.include_string(test_mod, "f(args...;kws...) = 2")
 @test JuliaLowering.include_string(test_mod, """
