@@ -1192,6 +1192,27 @@ import LibGit2
     end
 end
 
+@testset "method show: Compiler, JuliaSyntax and JuliaLowering" begin
+    # Their recorded paths lead to the data directory of the build tree (#52656)
+    share = joinpath(abspath(Sys.BINDIR, Base.DATAROOTDIR, "julia"), "")
+    for (f, dir) in ((Base.Compiler.typeinf_type, joinpath("Compiler", "src")),
+                     (Base.Compiler.construct_ssa!, joinpath("Compiler", "src", "ssair")),
+                     (Base.JuliaSyntax.show_diagnostics, joinpath("JuliaSyntax", "src")),
+                     (Base.JuliaLowering.eval_import, joinpath("JuliaLowering", "src")))
+        m = first(methods(f))
+        file = Base.fixup_stdlib_path(string(m.file))
+        @test startswith(file, joinpath(share, dir, ""))
+        @test isfile(file)
+        @test first(functionloc(m)) == file
+        frame = StackTraces.StackFrame(m.name, m.file, Int(m.line))
+        @test occursin(contractuser(file), sprint(Base.show_backtrace, [frame]))
+    end
+    # paths of other code stay as they are
+    for file in ("array.jl", joinpath("..", "julia", "JuliaSyntax", "src", "utils.jl"), "REPL[1]", "")
+        @test Base.fixup_stdlib_path(file) == file
+    end
+end
+
 @testset "method show: functionloc" begin
     m = which(MethodShowMod.g, ())
     @test functionloc(MethodShowMod.g) == functionloc(m) == (@__FILE__, m.line)
