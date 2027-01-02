@@ -13,12 +13,14 @@
 
 #include <llvm/ADT/Statistic.h>
 #include <llvm/ADT/BitVector.h>
-#include <llvm/ADT/SparseBitVector.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/MapVector.h>
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallSet.h>
+#include <llvm/Support/MathExtras.h>
+#include <cstring>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/DomTreeUpdater.h>
 #include <llvm/Analysis/InstSimplifyFolder.h>
@@ -120,27 +122,21 @@ using namespace llvm;
               actually live-out and make the appropriate additions to the live
               set.
 
-       Lastly, we also explicitly compute, for each value, the list of values
-       that are simultaneously live at some safepoint. This is known as an
-       "interference graph" and is the input to the next step.
+       We also track the union of all live sets (`EverLive`) so root coloring
+       only considers values actually live at some safepoint.
 
     4. GC Root coloring
 
       Two values which are not simultaneously live at a safepoint can share the
       same slot. This is an important optimization, because otherwise long
       functions would have exceptionally large GC slots, reducing performance
-      and bloating the size of the stack. Assigning values to these slots is
-      equivalent to doing graph coloring on the interference graph - the graph
-      where nodes are values and two values have an edge if they are
-      simultaneously live at a safepoint - which we computed in the previous
-      step. Now graph coloring in general is a hard problem. However, for SSA
-      form programs, (and most programs in general, by virtue of their
-      structure), the resulting interference graphs are chordal and can be
-      colored optimally in linear time by performing greedy coloring in a
-      perfect elimination order. Now, our interference graphs are likely not
-      entirely chordal due to some non-SSA corner cases. However, using the same
-      algorithm should still give a very good coloring while having sufficiently
-      low runtime.
+      and bloating the size of the stack. Rather than materializing an explicit
+      O(N^2) interference graph, we compute post-refinement safepoint liveness
+      across basic blocks and greedily assign colors during a pre-order walk of
+      the dominator tree. Because every tracked value is an SSA definition, its
+      live range is a connected subtree of the dominator tree, so pre-order
+      coloring is optimal on the SSA safepoint-liveness interference graph while
+      staying strictly sound on all CFGs.
 
     5. JLCall frame optimizations
 
@@ -238,18 +234,348 @@ using namespace llvm;
       simply sink the alloca into the GCFrame.
 */
 
-// 4096 bits == 64 words (64 bit words). Larger bit numbers are faster and doing something
-// substantially smaller here doesn't actually save much memory because of malloc overhead.
-// Too large is bad also though - 4096 was found to be a reasonable middle ground.
-using LargeSparseBitVector = SparseBitVector<4096>;
+// Flat sorted-chunk sparse bitvector. Storing chunks contiguously avoids
+// per-node heap allocations (unlike llvm::SparseBitVector's std::list), reuses
+// capacity across clear()/assignment, and supports zero-allocation set diffs.
+class GCBitVector {
+public:
+    static constexpr unsigned WordsPerChunk = 16; // 1024 bits (128-byte bitmask) per chunk
+    static constexpr unsigned BitsPerChunk = WordsPerChunk * 64;
+
+    struct Chunk {
+        unsigned Index;
+        uint64_t Bits[WordsPerChunk];
+    };
+
+private:
+    SmallVector<Chunk, 0> Chunks;
+
+    size_t findLowerBound(unsigned ChunkIdx) const {
+        size_t Lo = 0, Hi = Chunks.size();
+        while (Lo < Hi) {
+            size_t Mid = Lo + (Hi - Lo) / 2;
+            if (Chunks[Mid].Index < ChunkIdx)
+                Lo = Mid + 1;
+            else
+                Hi = Mid;
+        }
+        return Lo;
+    }
+
+    static bool isZeroChunk(const Chunk &C) {
+        uint64_t Acc = 0;
+        for (unsigned w = 0; w < WordsPerChunk; ++w)
+            Acc |= C.Bits[w];
+        return Acc == 0;
+    }
+
+    static void appendWordBits(unsigned WordBase, uint64_t W, SmallVectorImpl<int> &Out) {
+        while (W) {
+            Out.push_back((int)(WordBase + llvm::countr_zero(W)));
+            W &= W - 1;
+        }
+    }
+
+    static void appendChunkBits(const Chunk &C, SmallVectorImpl<int> &Out) {
+        unsigned Base = C.Index * BitsPerChunk;
+        for (unsigned w = 0; w < WordsPerChunk; ++w)
+            appendWordBits(Base + w * 64, C.Bits[w], Out);
+    }
+
+public:
+    class iterator {
+        const Chunk *Cur;
+        const Chunk *End;
+        unsigned Word;
+        uint64_t CurBits;
+
+        void advance() {
+            while (Cur != End) {
+                while (Word < WordsPerChunk) {
+                    CurBits = Cur->Bits[Word];
+                    if (CurBits != 0)
+                        return;
+                    ++Word;
+                }
+                ++Cur;
+                Word = 0;
+            }
+            CurBits = 0;
+        }
+
+    public:
+        iterator(const Chunk *C, const Chunk *E) : Cur(C), End(E), Word(0), CurBits(0) {
+            advance();
+        }
+        int operator*() const {
+            return (int)(Cur->Index * BitsPerChunk + Word * 64 + llvm::countr_zero(CurBits));
+        }
+        iterator &operator++() {
+            CurBits &= CurBits - 1;
+            if (CurBits == 0) {
+                ++Word;
+                advance();
+            }
+            return *this;
+        }
+        bool operator!=(const iterator &RHS) const {
+            return Cur != RHS.Cur || Word != RHS.Word || CurBits != RHS.CurBits;
+        }
+        bool operator==(const iterator &RHS) const { return !(*this != RHS); }
+    };
+
+    iterator begin() const { return iterator(Chunks.begin(), Chunks.end()); }
+    iterator end() const { return iterator(Chunks.end(), Chunks.end()); }
+
+    bool empty() const { return Chunks.empty(); }
+    size_t numChunks() const { return Chunks.size(); }
+    void clear() { Chunks.clear(); }
+
+    bool test(unsigned Bit) const {
+        unsigned ChunkIdx = Bit / BitsPerChunk;
+        size_t Pos = findLowerBound(ChunkIdx);
+        if (Pos == Chunks.size() || Chunks[Pos].Index != ChunkIdx)
+            return false;
+        unsigned Local = Bit % BitsPerChunk;
+        return (Chunks[Pos].Bits[Local / 64] & (uint64_t(1) << (Local % 64))) != 0;
+    }
+
+    void set(unsigned Bit) {
+        unsigned ChunkIdx = Bit / BitsPerChunk;
+        size_t Pos = findLowerBound(ChunkIdx);
+        if (Pos == Chunks.size() || Chunks[Pos].Index != ChunkIdx) {
+            Chunk C{};
+            C.Index = ChunkIdx;
+            Chunks.insert(Chunks.begin() + Pos, C);
+        }
+        unsigned Local = Bit % BitsPerChunk;
+        Chunks[Pos].Bits[Local / 64] |= uint64_t(1) << (Local % 64);
+    }
+
+    void reset(unsigned Bit) {
+        unsigned ChunkIdx = Bit / BitsPerChunk;
+        size_t Pos = findLowerBound(ChunkIdx);
+        if (Pos == Chunks.size() || Chunks[Pos].Index != ChunkIdx)
+            return;
+        unsigned Local = Bit % BitsPerChunk;
+        unsigned Word = Local / 64;
+        Chunks[Pos].Bits[Word] &= ~(uint64_t(1) << (Local % 64));
+        if (Chunks[Pos].Bits[Word] == 0 && isZeroChunk(Chunks[Pos]))
+            Chunks.erase(Chunks.begin() + Pos);
+    }
+
+    bool operator==(const GCBitVector &RHS) const {
+        if (Chunks.size() != RHS.Chunks.size())
+            return false;
+        for (size_t i = 0; i < Chunks.size(); ++i) {
+            if (Chunks[i].Index != RHS.Chunks[i].Index)
+                return false;
+            if (std::memcmp(Chunks[i].Bits, RHS.Chunks[i].Bits, sizeof(Chunks[i].Bits)) != 0)
+                return false;
+        }
+        return true;
+    }
+
+    bool operator!=(const GCBitVector &RHS) const { return !(*this == RHS); }
+
+    void operator|=(const GCBitVector &RHS) {
+        if (this == &RHS || RHS.Chunks.empty())
+            return;
+        if (Chunks.empty()) {
+            Chunks = RHS.Chunks;
+            return;
+        }
+        size_t i = 0, j = 0, Extra = 0;
+        while (i < Chunks.size() && j < RHS.Chunks.size()) {
+            if (Chunks[i].Index < RHS.Chunks[j].Index) {
+                ++i;
+            } else if (Chunks[i].Index == RHS.Chunks[j].Index) {
+                for (unsigned w = 0; w < WordsPerChunk; ++w)
+                    Chunks[i].Bits[w] |= RHS.Chunks[j].Bits[w];
+                ++i;
+                ++j;
+            } else {
+                ++Extra;
+                ++j;
+            }
+        }
+        Extra += RHS.Chunks.size() - j;
+        if (Extra == 0)
+            return;
+        size_t OldN = Chunks.size();
+        size_t M = RHS.Chunks.size();
+        Chunks.resize_for_overwrite(OldN + Extra);
+        size_t out = OldN + Extra;
+        i = OldN;
+        j = M;
+        while (i > 0 && j > 0) {
+            if (out == i)
+                return;
+            if (Chunks[i - 1].Index > RHS.Chunks[j - 1].Index) {
+                Chunks[--out] = Chunks[--i];
+            } else if (Chunks[i - 1].Index == RHS.Chunks[j - 1].Index) {
+                Chunks[--out] = Chunks[--i];
+                --j;
+            } else {
+                Chunks[--out] = RHS.Chunks[--j];
+            }
+        }
+        while (j > 0)
+            Chunks[--out] = RHS.Chunks[--j];
+    }
+
+    void operator&=(const GCBitVector &RHS) {
+        if (this == &RHS)
+            return;
+        size_t i = 0, j = 0, out = 0;
+        while (i < Chunks.size() && j < RHS.Chunks.size()) {
+            if (Chunks[i].Index < RHS.Chunks[j].Index) {
+                ++i;
+            } else if (Chunks[i].Index > RHS.Chunks[j].Index) {
+                ++j;
+            } else {
+                uint64_t Acc = 0;
+                for (unsigned w = 0; w < WordsPerChunk; ++w) {
+                    uint64_t V = Chunks[i].Bits[w] & RHS.Chunks[j].Bits[w];
+                    Chunks[out].Bits[w] = V;
+                    Acc |= V;
+                }
+                if (Acc != 0) {
+                    Chunks[out].Index = Chunks[i].Index;
+                    ++out;
+                }
+                ++i;
+                ++j;
+            }
+        }
+        Chunks.truncate(out);
+    }
+
+    void intersectWithComplement(const GCBitVector &RHS) {
+        if (this == &RHS) {
+            Chunks.clear();
+            return;
+        }
+        size_t i = 0, j = 0, out = 0;
+        while (i < Chunks.size() && j < RHS.Chunks.size()) {
+            if (Chunks[i].Index < RHS.Chunks[j].Index) {
+                if (out != i)
+                    Chunks[out] = Chunks[i];
+                ++out;
+                ++i;
+            } else if (Chunks[i].Index > RHS.Chunks[j].Index) {
+                ++j;
+            } else {
+                uint64_t Acc = 0;
+                for (unsigned w = 0; w < WordsPerChunk; ++w) {
+                    uint64_t V = Chunks[i].Bits[w] & ~RHS.Chunks[j].Bits[w];
+                    Chunks[out].Bits[w] = V;
+                    Acc |= V;
+                }
+                if (Acc != 0) {
+                    Chunks[out].Index = Chunks[i].Index;
+                    ++out;
+                }
+                ++i;
+                ++j;
+            }
+        }
+        while (i < Chunks.size()) {
+            if (out != i)
+                Chunks[out] = Chunks[i];
+            ++out;
+            ++i;
+        }
+        Chunks.truncate(out);
+    }
+
+    // Zero-allocation append of all set bits in (A \ B) to Out.
+    static void appendDiff(const GCBitVector &A, const GCBitVector &B,
+                           SmallVectorImpl<int> &Out) {
+        size_t i = 0, j = 0;
+        while (i < A.Chunks.size() && j < B.Chunks.size()) {
+            if (A.Chunks[i].Index < B.Chunks[j].Index) {
+                appendChunkBits(A.Chunks[i], Out);
+                ++i;
+            } else if (A.Chunks[i].Index > B.Chunks[j].Index) {
+                ++j;
+            } else {
+                unsigned Base = A.Chunks[i].Index * BitsPerChunk;
+                for (unsigned w = 0; w < WordsPerChunk; ++w)
+                    appendWordBits(Base + w * 64, A.Chunks[i].Bits[w] & ~B.Chunks[j].Bits[w], Out);
+                ++i;
+                ++j;
+            }
+        }
+        while (i < A.Chunks.size()) {
+            appendChunkBits(A.Chunks[i], Out);
+            ++i;
+        }
+    }
+
+    // Zero-allocation single-pass symmetric diff: appends (A \ B) to OnlyA
+    // and (B \ A) to OnlyB.
+    static void appendSymDiff(const GCBitVector &A, const GCBitVector &B,
+                              SmallVectorImpl<int> &OnlyA,
+                              SmallVectorImpl<int> &OnlyB) {
+        size_t i = 0, j = 0;
+        while (i < A.Chunks.size() && j < B.Chunks.size()) {
+            if (A.Chunks[i].Index < B.Chunks[j].Index) {
+                appendChunkBits(A.Chunks[i], OnlyA);
+                ++i;
+            } else if (A.Chunks[i].Index > B.Chunks[j].Index) {
+                appendChunkBits(B.Chunks[j], OnlyB);
+                ++j;
+            } else {
+                unsigned Base = A.Chunks[i].Index * BitsPerChunk;
+                for (unsigned w = 0; w < WordsPerChunk; ++w) {
+                    uint64_t AW = A.Chunks[i].Bits[w];
+                    uint64_t BW = B.Chunks[j].Bits[w];
+                    appendWordBits(Base + w * 64, AW & ~BW, OnlyA);
+                    appendWordBits(Base + w * 64, BW & ~AW, OnlyB);
+                }
+                ++i;
+                ++j;
+            }
+        }
+        while (i < A.Chunks.size()) {
+            appendChunkBits(A.Chunks[i], OnlyA);
+            ++i;
+        }
+        while (j < B.Chunks.size()) {
+            appendChunkBits(B.Chunks[j], OnlyB);
+            ++j;
+        }
+    }
+
+    // Zero-allocation append of all set bits in (A & B) to Out.
+    static void appendIntersect(const GCBitVector &A, const GCBitVector &B,
+                                SmallVectorImpl<int> &Out) {
+        size_t i = 0, j = 0;
+        while (i < A.Chunks.size() && j < B.Chunks.size()) {
+            if (A.Chunks[i].Index < B.Chunks[j].Index) {
+                ++i;
+            } else if (A.Chunks[i].Index > B.Chunks[j].Index) {
+                ++j;
+            } else {
+                unsigned Base = A.Chunks[i].Index * BitsPerChunk;
+                for (unsigned w = 0; w < WordsPerChunk; ++w)
+                    appendWordBits(Base + w * 64, A.Chunks[i].Bits[w] & B.Chunks[j].Bits[w], Out);
+                ++i;
+                ++j;
+            }
+        }
+    }
+};
+
+using LargeSparseBitVector = GCBitVector;
 
 struct BBState {
-    // Uses in this BB
-    // These do not get updated after local analysis
+    // Computed during local analysis; Defs/UpExposedUses/LiveIn/LiveOut are
+    // later reused for safepoint-level liveness in ColorRoots.
     LargeSparseBitVector Defs;
     LargeSparseBitVector PhiOuts;
     LargeSparseBitVector UpExposedUses;
-    // These get updated during dataflow
     LargeSparseBitVector LiveIn;
     LargeSparseBitVector LiveOut;
     // auto Safepoints = std::range(LastSafepoint, FirstSafepoint);
@@ -271,15 +597,27 @@ struct State {
     int MaxSafepointNumber;
     // Cache of numbers assigned to IR values. This includes caching of numbers
     // for derived values
-    std::map<Value *, int> AllPtrNumbering;
-    std::map<Value *, SmallVector<int, 0>> AllCompositeNumbering;
-    // The reverse of the previous maps
-    std::map<int, Value *> ReversePtrNumbering;
-    // Neighbors in the coloring interference graph. I.e. for each value, the
-    // indices of other values that are used simultaneously at some safe point.
-    SmallVector<LargeSparseBitVector, 0> Neighbors;
-    // The result of the local analysis
-    std::map<const BasicBlock *, BBState> BBStates;
+    DenseMap<Value *, int> AllPtrNumbering;
+    DenseMap<Value *, SmallVector<int, 0>> AllCompositeNumbering;
+    // The reverse of the previous maps (indexed by 0..MaxPtrNumber)
+    SmallVector<Value *, 0> ReversePtrNumbering;
+    // Set of pointers live at at least one safepoint.
+    LargeSparseBitVector EverLive;
+    // The result of the local analysis (dense array indexed by BBNumbering)
+    DenseMap<const BasicBlock *, unsigned> BBNumbering;
+    SmallVector<BBState, 0> BBStates;
+
+    unsigned getBBIndex(const BasicBlock *BB) const {
+        auto It = BBNumbering.find(BB);
+        assert(It != BBNumbering.end() && "BasicBlock not present in State::BBNumbering");
+        return It->second;
+    }
+    BBState &getBBState(const BasicBlock *BB) {
+        return BBStates[getBBIndex(BB)];
+    }
+    const BBState &getBBState(const BasicBlock *BB) const {
+        return BBStates[getBBIndex(BB)];
+    }
 
     // Refinement map. If all of the values are rooted
     // (-1 means an externally rooted value and -2 means a globally/permanently rooted value),
@@ -289,11 +627,11 @@ struct State {
     // At the end of `LocalScan` this map has a few properties
     // 1. Values are either < 0 or dominates the key
     // 2. Therefore this is a DAG
-    std::map<int, SmallVector<int, 1>> Refinements;
+    DenseMap<int, SmallVector<int, 1>> Refinements;
 
-    // GC preserves map. All safepoints dominated by the map key, but not any
-    // of its uses need to preserve the values listed in the map value.
-    std::map<Instruction *, SmallVector<int, 0>> GCPreserves;
+    // GC preserves list. All safepoints dominated by the key, but not any
+    // of its uses need to preserve the values in the bitvector.
+    SmallVector<std::pair<Instruction *, LargeSparseBitVector>, 0> GCPreserves;
 
     // The assignment of numbers to safepoints. These have the same ordering as
     // LiveSets, LiveIfLiveOut, and CalleeRoots.
@@ -318,7 +656,14 @@ struct State {
     SmallMapVector<AllocaInst *, unsigned, 4> ArrayAllocas;
     DenseMap<AllocaInst *, AllocaInst *> ShadowAllocas;
     SmallVector<std::pair<StoreInst *, unsigned>, 0> TrackedStores;
-    State(Function &F) : F(&F), DT(nullptr), MaxPtrNumber(-1), MaxSafepointNumber(-1) {}
+    State(Function &F) : F(&F), DT(nullptr), MaxPtrNumber(-1), MaxSafepointNumber(-1) {
+        unsigned NumBBs = F.size();
+        BBStates.resize(NumBBs);
+        BBNumbering.reserve(NumBBs);
+        unsigned Idx = 0;
+        for (const BasicBlock &BB : F)
+            BBNumbering[&BB] = Idx++;
+    }
 };
 
 
@@ -357,9 +702,9 @@ private:
     State LocalScan(Function &F);
     void ComputeLiveness(State &S);
     void ComputeLiveSets(State &S);
-    std::pair<SmallVector<int, 0>, int> ColorRoots(const State &S);
+    std::pair<SmallVector<int, 0>, int> ColorRoots(State &S);
     void PlaceGCFrameStore(State &S, unsigned R, unsigned MinColorRoot, ArrayRef<int> Colors, Value *GCFrame, Instruction *InsertBefore);
-    void PlaceGCFrameStores(State &S, unsigned MinColorRoot, ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame);
+    void PlaceGCFrameStores(State &S, unsigned MinColorRoot, ArrayRef<int> Colors, int PreAssignedColors, int MaxColor, Value *GCFrame);
     void PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *GCFrame, Instruction *InsertBefore);
     void PlaceRootsAndUpdateCalls(ArrayRef<int> Colors, int PreAssignedColors, State &S, std::map<Value *, std::pair<int, int>>);
     void ElideFreshWriteBarriers(Function &F, State &S);
@@ -369,7 +714,6 @@ private:
     Value *LowerGCAllocMemory(CallInst *CI);
     SmallVector<int, 1> GetPHIRefinements(PHINode *phi, State &S);
     void FixUpRefinements(ArrayRef<int> PHINumbers, State &S);
-    void RefineLiveSet(LargeSparseBitVector &LS, State &S, ArrayRef<int> CalleeRoots);
 };
 
 // The final GC lowering pass. This pass lowers platform-agnostic GC
