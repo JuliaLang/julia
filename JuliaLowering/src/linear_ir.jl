@@ -731,7 +731,7 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         nothing
     elseif k == :call || k == :new || k == :splatnew || k == :foreigncall ||
             k == :foreignglobal || k == :cfunction ||
-            k == :throw_undef_if_not
+            k == :throw_undef_if_not || k == :gc_preserve_begin
         callex = @mknode(ex; head=k, children=compile_args(ctx, children(ex)))
         if in_tail_pos
             emit_return(ctx, ex, callex)
@@ -999,8 +999,6 @@ function compile(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
         else
             emit(ctx, lam)
         end
-    elseif k == :gc_preserve_begin
-        @mknode(ex; head=k, children=compile_args(ctx, children(ex)))
     elseif k == :gc_preserve_end || k == :loopinfo
         if needs_value
             throw(LoweringError(ex, "misplaced kind $k in value position"))

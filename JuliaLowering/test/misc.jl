@@ -1173,9 +1173,10 @@ end
         Expr(:block, Expr(:toplevel, :(1 + 1))))) == 2
 end
 
-# latestworld in value position evaluates to `nothing`
+# latestworld and gc_preserve_begin in value/tail position
 @test jl_eval(test_mod, Expr(:latestworld)) === nothing
 @test jl_eval(test_mod, "Core.@latestworld") === nothing
+@test jl_eval(test_mod, Expr(:gc_preserve_begin)) === nothing
 
 @testset "isdefined of a GlobalRef into another module" begin
     JuliaLowering.include_string(test_mod, "module IsdefinedGR; const x = 1; end")
