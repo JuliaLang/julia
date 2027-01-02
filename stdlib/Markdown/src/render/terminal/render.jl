@@ -252,12 +252,14 @@ function terminline(io::IO, f::Footnote)
 end
 
 function terminline(io::AnnotIO, md::Link)
-    annots = if occursin(r"^(https?|file)://", md.url)
-        (:face => :markdown_link, :link => md.url)
+    if occursin(r"^(https?|file)://", md.url)
+        with_output_annotations(io -> terminline(io, md.text), io,
+                                :face => :markdown_link, :link => md.url)
     else
-        (:face => :markdown_link,)
+        # Nothing to click on (a cross-reference such as `@ref`, a relative path, ...),
+        # so the text should not look like a link.
+        terminline(io, md.text)
     end
-    with_output_annotations(io -> terminline(io, md.text), io, annots...)
 end
 
 function terminline(io::IO, code::Code)
