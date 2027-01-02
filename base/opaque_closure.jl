@@ -1,7 +1,8 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
 """
-    @opaque ([type, ]args...) -> body
+    @opaque (args...) -> body
+    @opaque argtypes->rettype (args...) -> body
 
 Marks a given closure as "opaque". Opaque closures capture the
 world age of their creation (as opposed to their invocation).
@@ -10,12 +11,36 @@ list, but trades off against the ability to inline opaque
 closures at the call site, if their creation is not statically
 visible.
 
-An argument tuple type (`type`) may optionally be specified, to
-specify allowed argument types in a more flexible way. In particular,
-the argument type may be fixed length even if the function is variadic.
+The argument types and the return type may optionally be specified in
+front of the closure, as `argtypes->rettype`. Here, `argtypes` is a tuple
+type that is used instead of type annotations in `args`. This allows
+specifying the argument types in a more flexible way. In particular, they
+may be fixed length even if the function is variadic. Either part may be
+replaced by `_` to determine it as in the first form: the argument types
+from the annotations in `args`, and the return type by inference.
+
+!!! compat "Julia 1.12"
+    The form with `argtypes->rettype` requires Julia 1.12.
 
 !!! warning
     This interface is experimental and subject to change or removal without notice.
+
+# Examples
+```jldoctest
+julia> using Base.Experimental: @opaque
+
+julia> @opaque (x::Int) -> 2x
+(::Int64)->◌::Int64
+
+julia> @opaque Tuple{Int}->Real x -> 2x
+(::Int64)->◌::Real
+
+julia> @opaque _->Real (x::Int) -> 2x
+(::Int64)->◌::Real
+
+julia> @opaque Tuple{Int,Int}->_ (xs...) -> sum(xs)
+(::Int64, ::Int64)->◌::Int64
+```
 """
 macro opaque(ex)
     esc(Expr(:opaque_closure, nothing, nothing, nothing, #= allow_partial =# true, ex))

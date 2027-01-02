@@ -2261,7 +2261,8 @@ bypassed entirely and the given method is invoked directly. Needing this feature
 Note in particular that the specified `Method` may be entirely unreachable from ordinary dispatch
 (or ordinary invoke), e.g. because it was replaced or fully covered by more specific methods.
 If the method is part of the ordinary method table, this call behaves similar
-to `invoke(f, method.sig, args...)`.
+to passing the argument types of the method as a tuple type, i.e. `method.sig`
+without its first parameter (the type of the function).
 
 Keyword arguments are not supported in this form.
 
