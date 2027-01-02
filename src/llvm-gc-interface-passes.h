@@ -291,8 +291,9 @@ struct State {
     // 2. Therefore this is a DAG
     std::map<int, SmallVector<int, 1>> Refinements;
 
-    // GC preserves map. All safepoints dominated by the map key, but not any
-    // of its uses need to preserve the values listed in the map value.
+    // GC preserves map. All safepoints that the map key dominates, and that can
+    // be reached from it without passing any of its uses, need to preserve the
+    // values listed in the map value (see AddPreservedValues).
     std::map<Instruction *, SmallVector<int, 0>> GCPreserves;
 
     // The assignment of numbers to safepoints. These have the same ordering as
@@ -357,6 +358,7 @@ private:
     State LocalScan(Function &F);
     void ComputeLiveness(State &S);
     void ComputeLiveSets(State &S);
+    void AddPreservedValues(State &S);
     std::pair<SmallVector<int, 0>, int> ColorRoots(const State &S);
     void PlaceGCFrameStore(State &S, unsigned R, unsigned MinColorRoot, ArrayRef<int> Colors, Value *GCFrame, Instruction *InsertBefore);
     void PlaceGCFrameStores(State &S, unsigned MinColorRoot, ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame);

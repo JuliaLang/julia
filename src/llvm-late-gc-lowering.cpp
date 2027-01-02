@@ -1652,6 +1652,82 @@ void LateLowerGCFrame::RefineLiveSet(LargeSparseBitVector &LS, State &S, ArrayRe
     }
 }
 
+// Add the values of each `gc_preserve_begin` to the live sets of the safepoints in its region, i.e.
+// of those that it dominates and that can be reached from it without passing one of its
+// `gc_preserve_end`s.
+//
+// Some paths may leave the region through an `end` and others without one (e.g. by a `break` out of
+// `GC.@preserve`). The region goes on where they join, but the values may have been freed on a path
+// with an `end`, and must not be put back into the GC frame. As for ordinary uses, a value has to be
+// live wherever a safepoint that needs it can still be reached, so also after such an `end`.
+void LateLowerGCFrame::AddPreservedValues(State &S) {
+    for (const auto &it : S.GCPreserves) {
+        Instruction *Begin = it.first;
+        const auto &Values = it.second;
+        if (Values.empty())
+            continue;
+        BasicBlock *BeginBB = Begin->getParent();
+        // The first `end` in each block
+        SmallDenseMap<BasicBlock *, Instruction *, 4> Ends;
+        for (User *U : Begin->users()) {
+            auto *I = cast<Instruction>(U);
+            Instruction *&End = Ends[I->getParent()];
+            if (!End || I->comesBefore(End))
+                End = I;
+        }
+        // Add the values at the safepoints of a block after `From` and before `To`, if not null.
+        // Return whether there are any.
+        auto AddValues = [&](BasicBlock *BB, Instruction *From, Instruction *To) {
+            const BBState &BBS = S.BBStates[BB];
+            if (!BBS.HasSafepoint)
+                return false;
+            // The safepoints are numbered from the end of the block to its start
+            const auto *First = S.SafepointNumbering.begin() + BBS.LastSafepoint;
+            const auto *Last = S.SafepointNumbering.begin() + BBS.FirstSafepoint + 1;
+            if (To)
+                First = std::partition_point(First, Last, [To](Instruction *Safepoint) {
+                    return To->comesBefore(Safepoint);
+                });
+            const auto *Safepoint = First;
+            for (; Safepoint != Last && (!From || From->comesBefore(*Safepoint)); ++Safepoint) {
+                for (int Num : Values)
+                    S.LiveSets[Safepoint - S.SafepointNumbering.begin()].set(Num);
+            }
+            return Safepoint != First;
+        };
+        // The blocks that are entered in the region. Only look at those that the `begin`
+        // dominates: the values may not exist in others.
+        SmallSetVector<BasicBlock *, 8> Region;
+        auto VisitRegion = [&](BasicBlock *BB, Instruction *From) {
+            Instruction *End = Ends.lookup(BB);
+            if (!End) {
+                if (!S.DT)
+                    S.DT = &GetDT();
+                for (BasicBlock *Succ : successors(BB)) {
+                    if (S.DT->properlyDominates(BeginBB, Succ))
+                        Region.insert(Succ);
+                }
+            }
+            return AddValues(BB, From, End);
+        };
+        // The blocks that a value has to be live at the start of, for a safepoint in the region
+        SmallSetVector<BasicBlock *, 8> LiveIn;
+        VisitRegion(BeginBB, Begin);
+        for (size_t i = 0; i < Region.size(); i++) {
+            if (VisitRegion(Region[i], nullptr))
+                LiveIn.insert(Region[i]);
+        }
+        for (size_t i = 0; i < LiveIn.size(); i++) {
+            for (BasicBlock *Pred : predecessors(LiveIn[i])) {
+                Instruction *From = Pred == BeginBB ? Begin : nullptr;
+                AddValues(Pred, From, nullptr);
+                if (!From)
+                    LiveIn.insert(Pred);
+            }
+        }
+    }
+}
+
 void LateLowerGCFrame::ComputeLiveSets(State &S) {
     // Iterate over all safe points. Add to live sets all those variables that
     // are now live across their parent block.
@@ -1668,32 +1744,8 @@ void LateLowerGCFrame::ComputeLiveSets(State &S) {
                 LS.set(Live);
         }
         RefineLiveSet(LS, S, S.CalleeRoots[idx]);
-        // If the function has GC preserves, figure out whether we need to
-        // add in any extra live values.
-        if (!S.GCPreserves.empty()) {
-            if (!S.DT) {
-                S.DT = &GetDT();
-            }
-            for (auto it2 : S.GCPreserves) {
-                if (!S.DT->dominates(it2.first, Safepoint))
-                    continue;
-                bool OutsideRange = false;
-                for (const User *U : it2.first->users()) {
-                    // If this is dominated by an end, we don't need to add
-                    // the values to our live set.
-                    if (S.DT->dominates(cast<Instruction>(U), Safepoint)) {
-                        OutsideRange = true;
-                        break;
-                    }
-                }
-                if (OutsideRange)
-                    continue;
-                for (unsigned Num : it2.second) {
-                    LS.set(Num);
-                }
-            }
-        }
     }
+    AddPreservedValues(S);
     // Compute the interference graph
     S.Neighbors.resize(S.MaxPtrNumber+1);
     for (Instruction *&Safepoint : S.SafepointNumbering) {
