@@ -733,12 +733,6 @@ static jl_datatype_t *arg_datatype(jl_value_t *a JL_PROPAGATES_ROOT) JL_NOTSAFEP
     return NULL;
 }
 
-// get DataType of first tuple element (if present), or NULL if cannot be determined
-jl_datatype_t *jl_nth_argument_datatype(jl_value_t *argtypes JL_PROPAGATES_ROOT, int n) JL_NOTSAFEPOINT
-{
-    return nth_arg_datatype(argtypes, n);
-}
-
 // get TypeName of first tuple element (if present), or NULL if cannot be determined
 jl_typename_t *jl_nth_argument_datatypename(jl_value_t *argtypes JL_PROPAGATES_ROOT, int n) JL_NOTSAFEPOINT
 {
@@ -1681,9 +1675,10 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
 {
     size_t n = 0;
     size_t i;
-    jl_value_t *ftype = (jl_value_t*)jl_nth_argument_datatype(type, 1);
-    if (ftype == NULL)
+    jl_value_t *sig = jl_unwrap_unionall(type);
+    if (!jl_is_tuple_type(sig) || jl_nparams(sig) == 0 || jl_is_vararg(jl_tparam0(sig)))
         return jl_static_show(s, type);
+    jl_value_t *ftype = jl_tparam0(sig);
     jl_unionall_t *tvars = (jl_unionall_t*)type;
     int nvars = jl_subtype_env_size(type);
     struct recur_list *depth = NULL;
@@ -1698,12 +1693,10 @@ size_t jl_static_show_func_sig_(JL_STREAM *s, jl_value_t *type, jl_static_show_c
         }
         depth += nvars - 1;
     }
-    if (!jl_is_datatype(type)) {
-        n += jl_static_show(s, type);
-        return n;
-    }
-    if ((jl_nparams(ftype) == 0 || ftype == ((jl_datatype_t*)ftype)->name->wrapper) &&
-            !jl_is_some_Type(ftype) && !jl_is_some_Type((jl_value_t*)jl_atomic_load_relaxed(&((jl_datatype_t*)ftype)->super))) { // aka !iskind
+    // Print only the name if that is a global constant that holds the function, as `show` does (see
+    // `Base.show_signature_function`), and `(::T)` for closures, callable objects and constructors.
+    if (jl_is_datatype(ftype) && jl_nparams(ftype) == 0 && jl_static_is_function_((jl_datatype_t*)ftype) &&
+            is_globname_binding(ftype, (jl_datatype_t*)ftype)) {
         n += jl_static_show_symbol(s, ((jl_datatype_t*)ftype)->name->singletonname);
     }
     else {

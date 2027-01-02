@@ -95,11 +95,11 @@ let
     @test warning_str == """
         WARNING: Method definition f() in module A at none:2 overwritten in module Main on the same line (check for duplicate calls to `include`).
         WARNING: Method definition f() in module Main at none:2 overwritten at none:3.
-        WARNING: Method definition g() in module Main at none:4 overwritten on the same line.
+        WARNING: Method definition (::Main.var"#g#outer##0")() in module Main at none:4 overwritten on the same line.
         """
     warning_str = read(`$exename --startup-file=no -e $script`, String)
     @test warning_str == """
-        WARNING: Method definition g() in module Main at none:4 overwritten on the same line.
+        WARNING: Method definition (::Main.var"#g#outer##0")() in module Main at none:4 overwritten on the same line.
         """
 end
 

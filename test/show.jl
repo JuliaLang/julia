@@ -2374,6 +2374,46 @@ let
     @test occursin("f_test_static_show_mi_ci", ci_s)
 end
 
+# Test that static show prints only the name of the function in a method signature if that is
+# the name of a global function, and its type otherwise (#52811)
+static_show_global(x) = 1
+static_show_closure() = (inner(x) = 1)
+struct StaticShowCallable end
+(::StaticShowCallable)(x) = 1
+StaticShowCallable(x) = StaticShowCallable()
+struct StaticShowParametric{T} end
+(::StaticShowParametric{T})(x::T) where {T} = 1
+(::StaticShowParametric)(x, y) = 1
+StaticShowParametric{T}(x::T) where {T} = StaticShowParametric{T}()
+abstract type StaticShowFunction <: Function end
+struct StaticShowFunction1 <: StaticShowFunction end
+struct StaticShowFunction2 <: StaticShowFunction end
+(::StaticShowFunction)(x) = 1
+(::Union{StaticShowFunction1,StaticShowFunction2})(x, y) = 1
+(::Type{T})(x) where {T<:StaticShowFunction} = T()
+let anon = () -> nothing, inner = static_show_closure()
+    C, P, P1, F, F12 = map(static_shown, (StaticShowCallable, StaticShowParametric, StaticShowParametric{Int},
+        StaticShowFunction, Union{StaticShowFunction1,StaticShowFunction2}))
+    PT = static_shown(Base.unwrap_unionall(StaticShowParametric))
+    for (f, types, sig) in (
+            (static_show_global, (Int,), "static_show_global(Any)"),
+            (anon, (), "(::$(static_shown(typeof(anon))))()"),
+            (inner, (Int,), "(::$(static_shown(typeof(inner))))(Any)"),
+            (StaticShowCallable(), (Int,), "(::$C)(Any)"),
+            (StaticShowCallable, (Int,), "(::Type{$C})(Any)"),
+            (StaticShowParametric{Int}(), (Int,), "(::$PT)(T) where {T}"),
+            (StaticShowParametric{Int}(), (Int, Int), "(::$P)(Any, Any)"),
+            (StaticShowParametric{Int}, (Int,), "(::Type{$PT})(T) where {T}"),
+            (StaticShowFunction1(), (Int,), "(::$F)(Any)"),
+            (StaticShowFunction1(), (Int, Int), "(::$F12)(Any, Any)"),
+            (StaticShowFunction1, (Int,), "(::Type{T})(Any) where {T<:$F}"),
+        )
+        @test static_shown(which(f, types)) == sig
+    end
+    mi = Base.method_instance(StaticShowParametric{Int}(), (Int,))
+    @test static_shown(mi) == "MethodInstance (::$P1)($Int) from (::$PT)(T) where {T}"
+end
+
 # Test @show
 let fname = tempname()
     try
