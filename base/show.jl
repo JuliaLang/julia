@@ -1949,17 +1949,18 @@ show_linenumber(io::IO, line, file::Nothing) = show_linenumber(io, line)
 # show a block, e g if/for/etc
 function show_block(io::IO, head, args::Vector, body, indent::Int, quote_level::Int)
     print(io, head)
-    if !isempty(args)
+    # as a condition, an assignment or a pair needs parentheses
+    prec = head in (:if, :elseif, :while) ? prec_pair : 0
+    # commas go between the bindings of `let` and `for`, but not after a line number
+    last_binding = something(findlast(x -> !isa(x, LineNumberNode), args), 0)
+    for (i, arg) in enumerate(args)
         print(io, ' ')
-        if head === :elseif
-            show_list(io, args, " ", indent, 0, quote_level)
-        else
-            show_list(io, args, ", ", indent, 0, quote_level)
-        end
+        show_unquoted(io, arg, indent + indent_width, prec, quote_level)
+        i < last_binding && !isa(arg, LineNumberNode) && print(io, ',')
     end
 
     ind = head === :module || head === :baremodule ? indent : indent + indent_width
-    exs = (is_expr(body, :block) || is_expr(body, :quote)) ? body.args : Any[body]
+    exs = is_expr(body, :block) ? body.args : Any[body]
     for ex in exs
         print(io, '\n', " "^ind)
         show_unquoted(io, ex, ind, -1, quote_level)
@@ -2006,6 +2007,26 @@ function show_list(io::IO, items, sep, indent::Int, prec::Int=0, quote_level::In
         parens && print(io, ')')
         first = false
     end
+end
+# show items that are separated by spaces, i.e. the row of a matrix or the arguments of a macro
+function show_spaced_list(io::IO, items, indent::Int, quote_level::Int)
+    for (i, item) in enumerate(items)
+        str = sprint(show_list, Any[item], "", indent, 0, quote_level, true; context=io)
+        parens = i > 1 && starts_with_infix(str)
+        i > 1 && print(io, ' ')
+        print(io, parens ? "($str)" : str)
+    end
+end
+# Whether `str` continues the item before it, if there is a space between them. An operator
+# that can be infix does that in `a ::T`, `a .-b` and `a in(b)`, but not in `a -b` or `a :b`.
+function starts_with_infix(str::String)
+    isempty(str) && return false
+    join(Iterators.takewhile(is_id_char, str)) in ("in", "isa", "where") && return true
+    # these start with a character that is a prefix operator by itself
+    any(op -> startswith(str, op), ("::", "!=", "++", "-->")) && return true
+    c = first(str)
+    op = Symbol(c)
+    return !(c in (':', '&', '$')) && operator_precedence(op) > 0 && !isunaryoperator(op)
 end
 # show an indented list inside the parens (op, cl)
 function show_enclosed_list(io::IO, op, items, sep, cl, indent, prec=0, quote_level=0, encl_ops=false, kw::Bool=false)
@@ -2080,7 +2101,13 @@ function show_unquoted(io::IO, val::SSAValue, ::Int, ::Int)
         end
     end
 end
-show_unquoted(io::IO, sym::Symbol, ::Int, ::Int)        = show_sym(io, sym, allow_macroname=false)
+function show_unquoted(io::IO, sym::Symbol, ::Int, prec::Int)
+    # `:` as a statement (prec == -1) needs parentheses, because no whitespace may follow it
+    parens = sym === :(:) && prec < 0
+    parens && print(io, '(')
+    show_sym(io, sym, allow_macroname=false)
+    parens && print(io, ')')
+end
 show_unquoted(io::IO, ex::LineNumberNode, ::Int, ::Int) = show_linenumber(io, ex.line, ex.file)
 show_unquoted(io::IO, ex::GotoNode, ::Int, ::Int)       = print(io, "goto %", ex.label)
 show_unquoted(io::IO, ex::GlobalRef, ::Int, ::Int)      = show_globalref(io, ex)
@@ -2156,6 +2183,10 @@ function show_unquoted_quote_expr(io::IO, @nospecialize(value), indent::Int, quo
     end
 end
 
+# An operator as the body gets parentheses, because `[: for i = x]` does not parse.
+show_generator_body(io, ex, indent, quote_level) =
+    show_list(io, Any[ex], "", indent - indent_width, 0, quote_level, true)
+
 function show_generator(io, ex::Expr, indent, quote_level)
     if ex.head === :flatten
         fg::Expr = ex
@@ -2165,13 +2196,13 @@ function show_generator(io, ex::Expr, indent, quote_level)
             fg = (fg.args[1]::Expr).args[1]::Expr
         end
         push!(ranges, fg.args[2:end])
-        show_unquoted(io, fg.args[1], indent, 0, quote_level)
+        show_generator_body(io, fg.args[1], indent, quote_level)
         for r in ranges
             print(io, " for ")
             show_list(io, r, ", ", indent, 0, quote_level)
         end
     else
-        show_unquoted(io, ex.args[1], indent, 0, quote_level)
+        show_generator_body(io, ex.args[1], indent, quote_level)
         print(io, " for ")
         show_list(io, ex.args[2:end], ", ", indent, 0, quote_level)
     end
@@ -2345,22 +2376,15 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         end
         print(io, ")")
 
-    # list-like forms, e.g. "[1, 2, 3]"
-    elseif haskey(expr_parens, head) ||                          # :vcat etc.
-        head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
+    # list-like forms with a type, e.g. "T[1 2; 3 4]"
+    elseif head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
         # print the type and defer to the untyped case
-        if head === :typed_vcat || head === :typed_hcat || head === :typed_ncat
-            show_callee(io, head, args[1], indent, quote_level)
-            if head === :typed_vcat
-                head = :vcat
-            elseif head === :typed_hcat
-                head = :hcat
-            else
-                head = :ncat
-            end
-            args = args[2:end]
-            nargs = nargs - 1
-        end
+        show_callee(io, head, args[1], indent, quote_level)
+        untyped = head === :typed_vcat ? :vcat : head === :typed_hcat ? :hcat : :ncat
+        show_unquoted(IOContext(io, beginsym=>true), Expr(untyped, args[2:end]...), indent, prec, quote_level)
+
+    # list-like forms, e.g. "[1, 2, 3]"
+    elseif haskey(expr_parens, head)                             # :vcat etc.
         op, cl = expr_parens[head]
         if head === :vcat || head === :bracescat
             sep = "; "
@@ -2374,7 +2398,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             sep = ", "
         end
         head !== :row && head !== :nrow && print(io, op)
-        show_list(io, args, sep, indent, 0, quote_level)
+        if head === :hcat || head === :row
+            show_spaced_list(io, args, indent, quote_level)
+        else
+            show_list(io, args, sep, indent, 0, quote_level)
+        end
         if nargs <= 1 && (head === :vcat || head === :ncat)
             print(io, sep[1:end-1])
         end
@@ -2488,7 +2516,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     elseif head === :typed_comprehension && nargs == 2
         show_callee(io, head, args[1], indent, quote_level)
         print(io, '[')
-        show_generator(io, args[2], indent, quote_level)
+        show_generator(IOContext(io, beginsym=>true), args[2], indent, quote_level)
         print(io, ']')
 
     elseif head === :comprehension && nargs == 1
@@ -2507,7 +2535,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             show_unquoted(io, args[i], indent, 0, quote_level)
         end
         print(io, " if ")
-        show_unquoted(io, args[1], indent, 0, quote_level)
+        show_unquoted(io, args[1], indent, prec_pair, quote_level)
 
     # comparison (i.e. "x < y < z")
     elseif head === :comparison && nargs >= 3 && (nargs&1==1)
@@ -2623,7 +2651,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     elseif (nargs == 1 && head in (:return, :const)) ||
                           head in (:local,  :global)
         print(io, head, ' ')
-        show_list(io, args, ", ", indent, 0, quote_level)
+        # like a statement, the `:` in `return (:)` needs parentheses
+        show_list(io, args, ", ", indent, 0, quote_level, head === :return)
 
     elseif head in (:export, :public)
         print(io, head, ' ')
@@ -2665,10 +2694,9 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             if prec >= 0
                 show_call(io, :call, mname, args[3:end], indent, quote_level, false)
             else
-                show_args = Vector{Any}(undef, nargs - 1)
-                show_args[1] = mname
-                show_args[2:end] = args[3:end]
-                show_list(io, show_args, ' ', indent, 0, quote_level)
+                show_unquoted(io, mname, indent, 0, quote_level)
+                nargs > 2 && print(io, ' ')
+                show_spaced_list(io, args[3:end], indent, quote_level)
             end
         end
 
@@ -2746,15 +2774,14 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         show_unquoted_quote_expr(IOContext(io, beginsym=>false), args[1]::Symbol, indent, quote_level+1)
     elseif head === :quote && !(get(io, :unquote_fallback, true)::Bool)
         if nargs == 1 && is_expr(args[1], :block)
-            show_block(IOContext(io, beginsym=>false), "quote", Expr(:quote, (args[1]::Expr).args...), indent,
-                       quote_level+1)
+            show_block(IOContext(io, beginsym=>false), "quote", args[1], indent, quote_level+1)
             print(io, "end")
         elseif nargs == 1
             print(io, ":(")
             show_unquoted(IOContext(io, beginsym=>false), args[1], indent+2, 0, quote_level+1)
             print(io, ")")
         else
-            show_block(IOContext(io, beginsym=>false), "quote", ex, indent, quote_level+1)
+            show_block(IOContext(io, beginsym=>false), "quote", Expr(:block, args...), indent, quote_level+1)
             print(io, "end")
         end
 
