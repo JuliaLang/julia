@@ -60,7 +60,12 @@ function isidentifier(s::AbstractString)
 end
 function isidentifier(s::Symbol)
     str = string(s)
-    isidentifier(str) || return false
+    return isidentifier(str) && is_normalized_name(str)
+end
+
+# Whether the parser keeps the spelling of `str`, the (valid UTF-8) name of an
+# identifier or operator, rather than normalizing it to that of another `Symbol`.
+function is_normalized_name(str::String)
     isascii(str) && return true
     # Map Julia-specific characters before NFC, without a utf8proc callback during bootstrap.
     mapped = map(str) do c
