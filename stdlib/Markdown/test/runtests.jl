@@ -1595,6 +1595,63 @@ end
         """)
 end
 
+@testset "issues #38229 and #52697: interpolation or math at the start of a block" begin
+    x, y = 1, 2
+    par(xs...) = Paragraph(Any[xs...])
+    # with text after it on the same line, it is a part of the paragraph
+    @test md"$x is one, $y is two" == MD(par(1, " is one, ", 2, " is two"))
+    @test md"$(x + y), $y" == MD(par(3, ", ", 2))
+    @test md"$x - $y" == MD(par(1, " - ", 2))
+    @test md"$x # one" == MD(par(1, " # one"))
+    @test md"$a$ and $b$" == MD(par(LaTeX("a"), " and ", LaTeX("b")))
+    @test md"$|a| < 1$." == MD(par(LaTeX("|a| < 1"), "."))
+    @test md"$[a, b[$ is open" == MD(par(LaTeX("[a, b["), " is open"))
+    @test Markdown.parse("\$x is\r\none") == MD(par(:x, " is\none"))
+    @test md"""
+        $x is one
+        and $y is two
+
+        $y is two
+        """ == MD(par(1, " is one\nand ", 2, " is two"), par(2, " is two"))
+    for item in Any[md"- $x is one", md"1. $a$ is math", md"> $x is one"]
+        block = only(item.content)
+        content = block isa Markdown.List ? only(block.items) : block.content
+        @test only(content) isa Paragraph
+    end
+    @test md"""
+        $x is one
+        =========
+        """ == MD(Header(Any[1, " is one"], 1))
+    @test only(md"""
+        $x | $y
+        ---|---
+        3  | 4
+        """.content) isa Markdown.Table
+
+    # without, it is a block of its own
+    @test md"$x" == MD(1)
+    @test md"$a$" == MD(LaTeX("a"))
+    @test Markdown.parse("\$x \t\r\n\r\ntext") == MD(:x, par("text"))
+    @test md"""
+        $a$
+        $x
+        text
+        """ == MD(LaTeX("a"), 1, par("text"))
+    # `$$` always starts a display equation
+    @test md"$$a$$ is math" == MD(LaTeX("a"), par("is math"))
+    # a paragraph would end at the blank line, or at the line that looks like a list
+    @test md"""
+        $(begin
+            x
+
+        end) is one
+        """ == MD(1, par("is one"))
+    @test md"""
+        $a
+        + b$ is math
+        """ == MD(LaTeX("a\n+ b"), par("is math"))
+end
+
 @testset "issue #40080: empty list item breaks display()" begin
     d = TextDisplay(devnull)
     display(d, md"""

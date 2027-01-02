@@ -12,8 +12,12 @@ end
 
 function blocktex(stream::IO, md::MD)
     withstream(stream) do
+        start = position(stream)
+        display = startswith(stream, "\$\$", eat = false)
         ex = tex(stream, md)
-        if ex ≡ nothing
+        # `$...$` with text after it is inline math (see also `blockinterp`), but
+        # `$$...$$` at the start of a block is always a display equation
+        if ex ≡ nothing || (!display && textfollows(stream, start))
             return false
         else
             push!(md, ex)

@@ -31,8 +31,13 @@ end
 
 function blockinterp(stream::IO, md::MD)
     withstream(stream) do
+        # `$...$` math that `blocktex` left to the paragraph isn't an interpolation
+        tex(stream, md) ≡ nothing || return false
+        start = position(stream)
         ex = interpinner(stream)
-        if ex ≡ nothing
+        # An expression with text after it belongs to a paragraph. One that spans several
+        # lines is a block nonetheless, since a paragraph could end in the middle of it.
+        if ex ≡ nothing || textfollows(stream, start)
             return false
         else
             push!(md, ex)

@@ -58,6 +58,22 @@ blankline(io::IO; eat::Bool = true) =
                  eat = eat)
 
 """
+Return true if the text from position `start` to the current position is on a
+single line, and more than whitespace follows it on that line. The position of
+`io` is unchanged.
+"""
+function textfollows(io::IO, start::Integer)
+    stop = position(io)
+    seek(io, start)
+    readline(io)
+    oneline = position(io) > stop
+    seek(io, stop)
+    text = !all(in(whitespace), readline(io))
+    seek(io, stop)
+    return oneline && text
+end
+
+"""
 Test if the stream starts with the given string.
 `eat` specifies whether to advance on success (true by default).
 `padding` specifies whether leading whitespace should be ignored.
