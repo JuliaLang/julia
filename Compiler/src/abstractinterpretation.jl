@@ -4955,10 +4955,10 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                     end
                     condval = maybe_extract_const_bool(condt)
                     nothrow = (condval !== nothing) || ⊑(𝕃ᵢ, orig_condt, Bool)
-                    if nothrow
-                        add_curr_ssaflag!(frame, IR_FLAG_NOTHROW)
-                    else
-                        set_curr_ssaflag!(frame, IR_FLAG_NULL, IR_FLAG_NOTHROW)
+                    # The condition may have been a `Bool` in an earlier round, so set the flag either way.
+                    nothrow_flag = nothrow || decode_statement_effects_override(frame).nothrow
+                    set_curr_ssaflag!(frame, nothrow_flag ? IR_FLAG_NOTHROW : IR_FLAG_NULL, IR_FLAG_NOTHROW)
+                    if !nothrow
                         update_exc_bestguess!(interp, TypeError, frame)
                         propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
                         merge_effects!(interp, frame, EFFECTS_THROWS)

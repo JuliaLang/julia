@@ -1362,6 +1362,29 @@ gotoifnot_throw_check_48583(x) = x ? x : 0
 @test !Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Missing,)))
 @test !Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Any,)))
 @test Compiler.is_nothrow(Base.infer_effects(gotoifnot_throw_check_48583, (Bool,)))
+# also when the condition of a loop is known to be a `Bool` only in the first round
+function loop_condition_becomes_nonbool(a::Union{Bool,Nothing})
+    a isa Bool || return 0
+    i = 0
+    while i < 4 && a
+        i += 1
+        a = nothing
+    end
+    return 1
+end
+function branch_condition_becomes_nonbool(n::Int, y::Int)
+    c = true
+    for _ = 1:n
+        c ? nothing : nothing
+        c = y
+    end
+    return 1
+end
+@test !Compiler.is_nothrow(Base.infer_effects(loop_condition_becomes_nonbool, (Union{Bool,Nothing},)))
+@test !Compiler.is_nothrow(Base.infer_effects(branch_condition_becomes_nonbool, (Int, Int)))
+let caught(f, args...) = try; @noinline f(args...); nothing; catch err; err; end
+    @test caught(loop_condition_becomes_nonbool, true) isa TypeError
+end
 
 # unknown :static_parameter should taint :nothrow
 # https://github.com/JuliaLang/julia/issues/46771
