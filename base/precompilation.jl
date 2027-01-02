@@ -601,6 +601,11 @@ function precompile_env(project_file::Union{Nothing, String}=Base.active_project
         end
     end
     fixup_stdlib_deps!(env.deps, env.weakdeps, env.extensions, env.names, env.lookup_strategy)
+    # Loading can't find a package that is missing from the manifest, unless it is a stdlib,
+    # so leave it out of the dependencies. Otherwise its dependents would wait for it.
+    for pkg_deps in values(env.deps)
+        filter!(in(keys(env.deps)), pkg_deps)
+    end
     return env
 end
 
@@ -668,6 +673,8 @@ function fixup_stdlib_deps!(deps::Dict{UUID, Vector{UUID}}, weakdeps::Dict{UUID,
         name = names[uuid]
         stdlib = @lock Base.require_lock Base.implicit_env_pkg(Base.stdlib_env(), name)
         (stdlib !== nothing && stdlib.uuid == uuid) || continue
+        # a dependency of the project that is not in the manifest is loaded as a stdlib too
+        lookup_strategy[uuid] === missing && (lookup_strategy[uuid] = nothing)
         pkg_deps = get!(Vector{UUID}, deps, uuid)
         for (dep_name, dep_uuid) in stdlib.deps
             dep_uuid in pkg_deps && continue
@@ -831,9 +838,10 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
     for uuid in keys(roots)
         _collect_reachable!(pkg_uuids, env.deps, uuid)
     end
+    # a root that is missing from the manifest can't be loaded, so it doesn't trigger extensions
+    filter!(in(keys(env.deps)), pkg_uuids)
 
     for dep in pkg_uuids
-        haskey(env.deps, dep) || continue
         pkg = PkgId(dep, env.names[dep])
         Base.in_sysimage(pkg) && continue
         deps = [PkgId(x, env.names[x]) for x in env.deps[dep]]
