@@ -1020,6 +1020,55 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             end
         end
 
+        # Lines that never run have a count of 0, also if they are in a macro call,
+        # such as that of a docstring, and the optimizer removes them. The top-level code
+        # in the same macro call does run, so it must not have a count of 0.
+        mktempdir() do tdir
+            srcfile = joinpath(realpath(tdir), "unreached.jl")
+            for infer in (true, false)
+                write(srcfile, """
+                    Base.Experimental.@compiler_options infer=$infer
+                    macro print_string(ex)
+                        quote
+                            value = \$(esc(ex))
+                            if value isa String
+                                println(value)
+                            end
+                            value
+                        end
+                    end
+                    @static if true
+                        const ran = [false]
+                        ran[1] = true
+                        "A docstring."
+                        function f(x)
+                            @print_string begin
+                                if x isa String
+                                    println(x)
+                                end
+                                x + 1
+                            end
+                        end
+                    end
+                    f(1)
+                    """)
+                outfile = joinpath(dir, "unreached.info")
+                run(`$cov_exename --code-coverage=$outfile --code-coverage=@$srcfile $srcfile`)
+                hits = Dict(parse(Int, m[1]) => parse(Int, m[2])
+                            for m in eachmatch(r"^DA:(\d+),(\d+)$"m, read(outfile, String)))
+                rm(outfile)
+                for ln in (5, 8, 17, 20)
+                    @test get(hits, ln, 0) > 0 context=(infer, ln)
+                end
+                for ln in (6, 18)
+                    @test get(hits, ln, nothing) === 0 context=(infer, ln)
+                end
+                for ln in (12, 13)
+                    @test get(hits, ln, nothing) !== 0 context=(infer, ln)
+                end
+            end
+        end
+
         # Path reports follow source locations through cross-file calls in both
         # native and interpreted execution, without writing other files' reports.
         mktempdir() do tdir
