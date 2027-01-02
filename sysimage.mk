@@ -159,15 +159,17 @@ RELDATADIR := $(call rel_path,$(JULIAHOME)/base,$(build_datarootdir))/ # <-- mak
 
 # Cached images encode CPU feature bits using these tables.
 CPUFEATURES_TABLES := $(wildcard $(build_includedir)/cpufeatures/target_tables_*.h)
+# Images contain runtime data structures, and native code that uses their layout.
+IMAGE_LAYOUT_SRCS := $(wildcard $(JULIAHOME)/src/*.h $(JULIAHOME)/src/staticdata*.c)
 
-$(build_private_libdir)/basecompiler.ji: $(COMPILER_SRCS) $(CPUFEATURES_TABLES)
+$(build_private_libdir)/basecompiler.ji: $(COMPILER_SRCS) $(CPUFEATURES_TABLES) $(IMAGE_LAYOUT_SRCS)
 	@$(call PRINT_JULIA, cd $(JULIAHOME)/base && \
 	JULIA_NUM_THREADS=1 $(call spawn,$(JULIA_EXECUTABLE)) $(HEAPLIM) --output-ji $(call cygpath_w,$@).tmp $(JULIA_COVERAGE_IMAGE_FLAGS) \
 		--startup-file=no --warn-overwrite=yes --depwarn=error -g$(BOOTSTRAP_DEBUG_LEVEL) -O1 Base_compiler.jl --buildroot $(RELBUILDROOT) --dataroot $(RELDATADIR))
 	@mv $@.tmp $@
 
 define base_builder
-$$(build_private_libdir)/basecompiler$1-o.a $$(build_private_libdir)/basecompiler$1-bc.a : $$(build_private_libdir)/basecompiler$1-%.a : $(COMPILER_SRCS) $(CPUFEATURES_TABLES)
+$$(build_private_libdir)/basecompiler$1-o.a $$(build_private_libdir)/basecompiler$1-bc.a : $$(build_private_libdir)/basecompiler$1-%.a : $(COMPILER_SRCS) $(CPUFEATURES_TABLES) $(IMAGE_LAYOUT_SRCS)
 	@$$(call PRINT_JULIA, cd $$(JULIAHOME)/base && \
 	WINEPATH="$$(call cygpath_w,$$(build_bindir));$$$$WINEPATH" \
 	JULIA_NUM_THREADS=1 \
@@ -221,8 +223,10 @@ $$(build_private_libdir)/sys$1-o.a $$(build_private_libdir)/sys$1-bc.a : $$(buil
 $$(build_private_libdir)/sys$1-o.a: $$(split_sysimage_stamp)
 ifneq ($$(split_sysimage),)
 # The .ji is written by the rule for sys$1-o.a; if it has gone missing, rebuild both.
-$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji: $$(build_private_libdir)/sys$1-o.a
-	@test -f $$@ || { rm -f $$<; $$(MAKE) -f $$(SRCDIR)/sysimage.mk $$<; }
+$$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji: $$(build_private_libdir)/sys$1-o.a ;
+ifeq ($$(wildcard $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji),)
+.PHONY: $$(build_private_libdir)/sys$1-o.a
+endif
 $$(build_private_libdir)/sys$1.$$(SHLIB_EXT): $$(build_private_libdir)/sys$1.$$(SHLIB_EXT).ji
 endif
 .SECONDARY: $$(build_private_libdir)/sys$1-o.a $(build_private_libdir)/sys$1-bc.a # request Make to keep these files around

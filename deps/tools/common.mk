@@ -249,7 +249,6 @@ clean-$1: uninstall-$1
 install-$1: $$(build_prefix)/manifest/$1
 reinstall-$1:
 	+$$(MAKE) uninstall-$1
-	+$$(MAKE) stage-$1
 	+$$(MAKE) install-$1
 .PHONY: $(addsuffix -$1,clean install reinstall)
 
@@ -264,7 +263,7 @@ else ifneq (,$$(findstring CYGWIN,$$(BUILD_OS)))
 else ifdef JULIA_VAGRANT_BUILD
 	cp -R $$(BUILDDIR)/$2 $3/$1
 else
-	ln -sf $$(abspath $$(BUILDDIR)/$2) $3/$1
+	ln -sfn $$(call rel_path,$$(dir $3/$1),$$(abspath $$(BUILDDIR)/$2)) $3/$1
 endif
 	echo '$$(UNINSTALL_$(strip $1))' > $$@
 endef

@@ -1983,7 +1983,7 @@ else ifdef JULIA_VAGRANT_BUILD
 	@cp -R $$(abspath $(1)) $$@.tmp
 	@mv $$@.tmp $$@
 else
-	@ln -sf $$(abspath $(1)) $$@
+	@ln -sf $$(call rel_path,$$(dir $$@),$$(abspath $(1))) $$@
 endif
 endef
 
