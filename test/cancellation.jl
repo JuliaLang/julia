@@ -2040,6 +2040,28 @@ end
     end
 end
 
+@testset "a cancelled read does not wait for the iolock with `cond` locked" begin
+    # The other order deadlocks with `uv_readcb`, which locks `cond` while the event loop
+    # holds the iolock. The task has to run on another thread than this check.
+    code = """
+    for f in (read, (io; cancel) -> readuntil(io, 'x'; cancel))
+        p = Pipe()
+        Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+        src = Base.CancellationTokenSource()
+        t = Threads.@spawn f(p; cancel=Base.CancellationToken(src))
+        while isempty(p.out.cond); yield(); end
+        Base.iolock_begin()
+        Base.cancel!(src)
+        Libc.systemsleep(0.5) # give the task time to get to the iolock
+        locked = islocked(p.out.cond)
+        Base.iolock_end()
+        println(locked)
+        wait(t; throw=false)
+    end
+    """
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no --threads=2 -e $code`) == "false\nfalse"
+end
+
 @testset "cancelled recvfrom stops reception (no dropped datagram)" begin
     # bind the receiver to an OS-assigned port: deriving a UDP port from a
     # free TCP port (as `listenany` would) fails on Windows CI, where whole

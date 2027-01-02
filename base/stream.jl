@@ -436,9 +436,10 @@ function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_tok
             locked = true
         end
     finally
-        # the teardown reads the waiter queue and the throttle under the
-        # cond lock: reacquire when a wait-throw released this frame's
-        # level (a spin lock; stop_reading takes the iolock itself)
+        # `uv_readcb` locks `cond` while the event loop holds the iolock, so take the iolock
+        # first here, too (`stop_reading` needs it). If `wait` threw, this task holds neither
+        # lock here; otherwise it holds both, and the iolock is recursive.
+        iolock_begin()
         locked || lock(x.cond)
         if isempty(x.cond)
             stop_reading(x) # stop reading iff there are currently no other read clients of the stream
@@ -450,6 +451,7 @@ function wait_readnb(x::LibuvStream, nb::Int, tok::MaybeToken=default_cancel_tok
         end
         unpreserve_handle(x)
         unlock(x.cond)
+        iolock_end()
     end
     iolock_end()
     nothing
@@ -1359,12 +1361,14 @@ function copyuntil(out::IO, x::LibuvStream, c::UInt8; keep::Bool=false, cancel::
                     locked = true
                 end
             finally
-                # see wait_readnb's teardown note
+                # in the same order as in `wait_readnb`
+                iolock_begin()
                 locked || lock(x.cond)
                 if isempty(x.cond)
                     stop_reading(x) # stop reading iff there are currently no other read clients of the stream
                 end
                 unlock(x.cond)
+                iolock_end()
                 unpreserve_handle(x)
             end
         end
