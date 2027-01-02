@@ -273,6 +273,12 @@ end
 
 @test _lower(TestExpandInWorldModule, :(@m), TestExpandInWorldModule.wa) == 1
 
+# the body of a `lambda` made by hand doesn't have to be a block
+let body = :(if x; $(Expr(:symbolicgoto, :l)); else; let y = x; $(Expr(:symboliclabel, :l)); y; end; end)
+    ex = Expr(:method, :f, :(svec()), Expr(:lambda, Any[:x], body))
+    @test _lower(@__MODULE__, ex, Base.get_world_counter()).head === :thunk
+end
+
 f(::T) where {T} = T
 ci = code_lowered(f, Tuple{Int})[1]
 @test Meta.partially_inline!(ci.code, [], Tuple{typeof(f),Int}, Any[Int], 0, 0, :propagate) ==
