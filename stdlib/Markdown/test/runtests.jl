@@ -1436,6 +1436,20 @@ end
               lines)
 end
 
+@testset "hard line break before a word wider than the terminal" begin
+    # `wraplines` tried to wrap at a space from before the line break. It printed
+    # empty lines if that space was next to the break, and never returned otherwise.
+    shown(s) = sprint(show, MIME("text/plain"), Markdown.parse(s),
+                      context = :displaysize => (24, 24))
+    url = "https://docs.julialang.org/"
+    @test shown("See the manual: \\\n$url") == "  See the manual: \n  $url"
+    @test shown("See the manual:\\\n$url") == "  See the manual:\n  $url"
+    @test shown("See the manual:\\\n$url or ask others for help") ==
+        "  See the manual:\n  $url\n  or ask others for\n  help"
+    @test shown("- a b\\\n  `$url`\\\n  c") == "  • a b\n    $url\n    c"
+    @test shown("# a b<br>$url") == "  a b\n  $url\n  $('≡'^27)"
+end
+
 @testset "issue 49454, check this can print" begin
     struct Struct49454 end
     Base.show(io::IO, ::Struct49454) =
