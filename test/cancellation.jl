@@ -2606,6 +2606,11 @@ eval(collatz_code)
     end
 end
 
+@testset "setting an unknown property of a wait slot" begin
+    slot = Base.WaitSlotRef(Base.WaitEntry1(current_task()), 1)
+    @test_throws FieldError slot.nofield = 1
+end
+
 @testset "^C episode severity classification" begin
     src = CancellationTokenSource()
     @test Base.sigint_active_severity(src) === nothing
