@@ -1614,15 +1614,13 @@ regions, as identified by their [`Base.dataids`](@ref).
 mightalias(A::AbstractArray, B::AbstractArray) = !isbits(A) && !isbits(B) && !isempty(A) && !isempty(B) && !_isdisjoint(dataids(A), dataids(B))
 mightalias(x, y) = false
 
-_isdisjoint(as::Tuple{}, bs::Tuple{}) = true
-_isdisjoint(as::Tuple{}, bs::Tuple{UInt}) = true
-_isdisjoint(as::Tuple{}, bs::Tuple) = true
-_isdisjoint(as::Tuple{UInt}, bs::Tuple{}) = true
-_isdisjoint(as::Tuple{UInt}, bs::Tuple{UInt}) = as[1] != bs[1]
-_isdisjoint(as::Tuple{UInt}, bs::Tuple) = !(as[1] in bs)
-_isdisjoint(as::Tuple, bs::Tuple{}) = true
-_isdisjoint(as::Tuple, bs::Tuple{UInt}) = !(bs[1] in as)
-_isdisjoint(as::Tuple, bs::Tuple) = !(as[1] in bs) && _isdisjoint(tail(as), bs)
+function _isdisjoint(as::Tuple, bs::Tuple)
+    @_terminates_locally_meta
+    for a in as, b in bs
+        a == b && return false
+    end
+    return true
+end
 
 """
     Base.dataids(A::AbstractArray)
