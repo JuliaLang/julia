@@ -386,3 +386,50 @@ end
         Libc.free(p)
     end
 end
+
+# A module that nothing refers to is freed, even though the modules that it is `using` keep a
+# list of their users
+module DroppedModuleSource
+    export x
+    const x = 1
+end
+@noinline function make_module_using_source(freed::Ref{Int})
+    m = Module()
+    Core.eval(m, :(const Source = $DroppedModuleSource; using .Source; const data = [x]))
+    finalizer(_ -> (freed[] += 1), m)
+    return m
+end
+@noinline make_dropped_modules(n, freed) = (foreach(_ -> make_module_using_source(freed), 1:n); nothing)
+@testset "dropped modules" begin
+    freed = Ref(0)
+    kept = make_module_using_source(freed)
+    make_dropped_modules(100, freed)
+    GC.gc(); GC.gc()
+    @test freed[] >= 90 # stale stack slots may still refer to a few of them
+    # The entries of the freed modules are removed when the list is full. The others must still work.
+    make_dropped_modules(100, freed)
+    @test kept in ccall(:jl_get_module_usings_backedges, Any, (Any,), DroppedModuleSource)
+    @test !invokelatest(isdefined, kept, :y)
+    Core.eval(DroppedModuleSource, :(export y; const y = 2))
+    @test invokelatest(getglobal, kept, :y) == 2
+end
+
+# An object keeps its type alive, also if nothing refers to the module that defined the type
+@noinline function make_objects_in_dropped_module(newmodule)
+    m = newmodule()
+    # neither type is in the signature of a method or of a call that was dispatched
+    f = Core.eval(m, :(function f end))
+    P = Core.eval(m, :(primitive type P 64 end; P))
+    return Core.svec(f, Core.bitcast(P, UInt64(7)))
+end
+@testset "types of dropped modules" begin
+    for newmodule in (Module, () -> Module(:Bare, false, false))
+        objs = Any[make_objects_in_dropped_module(newmodule) for _ in 1:10]
+        GC.gc(); GC.gc()
+        for (f, p) in objs
+            @test nameof(typeof(f)) === Symbol("#f")
+            @test nameof(typeof(p)) === :P
+            @test Core.bitcast(UInt64, p) == 7
+        end
+    end
+end
