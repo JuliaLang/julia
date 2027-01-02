@@ -118,6 +118,8 @@ if Sys.isunix()
             end
             const RLIMIT_CORE = 4 # from /usr/include/sys/resource.h
             ccall(:setrlimit, Cint, (Cint, Ref{RLimit}), RLIMIT_CORE, Ref(RLimit(0, 0)))
+            GC.enable(false)
+            const refs = [Ref(i) for i in 1:100_000]
             @noinline abort_from_julia() = ccall(:abort, Cvoid, ())
             abort_from_julia()
         """
@@ -127,6 +129,8 @@ if Sys.isunix()
         err_s = read(errp, String)
         @test Base.process_signaled(p) && p.termsignal == 6 # SIGABRT
         @test occursin("abort_from_julia at none:", err_s)
+        # issue #60125: the count includes what was allocated since the last collection
+        @test parse(Int, match(r"^Allocations: (\d+) \(Pool: "m, err_s)[1]) >= 100_000
     end
 end
 
