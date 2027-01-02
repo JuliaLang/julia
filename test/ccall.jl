@@ -2161,6 +2161,62 @@ let
     @test all(==(0xab), C)
 end
 
+# a ccall that is compiled to an LLVM intrinsic keeps its arguments alive like any other
+module IntrinsicCCallRoots
+using Test
+
+function copy_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall(:memcpy, Ptr{Cvoid}, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, a, 16)
+    return b
+end
+function move_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall(:memmove, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, a, 16)
+    return b
+end
+function llvmcall_copy_new()
+    a = [1.0, 2.0]
+    b = zeros(2)
+    ccall("llvm.memcpy.p0.p0.i64", llvmcall, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Int64, Bool), b, a, 8, false)
+    return b
+end
+
+# `NewObject()` is converted to an object that only the ccall refers to, and there is a
+# collection between its conversion to a pointer and the call
+const latest = Ref(0)
+const freed = Ref(false)
+const freed_before_call = Ref(false)
+struct NewObject end
+mutable struct Converted
+    const id::Int
+    Converted() = finalizer(x -> x.id == latest[] && (freed[] = true), new(latest[] += 1))
+end
+Base.cconvert(::Type{Ptr{Cvoid}}, ::NewObject) = Converted()
+@inline function Base.unsafe_convert(::Type{Ptr{Cvoid}}, x::Converted)
+    p = pointer_from_objref(x)
+    freed[] = false
+    GC.gc()
+    freed_before_call[] = freed[]
+    return p
+end
+copy_object(b) = ccall(:memcpy, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, NewObject(), 0)
+move_object(b) = ccall(:memmove, Cvoid, (Ptr{Cvoid}, Ptr{Cvoid}, Csize_t), b, NewObject(), 0)
+set_object(b) = ccall(:memset, Cvoid, (Ptr{Cvoid}, Cint, Csize_t), NewObject(), 0, 0)
+object_from_pointer(b) = (ccall(:jl_value_ptr, Any, (Ptr{Cvoid},), NewObject()); nothing)
+
+@testset "arguments of a ccall that becomes an intrinsic" begin
+    @test copy_new() == [1.0, 2.0]
+    @test move_new() == [1.0, 2.0]
+    @test llvmcall_copy_new() == [1.0, 0.0]
+    @testset "$f" for f in (copy_object, move_object, set_object, object_from_pointer)
+        f([0])
+        @test !freed_before_call[]
+    end
+end
+end
 
 # @ccall macro
 using Base: ccall_macro_parse, ccall_macro_lower
