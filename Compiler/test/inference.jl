@@ -9675,4 +9675,11 @@ function f_po_union(x::Any)
 end
 @test only(code_typed(f_po_union, (Any,)))[2] === Any
 
+# splatting a vararg of iterators with `Const` elements
+struct OneConstIter end
+Base.iterate(::OneConstIter) = (1, nothing)
+Base.iterate(::OneConstIter, ::Nothing) = nothing
+f_va_const(xs::OneConstIter...) = +((xs...)...)
+@test only(code_typed(f_va_const, (Vararg{OneConstIter},)))[2] === Int
+
 end # module inference

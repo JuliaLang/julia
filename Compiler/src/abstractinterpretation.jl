@@ -2108,14 +2108,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     # so tmerge everything together to get one type that represents
                     # everything.
                     if !isempty(cti)
-                        argt = cti[end]
-                        if isvarargtype(argt)
-                            argt = unwrapva(argt)
-                        end
-                        for k in 1:(length(cti)-1)
-                            argt = tmerge(argt, cti[k])
-                        end
-                        cti = Any[Vararg{argt}]
+                        cti = Any[tuple_tail_elem(typeinf_lattice(interp), Bottom, cti)]
                     end
                 end
                 state.all_effects = merge_effects(state.all_effects, ai_effects)
