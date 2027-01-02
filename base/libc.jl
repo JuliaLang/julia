@@ -79,8 +79,18 @@ if Sys.iswindows()
         windowserror("dup failed", status == 0)
         return new_handle[]
     end
+    function dup_rawfd(src::WindowsRawSocket)
+        handle = dup(src)
+        fd = ccall(:_open_osfhandle, RawFD, (WindowsRawSocket, Int32), handle, 0)
+        if fd == RawFD(-1)
+            err = errno()
+            ccall(:CloseHandle, stdcall, Cint, (WindowsRawSocket,), handle)
+            systemerror("_open_osfhandle", err)
+        end
+        return fd # owns `handle`
+    end
     function dup(src::WindowsRawSocket, target::RawFD)
-        fd = ccall(:_open_osfhandle, RawFD, (WindowsRawSocket, Int32), dup(src), 0)
+        fd = dup_rawfd(src)
         dup(fd, target)
         ccall(:_close, Int32, (RawFD,), fd)
         nothing
@@ -89,6 +99,10 @@ if Sys.iswindows()
 else
     _get_osfhandle(fd::RawFD) = fd
 end
+
+# Duplicate the result of `fd(io)` as a file descriptor for the C library. On Windows,
+# `fd` returns a `HANDLE` for some types.
+dup_rawfd(fd) = dup(RawFD(fd))
 
 ## FILE (not auto-finalized) ##
 
@@ -134,9 +148,19 @@ function FILE(fd::RawFD, mode)
 end
 
 function FILE(s::IO)
-    f = FILE(dup(RawFD(fd(s))),modestr(s))
-    seek(f, position(s))
-    f
+    newfd = dup_rawfd(fd(s))
+    f = nothing
+    try
+        f = FILE(newfd, modestr(s))
+        return seek(f, position(s))
+    catch
+        if f === nothing
+            ccall((@static Sys.iswindows() ? :_close : :close), Cint, (RawFD,), newfd)
+        else
+            ccall(:fclose, Cint, (Ptr{Cvoid},), f.ptr) # also closes `newfd`
+        end
+        rethrow()
+    end
 end
 
 Base.unsafe_convert(T::Union{Type{Ptr{Cvoid}},Type{Ptr{FILE}}}, f::FILE) = convert(T, f.ptr)
