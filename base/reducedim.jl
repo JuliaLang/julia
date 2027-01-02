@@ -65,6 +65,12 @@ _realtype(T::Type) = T
 _realtype(::Union{typeof(abs),typeof(abs2)}, T) = _realtype(T)
 _realtype(::Any, T) = T
 
+# `T` is derived from the element type of `A`. Are the values of `f` known to fit in there? If not,
+# `typemax(T)` can be less than some of them, and an array of `T` may not be able to store them.
+# The answer depends on inference, so use it only to select a faster way to initialize. It is a
+# constant if this is specialized for `f`, so don't inline it into callers that are not.
+@noinline _maps_into(f::F, A, ::Type{T}) where {F,T} = promote_union(promote_op(f, eltype(A))) <: T
+
 function reducedim_init(f, op::Union{typeof(+),typeof(add_sum)}, A::AbstractArray, region)
     _reducedim_init(f, op, zero, sum, A, region)
 end
@@ -133,7 +139,7 @@ for (f1, f2, initval, typeextreme) in ((:min, :max, :Inf, :typemax), (:max, :min
             elseif isunordered(v0)
                 # v0 is missing or a third-party unordered value
                 Tnm = nonmissingtype(Tr)
-                if Tnm !== Union{} && Tnm <: Union{BitInteger, IEEEFloat, BigFloat}
+                if Tnm !== Union{} && Tnm <: Union{BitInteger, IEEEFloat, BigFloat} && _maps_into(f, A, T)
                     v0 = $typeextreme(Tnm)
                 else
                     return reducedim_initfirst(f, A, region, A1, T)
@@ -176,7 +182,7 @@ function reducedim_init(f::ExtremaMap, op::typeof(_extrema_rf), A::AbstractArray
         Tmaxnm = nonmissingtype(Tmax)
         if Tminnm !== Union{} && Tmaxnm !== Union{} &&
             Tminnm <: Union{BitInteger, IEEEFloat, BigFloat} &&
-            Tmaxnm <: Union{BitInteger, IEEEFloat, BigFloat}
+            Tmaxnm <: Union{BitInteger, IEEEFloat, BigFloat} && _maps_into(f.f, A, T)
             v0 = (typemax(Tminnm), typemin(Tmaxnm))
         else
             return reducedim_initfirst(f, A, region, A1, T)
