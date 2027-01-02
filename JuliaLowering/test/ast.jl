@@ -11,6 +11,15 @@ using JuliaLowering: @stm
     @test occursin("::tombstone", sprint(show, only(code_lowered(new_node))))
 end
 
+# Every location is different, so inferring it as a constant would needlessly infer everything
+# that a node is passed to again. The other attributes are still propagated.
+@testset "node locations are hidden from inference" begin
+    node_line(st) = Val((@ast _ st [:call st]).jl_source.line)
+    node_head(st) = Val((@ast _ st [:call st]).head)
+    @test Base.infer_return_type(node_line, (SyntaxTree,)) == Val
+    @test Base.infer_return_type(node_head, (SyntaxTree,)) == Val{:call}
+end
+
 @testset "flatten_blocks" begin
     let
         st = @ast_ [:block]
