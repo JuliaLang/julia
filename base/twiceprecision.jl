@@ -417,7 +417,9 @@ function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
                 if isbetween(start, start + (len-1)*step, stop + step/2) &&
                         !isbetween(start, start + len*step, stop)
                     # Return a 2x precision range
-                    return floatrange(T, start_n, step_n, len, den)
+                    r = floatrange(T, start_n, step_n, len, den)
+                    return _colon_misses_stop(r, start, step, stop) ?
+                        floatrange(T, start_n, step_n, len + 1, den) : r
                 end
             end
         end
@@ -435,7 +437,9 @@ function (:)(start::T, step::T, stop::T) where T<:IEEEFloat
         # if we've overshot the end, subtract one:
         len -= (start < stop < stop′) + (start > stop > stop′)
     end
-    steprangelen_hp(T, start, step, 0, len, 1)
+    r = steprangelen_hp(T, start, step, 0, len, 1)
+    return _colon_misses_stop(r, start, step, stop) ?
+        steprangelen_hp(T, start, step, 0, len + 1, 1) : r
 end
 
 step(r::StepRangeLen{T,TwicePrecision{T},TwicePrecision{T}}) where {T<:AbstractFloat} = T(r.step)

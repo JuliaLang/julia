@@ -1251,6 +1251,37 @@ end
     range_fuzztests(T, 2^15, 1:5)
 end
 
+@testset "float ranges include a `stop` that the next element would hit" begin
+    # `b - a` is 2.5, which rounds down to 2, but `a + 3` rounds to `b`
+    for T in (Float16, Float32, Float64, BigFloat)
+        b = T(2)^(precision(T) - 1)
+        a = b - T(2.5)
+        @test a + 3 == b
+        @test a:b == T[a, a+1, a+2, b]
+        @test -a:-1:-b == T[-a, -a-1, -a-2, -b]
+    end
+    # `a + n*s` is above `b` for `Float16` and `Float32`, but the elements are more precise
+    @test length(-1.31f0:0.74f0:20.89f0) == 31
+    @test last(-1.31f0:0.74f0:20.89f0) == 20.89f0
+    @test length(-1.31f0:0.74f0:prevfloat(20.89f0)) == 30
+    let a = Float16(-1.55), s = Float16(0.72), b = Float16(9.97) # computed with rationals
+        @test length(a:s:b) == 17
+        @test last(a:s:b) == b
+    end
+    @test all(length(a:s:Float32(widen(a) + n*widen(s))) == n + 1
+              for a in Float32.((-9:9).*log(2)), s in Float32.([-9:-1; 1:9].*log(3)), n in 0:12)
+    # issue #20373 for other types
+    @test 3*big"0.05":big"0.05":4*big"0.05" == [3*big"0.05", 4*big"0.05"]
+    @test all(length(a:s:a+n*s) == n + 1
+              for a in big.(-9:9)./7, s in big.([-9:-1; 1:9])./10, n in 0:12)
+    # `start + step == stop`, so there are 2 elements, although the next one would be `stop`
+    @test Float16(1.4) + Float16(0.0008774) == Float16(1.401)
+    @test length(Float16(1.4):Float16(0.0008774):Float16(1.401)) == 2
+    # if more than one length fits, use the closest to `(stop - start)/step + 1` (#20532)
+    @test length(1.3173739f0:-2.3759904f-8:1.3173739f0) == 1
+    @test length(big(1.0):eps(big(1.0))/8:big(1.0)) == 1
+end
+
 @testset "Inexact errors on 32 bit architectures. #22613" begin
     @test first(range(log(0.2), stop=log(10.0), length=10)) == log(0.2)
     @test last(range(log(0.2), stop=log(10.0), length=10)) == log(10.0)
