@@ -930,6 +930,18 @@ import Base.ImmutableDict
 
     @test !haskey(ImmutableDict(-0.0=>1), 0.0)
 
+    # copying uses the most recent value for each key (#64139)
+    d8 = ImmutableDict(:a => 1, :b => 3, :a => 2)
+    @test Dict(d8) == Dict{Symbol,Any}(d8) == Dict(:a => 2, :b => 3)
+    @test IdDict(d8) == IdDict(:a => 2, :b => 3)
+    @test merge(d8, Dict(:c => 4)) == Dict(:a => 2, :b => 3, :c => 4)
+    @test merge(Dict(:a => 0), d8) == Dict(:a => 2, :b => 3)
+    @test copy!(Dict(:c => 4), d8) == Dict(:a => 2, :b => 3)
+    @test mergewith(+, Dict(:a => 10), d8) == Dict(:a => 12, :b => 3)
+    @test mergewith!(+, IdDict(:a => 10), d8) == IdDict(:a => 12, :b => 3)
+    k = Ref(1)
+    @test WeakKeyDict(ImmutableDict(k => 1, k => 2))[k] == 2
+
     d7 = ImmutableDict(:a => 1)
     @test Base.setindex(d7, 2, :a) == ImmutableDict(:a => 1, :a => 2)
     @test Base.setindex(d7, 2, :b) == ImmutableDict(:a => 1, :b => 2)

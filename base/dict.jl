@@ -91,7 +91,7 @@ end
 function Dict{K,V}(kv) where V where K
     h = Dict{K,V}()
     haslength(kv) && sizehint!(h, Int(length(kv))::Int)
-    for (k,v) in kv
+    for (k,v) in unshadowed(kv)
         h[k] = v
     end
     return h
@@ -752,7 +752,7 @@ end
 
 function mergewith!(combine, d1::Dict{K, V}, d2::AbstractDict) where {K, V}
     haslength(d2) && sizehint!(d1, length(d1) + length(d2), shrink=false)
-    for (k, v) in d2
+    for (k, v) in unshadowed(d2)
         i, sh = ht_keyindex2_shorthash!(d1, k)
         if i > 0
             d1.vals[i] = combine(d1.vals[i], v)
@@ -860,6 +860,14 @@ end
 function iterate(d::ImmutableDict{K,V}, t=d) where {K, V}
     !isdefined(t, :parent) && return nothing
     (Pair{K,V}(t.key, t.value), t.parent)
+end
+# iteration starts at the most recent pair, so the first pair for each key wins
+function unshadowed(d::ImmutableDict{K,V}) where {K, V}
+    h = Dict{K,V}()
+    for (k, v) in d
+        get!(h, k, v)
+    end
+    return h
 end
 length(t::ImmutableDict) = count(Returns(true), t)
 isempty(t::ImmutableDict) = !isdefined(t, :parent)

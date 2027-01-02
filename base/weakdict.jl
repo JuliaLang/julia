@@ -35,7 +35,7 @@ mutable struct WeakKeyDict{K,V} <: AbstractDict{K,V}
 end
 function WeakKeyDict{K,V}(kv) where V where K
     h = WeakKeyDict{K,V}()
-    for (k,v) in kv
+    for (k,v) in unshadowed(kv)
         h[k] = v
     end
     return h
@@ -239,7 +239,7 @@ mutable struct WeakValueIdDict{K,V} <: AbstractDict{K,V}
 end
 function WeakValueIdDict{K,V}(kv) where V where K
     h = WeakValueIdDict{K,V}()
-    for (k,v) in kv
+    for (k,v) in unshadowed(kv)
         h[k] = v
     end
     return h

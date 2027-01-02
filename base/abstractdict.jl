@@ -203,6 +203,10 @@ function copy!(dst::AbstractDict, src::AbstractDict)
     merge!(empty!(dst), src)
 end
 
+# The pairs of `itr` to insert when copying it into a dictionary. `ImmutableDict` also
+# iterates over old pairs whose key was set again later, and those must be left out.
+unshadowed(itr) = itr
+
 """
     merge!(d::AbstractDict, others::AbstractDict...)
 
@@ -229,7 +233,7 @@ function merge!(d::AbstractDict, others::AbstractDict...)
         if haslength(d) && haslength(other)
             sizehint!(d, length(d) + length(other); shrink = false)
         end
-        for (k,v) in other
+        for (k,v) in unshadowed(other)
             d[k] = v
         end
     end
@@ -289,7 +293,7 @@ end
 typeof(mergewith!).name.max_methods = UInt8(1)
 
 function mergewith!(combine, d1::AbstractDict, d2::AbstractDict)
-    for (k, v) in d2
+    for (k, v) in unshadowed(d2)
         d1[k] = haskey(d1, k) ? combine(d1[k], v) : v
     end
     return d1
