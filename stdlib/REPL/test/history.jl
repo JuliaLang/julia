@@ -873,6 +873,13 @@ searchhistory(entries::Vector{HistEntry}, keys::String; kwargs...) =
         @test result.text == long[1].content * '\n' * long[2].content
         @test occursin("lines hidden", shown)
     end
+    @testset "Entries without a time" begin
+        # their age in seconds doesn't fit in an `Int32`
+        undated = [HistEntry(:julia, zero(DateTime), "foo", 1), HistEntry(:julia, now(UTC), "bar", 2)]
+        result, shown = searchhistory(undated, "\e[A\r")
+        @test result == (mode = :julia, text = "foo")
+        @test occursin(r"foo.* \d{4}y", shown)
+    end
     @testset "Incremental filtering" begin
         # An old selected entry is only found after the first batch of results is shown
         many = [HistEntry(:julia, now(UTC), "foo $i", i) for i in 1:2000]
