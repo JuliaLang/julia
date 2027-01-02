@@ -219,6 +219,38 @@ end
     @test reverse(str2) == Base.AnnotatedString("esac", [(2:3, :label, "oomph")])
 end
 
+@testset "Searching and splitting" begin
+    # Characters and strings are found in the same places as without annotations
+    str = "a é, b\n é,é "
+    astr = Base.AnnotatedString(str, [(1:4, :x, 1), (3:9, :y, 2), (1:ncodeunits(str), :z, 3)])
+    for (s, a) in ((str, astr), (SubString(str, 3, 12), SubString(astr, 3, 12)), ("", SubString(astr, 1, 0))),
+        pat in (',', 'é', Base.AnnotatedChar('é', [(:x, 1)]), isspace, in((',', '\n')), in(['é']), in(Set(" é")),
+                "é", " é", Base.AnnotatedString("b\n", [(1:1, :x, 1)]), "")
+        @test findall(pat, a) == findall(pat, s)
+        for i in (eachindex(s)..., ncodeunits(s) + 1)
+            @test findnext(pat, a, i) == findnext(pat, s, i)
+            @test findprev(pat, a, i) == findprev(pat, s, i)
+        end
+        @test Base.unannotate.(split(a, pat)) == split(s, pat)
+        @test Base.unannotate.(rsplit(a, pat)) == rsplit(s, pat)
+    end
+    @test Base.annotations.(split(astr, ','; limit=2)) ==
+        Base.annotations.([SubString(astr, 1, 3), SubString(astr, 6, lastindex(astr))])
+    # Other predicates can look at the annotations
+    @test findall(c -> !isempty(Base.annotations(c)), Base.AnnotatedString("abcd", [(2:3, :x, 1)])) == [2, 3]
+    # The annotations are not read for each character, or copied for each part. Count allocations and
+    # not bytes, which for a large `Memory` depend on how much `malloc` gives
+    let str(n) = Base.AnnotatedString("ab\n"^1000, [(3i+1:3i+2, :x, i) for i in 0:n-1]),
+        none = str(0), many = str(999)
+        allocs(f, s) = @allocations f(s)
+        for f in (split, s -> split(s, '\n'), s -> split(s, "b\n"), s -> rsplit(s, ('\n', ' ')), s -> rsplit(s, "b\n"),
+                  s -> findall('\n', s), s -> Base.AnnotatedString(SubString(s, 2998, 2999)))
+            allocs(f, none)
+            @test allocs(f, many) == allocs(f, none)
+        end
+    end
+end
+
 @testset "Unicode" begin
     for words in (["ᲃase", "cɦɒnɡeȿ", "can", "CHⱯNGE", "Сodeunıts"],
                   ["Сodeunıts", "ᲃase", "cɦɒnɡeȿ", "can", "CHⱯNGE"])
