@@ -5682,7 +5682,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
             }
         }
         else if (fld.typ == (jl_value_t*)jl_long_type) {
-            if (ctx.vaSlot > 0) {
+            if (ctx.vaSlot > 0 && (order == jl_memory_order_notatomic || order == jl_memory_order_unspecified)) {
                 // optimize VA tuple
                 if (LoadInst *load = dyn_cast_or_null<LoadInst>(obj.V)) {
                     if (load->getPointerOperand() == ctx.slots[ctx.vaSlot].boxroot && ctx.argArray) {
@@ -5729,12 +5729,9 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                     // For tuples, we can emit code even if we don't know the exact
                     // type (e.g. because we don't know the length). This is possible
                     // as long as we know that all elements are of the same (leaf) type.
+                    if (order != jl_memory_order_notatomic && order != jl_memory_order_unspecified)
+                        return false; // the builtin throws the error for the order, but a BoundsError first
                     jl_cgval_t ptrobj = obj.isboxed ? obj : value_to_pointer(ctx, obj);
-                    if (order != jl_memory_order_notatomic && order != jl_memory_order_unspecified) {
-                        emit_atomic_error(ctx, "getfield: non-atomic field cannot be accessed atomically");
-                        *ret = jl_cgval_t(); // unreachable
-                        return true;
-                    }
                     // Determine which was the type that was homogeneous
                     jl_value_t *jt = jl_tparam0(utt);
                     if (jl_is_vararg(jt))
@@ -5759,6 +5756,10 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                             0, nullptr, nullptr, jl_aliasinfo_t(), fenced);
                     return true;
                 }
+
+                bool maybeatomic = !jl_struct_try_layout(utt) || utt->name->atomicfields != NULL;
+                if (order != jl_memory_order_unspecified && !(order == jl_memory_order_notatomic && !maybeatomic))
+                    return false; // whether the order is allowed depends on the field
 
                 // Unknown object, but field known to be integer
                 vidx = ctx.builder.CreateSub(vidx, ConstantInt::get(ctx.types().T_size, 1));

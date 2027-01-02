@@ -338,6 +338,44 @@ test_field_orderings(Pair{NTuple{3,Float64},NTuple{3,Real}}((10.5,11.5,12.5), (3
 test_field_orderings(10.0, 20.0)
 test_field_orderings(NaN, Inf)
 
+# If the field is not known when compiling, neither is whether the order is allowed
+@noinline get_monotonic(x, i) = getfield(x, i, :monotonic)
+@noinline get_not_atomic(x, i) = getfield(x, i, :not_atomic)
+@noinline get_monotonic_any(x::Ref{Any}, i::Int) = getfield(x[], i, :monotonic)
+@noinline get_not_atomic_any(x::Ref{Any}, i::Int) = getfield(x[], i, :not_atomic)
+@noinline get_monotonic_vararg(i, xs...) = getfield(xs, i, :monotonic)
+@noinline get_monotonic_length(x::Ref{Tuple{Vararg{Int}}}, i::Int) = getfield(x[], i, :monotonic)
+struct IntAndAny
+    x::Int
+    y::Any
+end
+@testset "getfield order for a field only known at runtime" begin
+    nonatomic = ConcurrencyViolationError("getfield: non-atomic field cannot be accessed atomically")
+    atomic = ConcurrencyViolationError("getfield: atomic field cannot be accessed non-atomically")
+    for r in (ARefxy{Int}(1, 2), ARefxy{Any}(1, 2)), (x, y) in ((1, 2), (:x, :y))
+        @test get_monotonic(r, x) === 1
+        @test_throws nonatomic get_monotonic(r, y)
+        @test_throws atomic get_not_atomic(r, x)
+        @test get_not_atomic(r, y) === 2
+    end
+    let r = Ref{Any}(ARefxy{Int}(1, 2))
+        @test get_monotonic_any(r, 1) === 1
+        @test_throws nonatomic get_monotonic_any(r, 2)
+        @test_throws atomic get_not_atomic_any(r, 1)
+        @test get_not_atomic_any(r, 2) === 2
+    end
+    for x in ((1, 2), (1, 2.0), (1, "a"), ("a", "b"), (nothing, nothing), (1, nothing), IntAndAny(1, 2), Refxy(1, 2))
+        @test_throws nonatomic get_monotonic(x, 1)
+        @test_throws nonatomic get_monotonic_any(Ref{Any}(x), 1)
+        @test get_not_atomic(x, 1) === getfield(x, 1)
+        @test_throws BoundsError get_monotonic(x, 3)
+    end
+    @test_throws nonatomic get_monotonic_vararg(1, 1, 2)
+    @test_throws nonatomic get_monotonic_vararg(1, 1, "a")
+    @test_throws nonatomic get_monotonic_vararg(1, "a", "b")
+    @test_throws BoundsError get_monotonic_length(Ref{Tuple{Vararg{Int}}}((1, 2)), 3)
+end
+
 @noinline function _test_field_undef(r)
     r = r[]
     TT = fieldtype(typeof(r), :x)
