@@ -2207,3 +2207,23 @@ function condition_changes_type(k)
     end
 end
 @test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))
+
+# `:new` on `Core.apply_type(S, T)` must not be marked removable when `S` or `T` may contain free `TypeVar`s
+struct ApplyTypeNewBox{T}
+    x::Int
+end
+struct ApplyTypeNewBox2{T, S}
+    x::Int
+end
+const ApplyTypeNewFreeTV = let T = TypeVar(:T), X = TypeVar(:X)
+    UnionAll(T, ApplyTypeNewBox2{T, X})
+end
+@eval apply_type_new_freetv_ctor(n::Int) = ($(Expr(:new, :(Core.apply_type($ApplyTypeNewFreeTV, n)), 1)); :ok)
+let f_any(v::Vector{Any}) = (ApplyTypeNewBox{v[1]}(1); :ok),
+    f_dt(T::DataType) = (ApplyTypeNewBox{T}(1); :ok),
+    f_sub(T::Type{<:Real}) = (ApplyTypeNewBox{T}(1); :ok)
+    @test any(isnew, code_typed1(f_any, (Vector{Any},)).code)
+    @test any(isnew, code_typed1(f_dt, (DataType,)).code)
+    @test any(isnew, code_typed1(f_sub, (Type{<:Real},)).code)
+    @test any(isnew, code_typed1(apply_type_new_freetv_ctor, (Int,)).code)
+end
