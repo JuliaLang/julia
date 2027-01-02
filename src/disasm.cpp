@@ -148,6 +148,7 @@ public:
             verbosity = output_none;
         }
     }
+    bool isEnabled() const JL_NOTSAFEPOINT { return verbosity != output_none; }
 
     void emit_finish(raw_ostream &Out) JL_NOTSAFEPOINT;
     void emit_lineinfo(raw_ostream &Out, SmallVectorImpl<DILineInfo> &DI) JL_NOTSAFEPOINT;
@@ -369,7 +370,7 @@ public:
 void LineNumberAnnotatedWriter::emitFunctionAnnot(
       const Function *F, formatted_raw_ostream &Out)
 {
-    if (F->hasFnAttribute("julia.fsig")) {
+    if (LinePrinter.isEnabled() && F->hasFnAttribute("julia.fsig")) {
         auto sig = F->getFnAttribute("julia.fsig").getValueAsString();
         Out << "; Function Signature: " << sig << "\n";
     }
@@ -1265,6 +1266,12 @@ jl_value_t *jl_dump_function_asm_impl(jl_llvmf_dump_t* dump, char emit_mc, const
             // add a nounwind attribute to get rid of cfi instructions
             if (!raw)
                 f->addFnAttr(Attribute::NoUnwind);
+            // without debug records, the AsmPrinter has no DEBUG_VALUE comments to print
+            if (!emit_mc && StringRef("none") == debuginfo) {
+                for (BasicBlock &BB : *f)
+                    for (Instruction &I : BB)
+                        I.dropDbgRecords();
+            }
         });
         auto TMBase = jl_ExecutionEngine->cloneTargetMachine();
         CodeGenTargetMachineImpl *TM = static_cast<CodeGenTargetMachineImpl*>(TMBase.get());
