@@ -87,6 +87,8 @@ Command-line option changes
 * `--code-coverage=@<paths>` and `--track-allocation=@<paths>` accept a list of paths ([#54698]).
 * The experimental `--trim` option has been removed. Existing trim support is still available
   via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
+* `--handle-signals=no` starts Julia with one thread by default, and is now an error if more are
+  requested. Garbage collection crashed if another thread was running ([#59148]).
 
 Multi-threading changes
 -----------------------

@@ -555,6 +555,30 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
     # Combining --threads and invalid -C should yield a decent error
     @test errors_not_signals(`$exename -t 2 -C invalidtarget`)
 
+    # The GC cannot stop other threads without Julia's signal handlers, so
+    # `--handle-signals=no` allows only one, and that is its default (#59148)
+    let code = "print(Threads.nthreads(:interactive), Threads.nthreads(:default))"
+        nosignals = `$exename --handle-signals=no`
+        withenv("JULIA_NUM_THREADS" => nothing) do
+            @test read(`$nosignals -e $code`, String) == "01"
+            # threads that only the GC uses are fine
+            @test read(`$nosignals --gcthreads=2,1 -e $code`, String) == "01"
+        end
+        for nt in ("2", "1,1", "2,0")
+            withenv("JULIA_NUM_THREADS" => "1") do
+                v = readchomperrors(`$nosignals -t $nt -e $code`)
+                @test !v[1]
+                @test contains(v[3], "Cannot use `--handle-signals=no` with multiple threads")
+            end
+            withenv("JULIA_NUM_THREADS" => nt) do
+                v = readchomperrors(`$nosignals -e $code`)
+                @test !v[1]
+                @test contains(v[3], "Cannot use `--handle-signals=no` with multiple threads")
+                @test read(`$nosignals -t1 -e $code`, String) == "01"
+            end
+        end
+    end
+
     # --procs
     @test readchomp(`$exename -q -p 2 -e "println(nworkers())"`) == "2"
     mktemp() do file, io

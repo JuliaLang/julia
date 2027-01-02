@@ -905,7 +905,7 @@ end
                 ccall(:raise, Cint, (Cint,), Base.SIGHUP)
                 sleep(600)
                 """
-            p = run(pipeline(`$(Base.julia_cmd()) --startup-file=no --handle-signals=no -e $script`), wait=false)
+            p = run(pipeline(`$(Base.julia_cmd()) -t1 --startup-file=no --handle-signals=no -e $script`), wait=false)
             watchdog = Timer(300) do _
                 kill(p, Base.SIGKILL)
             end
