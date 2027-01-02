@@ -280,7 +280,7 @@ Base.@kwdef mutable struct PrecompileSession
     configs::Vector{Config}
     io::IOContext
     logio::IOContext
-    logcalls::Union{Nothing, CoreLogging.LogLevel}
+    logcalls::CoreLogging.LogLevel # always set: loading can merge a request into any session
     fancyprint::Bool
     brief::Bool # only the header, reasons, failures and summary, without a line per package
     hascolor::Bool
@@ -1360,8 +1360,8 @@ function broadcast_signal(sig::Int32)
 end
 broadcast_signal(sig::Integer) = broadcast_signal(Int32(sig))
 
-# Record that `pkg` will not be precompiled by this session (e.g. missing source,
-# `__precompile__(false)`), so watchers waiting for it are released promptly.
+# Record that `pkg` will not be precompiled by this session (e.g. missing source),
+# so watchers waiting for it are released promptly.
 function mark_completed_pkgid!(pkg::PkgId)
     @lock BG @lock BG.pkg_done begin
         push!(BG.completed_pkgids, pkg)
@@ -2624,7 +2624,6 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
     priorities = SchedulePriorities(direct_deps, sourcespecs)
     for (pkg, deps) in direct_deps
         sourcespec = sourcespecs[pkg]
-        cachepaths = sourcespec === nothing ? String[] : cachefile_candidates(pkg, sourcespec)
         single_requested_pkg = length(requested_pkgs) == 1 &&
             (pkg in requested_pkgids || pkg.name in pkg_names)
         for config in configs
@@ -2639,22 +2638,24 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                 notify(job.done)
                 continue
             end
-            if from_loading && single_requested_pkg && occursin(r"\b__precompile__\(\s*false\s*\)", read(sourcespec.path, String))
-                @lock s.print_lock begin
-                    Base.@logmsg s.logcalls "Disabled precompiling $(repr(MIME"text/plain"(), pkg)) since the text `__precompile__(false)` was found in file."
-                end
-                mark_completed_pkgid!(pkg)
-                @lock s.print_lock (s.n_done += 1)
-                notify(job.done)
-                continue
-            end
             @lock BG @lock BG.pkg_done begin
                 # tasks of a cancelled run can go on when the next one has started, which has its own counts
                 BG.task === s.run && (BG.pending_pkgids[pkg] = get(BG.pending_pkgids, pkg, 0) + 1)
                 notify(BG.pkg_done)
             end
             flags, cacheflags = config
+            # What can fail belongs in the task. An exception out here would end the loop, and
+            # the tasks already started would wait forever for the packages that are left.
             task = Threads.@spawn :samepool try
+                if from_loading && single_requested_pkg && occursin(r"\b__precompile__\(\s*false\s*\)", read(sourcespec.path, String))
+                    @lock s.print_lock begin
+                        Base.@logmsg s.logcalls "Disabled precompiling $(repr(MIME"text/plain"(), pkg)) since the text `__precompile__(false)` was found in file."
+                    end
+                    # The request ends only after these. If it was merged into a run, the monitor
+                    # that shows the progress returns when this task ends, so wait for them here.
+                    foreach(dep -> wait(jobs[(dep, config)].done), deps)
+                    return
+                end
                 loaded = s.warn_loaded && (pkg in s.start_loaded_modules)
                 for dep in deps
                     wait(jobs[(dep, config)].done)
@@ -2662,6 +2663,7 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                         return
                     end
                 end
+                cachepaths = cachefile_candidates(pkg, sourcespec)
                 circular = pkg in circular_deps
                 forced = s.force && !circular && !(@lock s.print_lock pkg in s.unforced) && (s.force_stdlibs || !is_stdlib_source(sourcespec))
                 freshpath = @lock s.cache_lock Base.compilecache_freshest_path(pkg; ignore_loaded=s.ignore_loaded,
@@ -2709,23 +2711,29 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                         end
                         return
                     end
+                    name = describe_pkg(s, pkg, is_project_dep, is_serial_dep, flags, cacheflags)
                     Base.acquire(s.parallel_limiter; priority=schedule_priority(priorities, pkg), cancel=() -> should_stop(s))
 
                     # The worker gets the write end as a raw handle. Opening it here as well would
                     # bind it to our IOCP on Windows, after which every write in the worker takes a
                     # thread-pool round trip; with output-heavy packages under load that is minutes.
-                    std_rd, std_wr = Base.link_pipe(true, true)
+                    std_rd, std_wr = try
+                        Base.link_pipe(true, true)
+                    catch
+                        Base.release(s.parallel_limiter)
+                        rethrow()
+                    end
                     std_out = try
                         Base.open_pipe!(Base.PipeEndpoint(), std_rd)
                     catch
                         Base.close_pipe_sync(std_rd)
                         Base.close_pipe_sync(std_wr)
+                        Base.release(s.parallel_limiter)
                         rethrow()
                     end
                     t_monitor = Threads.@spawn :samepool precompilepkgs_monitor_std(s, pkg_config, job, std_out,
                         single_requested_pkg)
 
-                    name = describe_pkg(s, pkg, is_project_dep, is_serial_dep, flags, cacheflags)
                     try
                         @lock s.print_lock begin
                             !s.fancyprint && isempty(s.pkg_queue) && BG.monitoring && print_header(s)
@@ -2843,6 +2851,10 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                         end
                     end
                 end
+            catch err
+                # not a failure of the worker, which is handled above
+                (err isa Union{InterruptException, Base.CancellationRequest} || should_stop(s)) && rethrow()
+                @lock s.print_lock mark_failed!(job, sprint(showerror, err))
             finally
                 @lock BG @lock BG.pkg_done if BG.task === s.run
                     n = get(BG.pending_pkgids, pkg, 0) - 1
@@ -3315,19 +3327,14 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
     # and a CI log shows unexpected precompilation without per-package noise. Progress
     # animation in the background can garble other output (#59599). `-q` silences it all.
     logio = io
-    logcalls = nothing
+    logcalls = !isinteractive() && Base.JLOptions().quiet != 0 ? CoreLogging.Debug : CoreLogging.Info
     brief = false
-    if _from_loading
-        if isinteractive()
-            logcalls = CoreLogging.Info
-        elseif Base.JLOptions().quiet != 0
+    if _from_loading && !isinteractive()
+        fancyprint′ = false
+        if Base.JLOptions().quiet != 0
             logio = IOContext{IO}(devnull)
-            fancyprint′ = false
-            logcalls = CoreLogging.Debug
         else
-            fancyprint′ = false
             brief = true
-            logcalls = CoreLogging.Info
         end
     end
     fancyprint = fancyprint′

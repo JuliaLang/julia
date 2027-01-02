@@ -4407,6 +4407,30 @@ end
 has_cachefile(depot, name) =
     (dir = joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", name); isdir(dir) && any(endswith(".ji"), readdir(dir)))
 
+# If the pipe for a worker can't be opened, the next package still gets the slot.
+# Runs in a subprocess so a regression can be timed out and killed.
+Sys.isunix() && @testset "precompilepkgs without a file descriptor for a worker" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("FirstPkg", "c2300000-0000-0000-0000-000000000004", String[]),
+            ("SecondPkg", "c2300000-0000-0000-0000-000000000005", String[])])
+        script = """
+            files = IOStream[]
+            try; while true; push!(files, open("/dev/null")); end; catch; end
+            close(pop!(files)) # a pipe needs two
+            Base.Precompilation.precompilepkgs(; io=devnull)
+            """
+        cmd = `sh -c 'ulimit -n 100 && exec "$@"' sh $(Base.julia_cmd()) --startup-file=no --project=$project_path -e $script`
+        cmd = addenv(cmd, "JULIA_DEPOT_PATH" => depot, "JULIA_NUM_PRECOMPILE_TASKS" => "1")
+        errors = IOBuffer()
+        p = run(pipeline(ignorestatus(cmd); stderr=errors); wait=false)
+        timer = Timer(_ -> kill(p, Base.SIGKILL), 120)
+        wait(p)
+        close(timer)
+        @test count("EMFILE", takestring!(errors)) == 2
+    end
+end
+
 # Packages in a dependency cycle, and their dependents, are reported and skipped
 @testset "precompilepkgs with circular dependencies" begin
     mkdepottempdir() do depot
@@ -4935,6 +4959,79 @@ end
                 notify(gate)
                 touch(signal)
             end
+        end
+    end
+end
+
+# A package with `__precompile__(false)` can be loaded during a run that the user started. This is
+# logged as without a run, so not with `-q`.
+@testset "loading a package that disables precompilation during a run" for flags in (``, `-q`)
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c2200000-0000-0000-0000-000000000001", String[]),
+            ("NoPrecompilePkg", "c2200000-0000-0000-0000-000000000002", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write(joinpath(depot, "dev", "NoPrecompilePkg", "src", "NoPrecompilePkg.jl"), "__precompile__(false)\nmodule NoPrecompilePkg end")
+        script = """
+            run = @async Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOBuffer(), fancyprint=false)
+            while !isfile($(repr(started))); sleep(0.05); end
+            Timer(_ -> touch($(repr(signal))), 60) # ends the run if loading waits for it
+            using NoPrecompilePkg
+            @assert !istaskdone(run)
+            touch($(repr(signal)))
+            wait(run)
+            """
+        julia = `$(filter(!=("-q"), collect(Base.julia_cmd())))`
+        cmd = addenv(`$julia $flags --startup-file=no --color=no --project=$project_path -e $script`, "JULIA_DEPOT_PATH" => depot)
+        io = IOBuffer()
+        passed = success(pipeline(cmd; stderr=io))
+        output = String(take!(io))
+        passed &= occursin("Info: Disabled precompiling NoPrecompilePkg", output) == isempty(flags)
+        @test passed
+        passed || println(output)
+    end
+end
+
+# An error outside of a worker is reported as a failure of the package, and ends a request for it.
+# Here it comes from logging that precompilation is disabled, or from looking for cache files.
+struct ThrowingLogger <: Logging.AbstractLogger end
+Logging.min_enabled_level(::ThrowingLogger) = Logging.Debug # the level of this message with `-q`
+Logging.shouldlog(::ThrowingLogger, args...) = true
+Logging.catch_exceptions(::ThrowingLogger) = false
+Logging.handle_message(::ThrowingLogger, level, message, args...; kws...) =
+    startswith(message, "Disabled precompiling") && error("logging failed")
+@testset "merged requests for packages that fail outside of a worker" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        project_path = write_precompile_env(depot, [
+            ("BlockingPkg", "c2300000-0000-0000-0000-000000000001", String[]),
+            ("NoPrecompilePkg", "c2300000-0000-0000-0000-000000000002", String[]),
+            ("LoopPkg", "c2300000-0000-0000-0000-000000000003", String[]),
+        ])
+        write_blocking_pkg(depot, "BlockingPkg", String[], started, signal)
+        write(joinpath(depot, "dev", "NoPrecompilePkg", "src", "NoPrecompilePkg.jl"), "__precompile__(false)\nmodule NoPrecompilePkg end")
+        errors = Dict("NoPrecompilePkg" => r"NoPrecompilePkg \n *logging failed", "LoopPkg" => r"LoopPkg \n *IOError: stat")
+        Sys.iswindows() && delete!(errors, "LoopPkg") # its symlink needs privileges there
+        with_precompile_env(depot, project_path) do
+            t = @async Logging.with_logger(ThrowingLogger()) do
+                Base.Precompilation.precompilepkgs(["BlockingPkg"]; io=IOBuffer(), fancyprint=false)
+            end
+            wait_until(() -> isfile(started))
+            # `stat` throws for a link to itself
+            Sys.iswindows() || symlink("LoopPkg", joinpath(depot, "compiled", "v$(VERSION.major).$(VERSION.minor)", "LoopPkg"))
+            try
+                for name in keys(errors)
+                    request = @async Base.Precompilation.precompilepkgs([name]; _from_loading=true, io=IOBuffer(), fancyprint=false)
+                    @test timedwait(() -> istaskdone(request), 60) === :ok
+                end
+            finally
+                touch(signal)
+            end
+            @test_throws collect(values(errors)) fetch(t)
         end
     end
 end
