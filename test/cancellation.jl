@@ -553,6 +553,22 @@ end
     end
 end
 
+function _typecheck_victim(started::Threads.Atomic{Bool}, x::Base.RefValue{Any})
+    Threads.atomic_xchg!(started, true)
+    Base.@cancel_check
+    return _pure_spin(x[] isa Int ? 0 : 1)
+end
+
+@testset "a type check does not tear down the region" begin
+    if Threads.nthreads(:default) >= 2
+        started = Threads.Atomic{Bool}(false)
+        t, src = cancellable_spawn(() -> _typecheck_victim(started, Ref{Any}(1)))
+        @test timedwait(() -> started[], 30.0) == :ok
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 30.0) == :ok
+    end
+end
+
 # An effect-free (hence reset-safe) non-inlined spin that allocates every
 # iteration. Each allocation unpublishes the enclosing region around the
 # allocator (a reset-safe GC entry point) and republishes it afterwards; the
