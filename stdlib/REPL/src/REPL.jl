@@ -137,6 +137,7 @@ import .LineEdit:
     history_prev_prefix,
     history_first,
     history_last,
+    history_update,
     setmodifiers!,
     terminal,
     MIState,
@@ -1022,6 +1023,7 @@ function add_history(hist::REPLHistoryProvider, s::PromptState)
     mode = mode_idx(hist, LineEdit.mode(s))
     !isempty(hist.history) && isequal(mode, hist.history[end].mode) &&
         str == hist.history[end].content && return
+    history_update(hist)
     entry = HistEntry(mode, now(UTC), str, 0)
     push!(hist.history, entry)
     nothing
@@ -1086,6 +1088,19 @@ function history_do_initialize(hist::REPLHistoryProvider)
     true
 end
 
+# Read the entries that other sessions have added to the history file. While a new line is
+# being entered, `cur_idx` is one past the last entry, and must stay there when the history
+# grows. `push!` and `runsearch` read new entries as well, so call this before them.
+function history_update(hist::REPLHistoryProvider)
+    history_do_initialize(hist) && return nothing
+    at_new_line = hist.cur_idx == length(hist.history) + 1
+    update!(hist.history)
+    if at_new_line
+        hist.cur_idx = length(hist.history) + 1
+    end
+    nothing
+end
+
 function history_prev(s::LineEdit.MIState, hist::REPLHistoryProvider,
                       num::Int=1, save_idx::Int = hist.cur_idx)
     num <= 0 && return history_next(s, hist, -num, save_idx)
@@ -1134,8 +1149,10 @@ history_first(s::LineEdit.MIState, hist::REPLHistoryProvider) =
     history_prev(s, hist, hist.cur_idx - 1 -
                  (hist.cur_idx > hist.start_idx ? hist.start_idx-1 : 0))
 
-history_last(s::LineEdit.MIState, hist::REPLHistoryProvider) =
-    history_next(s, hist, length(update!(hist.history)) - hist.cur_idx + 1)
+function history_last(s::LineEdit.MIState, hist::REPLHistoryProvider)
+    history_update(hist)
+    history_next(s, hist, length(hist.history) - hist.cur_idx + 1)
+end
 
 function history_move_prefix(s::LineEdit.PrefixSearchState,
                              hist::REPLHistoryProvider,
