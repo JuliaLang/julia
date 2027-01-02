@@ -615,3 +615,23 @@ let m = methods(f_generated_lno2)[1]
         @test mgen.file |> string == @__FILE__()
     end
 end
+
+# destructured arguments are assigned if the generator uses `return`
+@generated function f_generated_destructured_return((a, b)::Tuple{T, T}; c=0) where {T}
+    if T <: Integer
+        return :(a + b + c)
+    end
+    :(a * b + c)
+end
+@test f_generated_destructured_return((1, 2)) === 3
+@test f_generated_destructured_return((1, 2); c=3) === 6
+@test f_generated_destructured_return((3.0, 2.0)) === 6.0
+
+function f_partially_generated_destructured_return((; x, y))
+    if @generated
+        return :(x - y)
+    else
+        return x - y
+    end
+end
+@test f_partially_generated_destructured_return((y=1, x=3)) === 2

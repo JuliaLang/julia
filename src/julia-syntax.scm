@@ -348,6 +348,21 @@
 (define (non-generated-version body)
   (generated-part- body #f))
 
+;; A `return` in the `then` part of `if @generated` leaves the generator before the
+;; quoted code around it is built, so add `stmts` to each returned expression as well.
+(define (prepend-to-generated-returns body stmts)
+  (define (fix-returns x)
+    (cond ((or (atom? x) (quoted? x) (function-def? x)) x)
+          ((eq? (car x) 'return)
+           `(return ,(julia-bq-macro
+                      `(block ,@stmts ($ (block ,@(map fix-returns (cdr x))))))))
+          (else (cons (car x) (map fix-returns (cdr x))))))
+  (cond ((or (atom? body) (quoted? body) (function-def? body)) body)
+        ((if-generated? body)
+         `(if ,(cadr body) ,(fix-returns (caddr body)) ,(cadddr body)))
+        (else (cons (car body)
+                    (map (lambda (e) (prepend-to-generated-returns e stmts)) (cdr body))))))
+
 ;; Remove and return the line number for the start of the function definition
 (define (maybe-remove-functionloc! body)
   (let* ((prologue (extract-method-prologue body))
@@ -1227,7 +1242,11 @@
                   (farg    (if (decl? argname)
                                (adj-decl argname)
                                `(|::| |#self#| (call (core TypeEqOf) ,argname))))
-                  (body       (insert-after-meta body (cdr argl-stmts)))
+                  (body       (if (null? (cdr argl-stmts))
+                                  body
+                                  (insert-after-meta
+                                   (prepend-to-generated-returns body (cdr argl-stmts))
+                                   (cdr argl-stmts))))
                   (argl    (cdr argl))
                   (argl    (fix-arglist
                             (arglist-unshift argl farg)

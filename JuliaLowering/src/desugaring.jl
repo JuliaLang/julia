@@ -2553,6 +2553,36 @@ function method_def_sparams(ctx, src, tvs)
     @ast ctx src [:block out...]
 end
 
+# A `return` in the generator leaves it before the quoted code around the
+# `if @generated` is built, so the assignments of the destructured args (`ex`)
+# need to be added to each returned expression as well.  `body` is the quoted
+# macro AST in which every `syntaxunquote` is a part of the generator.
+prepend_generated_returns(ctx, body, ex) = @stm body begin
+    (_, when=is_leaf(body)||is_quoted(body)) -> body
+    [:syntaxunquote gen] ->
+        @ast ctx body [:syntaxunquote _prepend_returns(ctx, body, gen, ex)]
+    _ -> mapchildren(x->prepend_generated_returns(ctx, x, ex), body)
+end
+
+_prepend_returns(ctx, unquote, st, ex) = @stm st begin
+    (_, when=is_leaf(st)||is_quoted(st)) -> st
+    [:function _...] -> st
+    ([:(=) call _], when=is_eventually_call(call)) -> st
+    [:-> _...] -> st
+    [:return _...] -> let val = numchildren(st) == 0 ? @ast(ctx, st, (::nothing)) :
+            _prepend_returns(ctx, unquote, st[1], ex)
+        is_flisp_compat(unquote) ||
+            (val = @ast ctx st [:call generated_assert_syntax::value val])
+        @ast ctx st [:return expand_syntaxquote(
+            ctx, @ast ctx ex [:block ex [:syntaxunquote(unquote) val]])]
+    end
+    _ -> mapchildren(x->_prepend_returns(ctx, unquote, x, ex), st)
+end
+
+# Undo `est_to_dst_ident` for the `_` in destructured args
+placeholders_to_est(st) = head(st) === :placeholder ?
+    @mknode(st; head=:identifier) : mapchildren(placeholders_to_est, st)
+
 # Hack: Normally just (block ex body), but needs special handling due to
 # pre-quoted parts of generated function body, where we need to prepend
 # desugarable AST to macro AST.  Fortunately there are only two places (meta
@@ -2565,8 +2595,11 @@ function prepend_function_body(ctx, body, ex)
                     @ast ctx ex [:meta "nkw"::identifier n]
                 # destructured arg assignments
                 [:block stmts... [:nothing]] ->
-                    @ast ctx ex [:block stmts...]
+                    @ast ctx ex [:block mapsyntax(placeholders_to_est, stmts)...]
                 _ -> @jl_assert false (ex, "unexpected prepend_function_body")
+            end
+            if head(ex) === :block # nkw is only read from the non-generated body
+                gen = prepend_generated_returns(ctx, gen, ex_est)
             end
             @ast ctx body [:_generated_body
                 [:syntaxquote [:block ex_est gen]] [:block ex nongen]]
