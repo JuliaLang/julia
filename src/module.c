@@ -102,7 +102,8 @@ struct implicit_search_resolution {
     int saw_cycle;
     int should_be_reexported;  // Set if resolved through a using with JL_MODULE_USING_REEXPORT
     //// Not semantic, but used for reflection.
-    // If non-null, the unique module from which this binding was imported
+    // If non-null, the module from which this binding was imported. If several modules provide the
+    // same binding or constant, this is the one of the earliest `using`.
     jl_module_t *debug_only_import_from;
     // If non-null, the unique binding imported. For PARTITION_KIND_IMPLICIT_GLOBAL, always matches binding_or_const.
     // Must have trust_cache = 0.
@@ -174,9 +175,8 @@ static void update_implicit_resolution(struct implicit_search_resolution *to_upd
         // import was (`impstate`/`depimpstate` keep deprecated and non-deprecated resolutions
         // apart, so this only OR-s together same-strength imports).
         to_update->deprecation_flags |= resolution.deprecation_flags;
-        if (resolution.debug_only_import_from != to_update->debug_only_import_from) {
-            to_update->debug_only_import_from = NULL;
-        }
+        // The `using`s are visited from the last to the first, so this keeps the earliest
+        to_update->debug_only_import_from = resolution.debug_only_import_from;
         if (resolution.debug_only_ultimate_binding != to_update->debug_only_ultimate_binding) {
             to_update->debug_only_ultimate_binding = NULL;
         }
@@ -1295,16 +1295,19 @@ JL_DLLEXPORT jl_value_t *jl_get_existing_strong_gf(jl_binding_t *b, size_t new_w
         jl_module_t *from = jl_binding_dbgmodule(b);
         if (should_error) {
             jl_errorf("invalid method definition in %s: function %s.%s must be explicitly imported to be extended",
-                        jl_module_debug_name(b->globalref->mod), from ? jl_module_debug_name(from) : "<multiple modules>", jl_symbol_name(b->globalref->name));
+                        jl_module_debug_name(b->globalref->mod), jl_module_debug_name(from), jl_symbol_name(b->globalref->name));
         }
         else if (!(jl_atomic_fetch_or_relaxed(&b->flags, BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION) &
                                               BINDING_FLAG_DID_PRINT_IMPLICIT_IMPORT_ADMONITION)) {
-            jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n"
-                                 "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
+            jl_printf(JL_STDERR, "WARNING: Constructor for type \"%s\" was extended in `%s` without explicit qualification or import.\n",
+                jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod));
+            int line = jl_atomic_load_relaxed(&jl_lineno);
+            if (line > 0)
+                jl_printf(JL_STDERR, "  likely near %s:%d\n", jl_atomic_load_relaxed(&jl_filename), line);
+            jl_printf(JL_STDERR, "  NOTE: Assumed \"%s\" refers to `%s.%s`. This behavior is deprecated and may differ in future versions.\n"
                                  "  NOTE: This behavior may have differed in Julia versions prior to 1.12.\n"
                                  "  Hint: If you intended to create a new generic function of the same name, use `function %s end`.\n"
                                  "  Hint: To silence the warning, qualify `%s` as `%s.%s` in the method signature or explicitly `import %s: %s`.\n",
-                jl_symbol_name(b->globalref->name), jl_module_debug_name(b->globalref->mod),
                 jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
                 jl_symbol_name(b->globalref->name), jl_symbol_name(b->globalref->name), jl_module_debug_name(from), jl_symbol_name(b->globalref->name),
                 jl_module_debug_name(from), jl_symbol_name(b->globalref->name));

@@ -4640,6 +4640,25 @@ module FuncDecl57546
     @test isempty(methods(Any))
 end
 
+# The warning about a constructor for a type that was not explicitly imported names the source
+# location (#58372) and, if several modules export the type, one that has it (#58552)
+module ConstructorWarning
+    using Test
+    module Def; export T; struct T end; end
+    module Alias; using ..Def; export Al; const Al = T; end
+    module A; using ..Def, ..Alias; export T, Al, =>; end
+    module B; using ..Def, ..Alias; export T, Al; end
+    module UseAB; using ..A, ..B; end
+    module UseDefA; using ..Def, ..A; end
+    @test_warn(["`UseAB` without explicit qualification or import.\n  likely near some file.jl:3\n",
+                "qualify `T` as `A.T`"],
+               include_string(UseAB, "\n\nT(x::Int) = T()\n", "some file.jl"))
+    @test_warn "qualify `Al` as `A.Al`" @eval UseAB Al(x::Int8) = T()
+    @test_warn "qualify `T` as `Def.T`" @eval UseDefA T(x::Int16) = T()
+    @test_throws "function Base.=> must be explicitly imported" @eval UseAB (a::Int => b::T) = 1
+    @test_throws "imported variable A.T from module UseAB" setglobal!(UseAB, :T, 1)
+end
+
 # #57334
 let
     x57334 = Ref(1)
