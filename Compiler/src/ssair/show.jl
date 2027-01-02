@@ -697,7 +697,7 @@ function statement_indices_to_labels(stmt, cfg::CFG)
         stmt = GotoNode(block_for_inst(cfg, stmt.label))
     elseif stmt isa PhiNode
         e = stmt.edges
-        stmt = PhiNode(Int32[block_for_inst(cfg, Int(e[i])) for i in 1:length(e)], stmt.values)
+        stmt = PhiNode(Int32[e[i] == 0 ? 0 : block_for_inst(cfg, Int(e[i])) for i in 1:length(e)], stmt.values)
     end
     return stmt
 end

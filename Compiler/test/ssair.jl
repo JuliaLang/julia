@@ -474,6 +474,58 @@ let code = Any[
     @test Compiler.verify_ir(ir) === nothing
 end
 
+# The first block can be the header of a loop. Then its φ-nodes have an edge from the function
+# entry (0), which has to stay.
+let src = make_codeinfo(Any[
+        PhiNode(Int32[0, 2], Any[1, 2]),
+        GotoIfNot(Argument(2), 1),
+        ReturnNode(SSAValue(1)),
+    ]; ssavaluetypes=Any[Int, Any, Any], slottypes=Any[Tuple{}, Bool])
+    @test occursin("φ (#0 => 1, #1 => 2)", sprint(Compiler.IRShow.show_ir, src))
+    for pass in (ir -> Compiler.compact!(ir, true), Compiler.cfg_simplify!)
+        ir = pass(Compiler.inflate_ir(src, src.slottypes))
+        Compiler.verify_ir(ir)
+        @test Core.OpaqueClosure(ir)(true) === 1
+    end
+end
+# If the loop never repeats, only that edge is left. The inliner must not put such a φ-node into
+# the middle of a block, also if a constant comes before it, as after semi-concrete evaluation.
+let ir = make_ircode(Any[7, PhiNode(Int32[0], Any[false]), ReturnNode(SSAValue(2))])
+    @test Compiler.needs_split_before(ir)
+end
+function gen_entry_phi(world::UInt, source, _, _)
+    x = SlotNumber(3)
+    ci = make_codeinfo(Any[
+        Expr(:isdefined, x),
+        Expr(:call, GlobalRef(@__MODULE__, :entry_phi_use), SSAValue(1)),
+        Expr(:(=), x, 1),
+        # only SROA finds out that this doesn't go back to the start
+        Expr(:new, Base.RefValue{Bool}, true),
+        Expr(:call, getfield, SSAValue(4), 1),
+        GotoIfNot(SSAValue(5), 1),
+        ReturnNode(nothing),
+    ]; slottypes=Any[Any, Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :arg, :x]
+    ci.nargs = 2
+    ci.isva = false
+    return ci
+end
+@eval function entry_phi(arg)
+    $(Expr(:meta, :generated, gen_entry_phi))
+    $(Expr(:meta, :generated_only))
+    #= no body =#
+end
+Base.@assume_effects :nothrow :notaskstate @noinline entry_phi_use(x) = (Base.donotdelete(x); nothing)
+entry_phi_call(c::Bool) = (entry_phi_use(c ? 1 : 2); entry_phi(3))
+entry_phi_finalizer(c::Bool) = (entry_phi_use(c ? 1 : 2); finalizer(entry_phi, Ref(3)); nothing)
+let ir = only(Base.code_ircode(entry_phi_call, (Bool,)))[1]
+    @test !any(isinvoke(:entry_phi), ir.stmts.stmt)
+    @test Compiler.verify_ir(ir) === nothing
+end
+let ir = only(Base.code_ircode(entry_phi_finalizer, (Bool,)))[1]
+    @test Compiler.verify_ir(ir) === nothing
+end
+
 # issue #37919
 let ci = only(code_lowered(()->@isdefined(_not_def_37919_), ()))
     ir = Compiler.inflate_ir(ci)
