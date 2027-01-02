@@ -285,7 +285,8 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
             q, qq = nq, q
         catch e
             isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-            (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+            # without a `typemax` (e.g. for `BigInt`, if `a` is infinite) there is no bound to fit
+            (!hastypemax(T) || a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
             # find best semiconvergent that fits in T
             ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
             ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
@@ -315,7 +316,7 @@ function rationalize(::Type{T}, x::AbstractFloat, tol::Real) where T<:Integer
         return np // nq
     catch e
         isa(e,InexactError) || isa(e,OverflowError) || rethrow()
-        (a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
+        (!hastypemax(T) || a ≤ 2 || ((-p == p) && (p < 0))) && return p // q
         ia_p = iszero(p) ? typemax(T) : fld(typemax(T) - abs(pp), abs(p))
         ia_q = iszero(q) ? typemax(T) : fld(typemax(T) - qq, q)
         ia = min(ia_p, ia_q)
