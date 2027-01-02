@@ -4649,6 +4649,19 @@ Base.iterate(::Iterator27434, ::Any) = nothing
 @test @inferred((1, 2, 3) == (1, 2, 3))
 @test only(Base.return_types(splat27434, Tuple{typeof(Iterators.repeated(1))})) == Union{}
 
+# A splat in a cycle with `iterate`: the call has to be inferred again when more is known about
+# what `iterate` returns, even though the type of the call is already `Any`
+struct RecursiveSplat; n::Int; end
+@noinline count_splatted(xs...) = Base.inferencebarrier(length(xs))
+splat_recursively(itr) = count_splatted(itr...)
+function Base.iterate(itr::RecursiveSplat, state::Int=0)
+    itr.n == 0 && return nothing
+    x = splat_recursively(RecursiveSplat(itr.n - 1))
+    return state == 0 ? (x, 1) : nothing
+end
+@test splat_recursively(RecursiveSplat(0)) == 0
+@test splat_recursively(RecursiveSplat(1)) == 1
+
 # issue #32465
 let rt = Base.return_types(splat27434, (NamedTuple{(:x,), Tuple{T}} where T,))
     @test rt == Any[Tuple{Any}]
