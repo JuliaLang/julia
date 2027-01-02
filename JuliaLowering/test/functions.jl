@@ -2137,6 +2137,14 @@ end
     end
     """; edition) == (Int, UInt8, Float64)
 
+    # A closure needs the typevar of `T`, which generated code is lowered without
+    @test_throws "`@generated` functions may not contain closures" jl_eval(test_mod, """
+    begin
+        @generated f_gen_closure(x::T) where {T} = @legacy_quote_to_syntax :(y -> T)
+        f_gen_closure(1)
+    end
+    """; edition)
+
     @test jl_eval(test_mod, raw"""
     begin
         function f_partially_gen(x::NTuple{N,T}) where {N,T}
