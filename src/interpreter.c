@@ -20,7 +20,8 @@ typedef struct JL_GC_TRACKED_TYPE {
     jl_code_instance_t *ci; // CodeInstance we're executing (for generated functions)
     jl_module_t *module; // context for globals
     jl_value_t **locals; // slots for holding local slots and ssavalues
-    jl_svec_t *sparam_vals; // method static parameters, if eval-ing a method body
+    jl_svec_t *sparam_vals; // static parameters of the method; empty for a top-level thunk, NULL
+                            // for an opaque closure or a bare top-level expression
     size_t ip; // Leak the currently-evaluating statement index to backtrace capture
     int preevaluation; // use special rules for pre-evaluating expressions (deprecated--only for ccall handling)
     int continue_at; // statement index to jump to after leaving exception handler (0 if none)
@@ -89,8 +90,11 @@ STATIC_INLINE jl_value_t *eval_value(jl_value_t *e, interpreter_state *s) JL_CAN
 {
     if (jl_is_ssavalue(e)) {
         size_t id = ((jl_ssavalue_t*)e)->id - 1;
-        if (id < s->nssa && s->locals != NULL)
-            return s->locals[s->nslots + id];
+        if (id < s->nssa && s->locals != NULL) {
+            jl_value_t *v = s->locals[s->nslots + id];
+            if (v != NULL)
+                return v;
+        }
     }
     else if (jl_is_slotnumber(e) || jl_is_argument(e)) {
         size_t n = jl_slot_number(e) - 1;
@@ -105,6 +109,19 @@ STATIC_INLINE jl_value_t *eval_value(jl_value_t *e, interpreter_state *s) JL_CAN
     }
     return eval_value_full(e, s);
 }
+
+// Evaluate the operand of a node that only copies it. If this is an undefined SSA value (NULL),
+// the copy is undefined as well, which is valid if nothing uses it.
+STATIC_INLINE jl_value_t *eval_copied_value(jl_value_t *e, interpreter_state *s) JL_CANSAFEPOINT
+{
+    if (jl_is_ssavalue(e)) {
+        size_t id = ((jl_ssavalue_t*)e)->id - 1;
+        if (id < s->nssa && s->locals != NULL)
+            return s->locals[s->nslots + id];
+    }
+    return eval_value(e, s);
+}
+
 static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip, int toplevel) JL_CANSAFEPOINT;
 
 // method definition form
@@ -260,7 +277,7 @@ static void frame_set_src(interpreter_state *s, jl_code_info_t *src) JL_NOTSAFEP
 
 static void eval_stmt_value(jl_value_t *stmt, interpreter_state *s) JL_CANSAFEPOINT
 {
-    jl_value_t *res = eval_value(stmt, s);
+    jl_value_t *res = eval_copied_value(stmt, s); // `stmt` can be just an SSA value
     s->locals[s->nslots + s->ip] = res;
 }
 
@@ -287,8 +304,11 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         ssize_t id = ((jl_ssavalue_t*)e)->id - 1;
         if (src == NULL || id >= s->nssa || id < 0 || s->locals == NULL)
             jl_error("access to invalid SSAValue");
-        else
-            return s->locals[s->nslots + id];
+        jl_value_t *v = s->locals[s->nslots + id];
+        // a top-level thunk: a method has `sites`, and an opaque closure has no `sparam_vals`
+        if (v == NULL && s->sites == NULL && s->sparam_vals != NULL)
+            jl_errorf("(INTERNAL ERROR - IR Validity): SSAValue(%zd) used before it is defined", id + 1);
+        return v;
     }
     if (jl_is_slotnumber(e) || jl_is_argument(e)) {
         ssize_t n = jl_slot_number(e);
@@ -311,10 +331,11 @@ static NOINLINE jl_value_t *eval_value_full(jl_value_t *e, interpreter_state *s)
         return jl_eval_global_var(s->module, (jl_sym_t*)e, jl_current_task->world_age);
     }
     if (jl_is_pinode(e)) {
-        jl_value_t *val = eval_value(jl_fieldref_noalloc(e, 0), s);
+        jl_value_t *val = eval_copied_value(jl_fieldref_noalloc(e, 0), s);
 #ifndef JL_NDEBUG
         JL_GC_PUSH1(&val);
-        jl_typeassert(val, jl_fieldref_noalloc(e, 1));
+        if (val)
+            jl_typeassert(val, jl_fieldref_noalloc(e, 1));
         JL_GC_POP();
 #endif
         return val;
@@ -605,7 +626,7 @@ static NOINLINE size_t eval_phi_slow(jl_array_t *stmts, interpreter_state *s, si
                 jl_array_t *values = (jl_array_t*)jl_fieldref_noalloc(e, 1);
                 val = jl_array_ptr_ref(values, edge);
                 if (val)
-                    val = eval_value(val, s);
+                    val = eval_copied_value(val, s);
             }
             phis[i] = val;
         }
@@ -745,7 +766,7 @@ static jl_value_t *eval_body(jl_array_t *stmts, interpreter_state *s, size_t ip,
         else if (jl_is_upsilonnode(stmt)) {
             jl_value_t *val = jl_fieldref_noalloc(stmt, 0);
             if (val)
-                val = eval_value(val, s);
+                val = eval_copied_value(val, s);
             jl_value_t *phic = s->locals[s->nslots + ip];
             assert(jl_is_ssavalue(phic));
             ssize_t id = ((jl_ssavalue_t*)phic)->id - 1;
