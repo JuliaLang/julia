@@ -255,6 +255,18 @@ display_error(er, bt=nothing) = display_error(stderr, er, bt)
 # N.B.: Any functions starting with __repl_entry cut off backtraces when printing in the REPL.
 @noinline __repl_entry_client_eval(mod::Module, @nospecialize(ast)) = Core.eval(mod, ast)
 
+# Call `f(args...)`, which runs user code, in a fresh ^C epoch (an evaluation source, so
+# leftovers stay session-sweepable). A ^C then cancels the call, but not the scope of the
+# caller, which goes on after it. Leaves no epoch installed.
+function call_in_evaluation_epoch(@nospecialize(f), @nospecialize(args...))
+    try
+        return ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
+                                  invokelatest(f, args...))
+    finally
+        sigint_close_episode!()
+    end
+end
+
 function eval_user_input(errio, @nospecialize(ast), show_value::Bool)
     errcount = 0
     lasterr = nothing
@@ -267,24 +279,16 @@ function eval_user_input(errio, @nospecialize(ast), show_value::Bool)
             if lasterr !== nothing
                 lasterr = scrub_repl_backtrace(lasterr)
                 istrivialerror(lasterr) || setglobal!(Base.MainInclude, :err, lasterr)
-                # error display (user-extensible show methods) runs in a
-                # fresh ^C epoch: the failed evaluation's cancelled epoch
-                # must not poison it, and a stuck printout is cancellable
-                try
-                    ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
-                                       invokelatest(display_error, errio, lasterr))
-                finally
-                    sigint_close_episode!()
-                end
+                call_in_evaluation_epoch(display_error, errio, lasterr)
             else
-                value = __repl_entry_client_eval(Main, ast)
+                value = call_in_evaluation_epoch(__repl_entry_client_eval, Main, ast)
                 setglobal!(Base.MainInclude, :ans, value)
                 if !(value === nothing) && show_value
                     if have_color
                         print(answer_color())
                     end
                     try
-                        invokelatest(display, value)
+                        call_in_evaluation_epoch(display, value)
                     catch
                         @error "Evaluation succeeded, but an error occurred while displaying the value" typeof(value)
                         rethrow()
@@ -514,13 +518,19 @@ atreplinit(f::Function) = (pushfirst!(repl_hooks, f); nothing)
 
 function __atreplinit(repl)
     for f in repl_hooks
+        # Each hook is a ^C epoch of its own, so that a ^C does not cancel the scope that the
+        # REPL starts in. The source is a standalone root, as for other work outside of
+        # evaluations: a session sweep must not cancel the tasks of a hook. The error is
+        # displayed outside of the epoch, where further presses of ^C do not reach it.
         try
-            f(repl)
+            ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), f(repl))
         catch err
             showerror(stderr, err)
             println(stderr)
         end
     end
+    # nothing to cancel until the first evaluation
+    sigint_close_episode!()
 end
 _atreplinit(repl) = invokelatest(__atreplinit, repl)
 
@@ -584,14 +594,7 @@ function run_fallback_repl(interactive::Bool)
                             break
                         end
                     end
-                    # each interactive input is a fresh ^C epoch (an
-                    # evaluation source, so leftovers stay session-sweepable)
-                    try
-                        ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(new_evaluation_cancel_source!()),
-                                           eval_user_input(stderr, ex, true))
-                    finally
-                        sigint_close_episode!()
-                    end
+                    eval_user_input(stderr, ex, true)
                 catch err
                     isa(err, InterruptException) ? print("\n\n") : rethrow()
                 end
