@@ -1453,8 +1453,15 @@ static jl_cgval_t mark_or_box_ccall_result(jl_codectx_t &ctx, Value *result, boo
         Value *strct = isslot ? emit_new_bits(ctx, runtime_dt, result) : box_ccall_result(ctx, result, runtime_dt, rt);
         return mark_julia_type(ctx, strct, true, rt); // TODO: jl_rewrap_unionall(rt, unionall)
     }
-    if (isslot)
-        return mark_julia_slot(result, rt, NULL, ctx.alias().stack);
+    if (isslot) {
+        jl_cgval_t slot = mark_julia_slot(result, rt, NULL, ctx.alias().stack);
+        if (!jl_is_mutable(rt))
+            return slot;
+        result = emit_allocobj(ctx, (jl_datatype_t*)rt, true);
+        setName(ctx.emission_context, result, "ccall_result_box");
+        init_bits_cgval(ctx, result, slot);
+        isboxed = true;
+    }
     return mark_julia_type(ctx, result, isboxed, rt);
 }
 
@@ -2512,31 +2519,15 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
 
     Value *result = NULL;
-    //This is only needed if !retboxed && srt && !jlretboxed
-    Type *sretty = nullptr;
     // First, if the ABI requires us to provide the space for the return
-    // argument, allocate the box and store that as the first argument type
-    bool sretboxed = false;
+    // argument, allocate it on the stack and pass it as the first argument.
+    // An object is not an option, since C code can rely on the alignment of
+    // the type, which may be larger than `JL_HEAP_ALIGNMENT`.
     if (sret) {
         assert(!retboxed && jl_is_datatype(rt) && "sret return type invalid");
-        if (!static_rt || jl_is_pointerfree(rt)) {
-            // if not `static_rt`, this is copied to a box of the actual type below
-            result = emit_static_alloca(ctx, lrt, Align(julia_alignment(rt)));
-            setName(ctx.emission_context, result, "ccall_sret");
-            sretty = lrt;
-            argvals[0] = result;
-        }
-        else {
-            // XXX: result needs to be zero'd and given a GC root here
-            // and has incorrect write barriers.
-            // instead this code path should behave like `unsafe_load`
-            result = emit_allocobj(ctx, (jl_datatype_t*)rt, true);
-            setName(ctx.emission_context, result, "ccall_sret_box");
-            sretty = ctx.types().T_jlvalue;
-            sretboxed = true;
-            gc_uses.push_back(result);
-            argvals[0] = emit_pointer_from_objref(ctx, result);
-        }
+        result = emit_static_alloca(ctx, lrt, Align(jl_datatype_align(rt)));
+        setName(ctx.emission_context, result, "ccall_sret");
+        argvals[0] = result;
     }
 
     // make LLVM function object for the target
@@ -2717,7 +2708,7 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     if (cc != CallingConv::C)
         ((CallInst*)ret)->setCallingConv(cc);
     if (!sret)
-        result = ret; // no need to update sretty here because we know !sret
+        result = ret;
     if (0) { // Enable this to turn on SSPREQ (-fstack-protector) on the function containing this ccall
         ctx.f->addFnAttr(Attribute::StackProtectReq);
     }
@@ -2728,9 +2719,6 @@ jl_cgval_t function_sig_t::emit_a_ccall(
     }
 
     // Finally we need to box the result into julia type
-    // However, if we have already created a box for the return
-    // type because the ABI required us to pass a pointer (sret),
-    // then we do not need to do this.
     bool jlretboxed;
     if (retboxed) {
         assert(!sret);
@@ -2738,18 +2726,16 @@ jl_cgval_t function_sig_t::emit_a_ccall(
         ++RetBoxedCCalls;
     }
     else if (sret) {
-        jlretboxed = sretboxed;
-        if (!jlretboxed) {
-            // something alloca'd above is SSA. A primitive is reloaded instead,
-            // keeping only its value bits: a C function returning `_BitInt(N)`
-            // leaves the bits above N unspecified.
-            if (!jl_is_primitivetype(rt))
-                return mark_or_box_ccall_result(ctx, result, jlretboxed, rt, unionall_env, static_rt, /*isslot*/true);
-            ++SRetCCalls;
-            result = ctx.builder.CreateLoad(c_storage_type(sretty), result);
-            setName(ctx.emission_context, result, "returned");
-            result = trunc_struct_helper(ctx, result, sretty);
-        }
+        jlretboxed = false;
+        // something alloca'd above is SSA. A primitive is reloaded instead,
+        // keeping only its value bits: a C function returning `_BitInt(N)`
+        // leaves the bits above N unspecified.
+        if (!jl_is_primitivetype(rt))
+            return mark_or_box_ccall_result(ctx, result, jlretboxed, rt, unionall_env, static_rt, /*isslot*/true);
+        ++SRetCCalls;
+        result = ctx.builder.CreateLoad(c_storage_type(lrt), result);
+        setName(ctx.emission_context, result, "returned");
+        result = trunc_struct_helper(ctx, result, lrt);
     }
     else {
         Type *jlrt = julia_type_to_llvm(ctx, rt, &jlretboxed); // compute the real "julian" return type and compute whether it is boxed
