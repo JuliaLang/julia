@@ -1932,6 +1932,18 @@ end
 @test_throws("MethodError: no method matching invoke Returns(::Any, ::Val{N}) where N",
              invoke(Returns, Tuple{Any,Val{N}} where N, 1, Val(1)))
 
+# `invoke` with a `Vararg` in the signature
+f36932(xs::Int...) = 1
+for (types, sig) in ((Tuple, "...)"),
+                     (Tuple{Vararg{Real}}, "::Vararg{Real})"),
+                     (Tuple{Int, Vararg{String}}, "::$Int, ::Vararg{String})"),
+                     (Tuple{Int, Vararg{T}} where T, "::$Int, ::Vararg{T}) where T"))
+    @test_throws "MethodError: no method matching invoke f36932($sig\n" invoke(f36932, types, 1)
+    # without an error from the code that shows the candidates
+    @test_logs (@test_throws "\nClosest candidates are:\n  f36932(" invoke(f36932, types, 1))
+end
+@test_logs (@test_throws "MethodError: no method matching invoke +(::Vararg{String})\n" invoke(+, Tuple{Vararg{String}}))
+
 f33793(x::Float32, y::Float32) = 1
 @test_throws "\nClosest candidates are:\n  f33793(!Matched::Float32, !Matched::Float32)\n" f33793(Float64(0.0), Float64(0.0))
 

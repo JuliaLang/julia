@@ -321,7 +321,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
     arg_types_param::SimpleVector = (unwrap_unionall(arg_types)::DataType).parameters
-    san_arg_types_param = Any[rewrap_unionall(arg_types_param[i], arg_types) for i in 1:length(arg_types_param)]
+    san_arg_types_param = Any[unwrapva(rewrap_unionall(arg_types_param[i], arg_types)) for i in 1:length(arg_types_param)]
     f = ex.f
     meth = methods_including_ambiguous(f, arg_types)
     if isa(meth, MethodList) && length(meth) > 1
@@ -372,7 +372,7 @@ function showerror_methoderror(io::IOContext{IOBuffer}, ex::MethodError)
         buf = IOBuffer()
         iob = IOContext(buf, io)     # for type abbreviation as in #49795; some, like `convert(T, x)`, should not abbreviate
         show_signature_function(iob, Core.Typeof(f))
-        show_tuple_as_call(iob, :function, arg_types; hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
+        show_tuple_as_call(iob, :var"", arg_types; hasfirst=false, kwargs = isempty(kwargs) ? nothing : kwargs)
         str = takestring!(buf)
         str = type_limited_string_from_context(io, str)
         print(io, str)
@@ -736,7 +736,7 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
     is_arg_types = !isa(ex.args, Tuple)
     arg_types = is_arg_types ? ex.args : typesof(ex.args...)
     arg_types_param = Any[(unwrap_unionall(arg_types)::DataType).parameters...]
-    arg_types_param = Any[rewrap_unionall(a, arg_types) for a in arg_types_param]
+    arg_types_param = Any[unwrapva(rewrap_unionall(a, arg_types)) for a in arg_types_param]
     # Displays the closest candidates of the given function by looping over the
     # functions methods and counting the number of matching arguments.
     f = ex.f

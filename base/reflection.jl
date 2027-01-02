@@ -1020,10 +1020,38 @@ function _which(@nospecialize(tt::Type);
     world == typemax(UInt) && error("code reflection cannot be used from generated functions")
     match, = invoke_mt_compiler(method_table, :findsup_mt, tt, world, method_table)
     if match === nothing
-        raise && error("no unique matching method found for the specified argument types")
-        return nothing
+        raise || return nothing
+        # The `MethodError` would describe the global method table
+        method_table === nothing || error("no unique matching method found for the specified argument types")
+        raise_which_failure(tt, world)
     end
     return match::Core.MethodMatch
+end
+
+# Throw an error that says why `which` found no method. The message is hidden from inference, since
+# packages would otherwise invalidate the callers of `which` by adding methods for printing.
+function raise_which_failure(@nospecialize(f), @nospecialize(argtypes), world::UInt)
+    @noinline
+    me = MethodError(f, argtypes, world)
+    throw(ErrorException(inferencebarrier(sprint)() do io
+        println(io, "Calling invoke(f, t, args...) would throw:")
+        showerror(io, me)
+    end))
+end
+
+function raise_which_failure(@nospecialize(tt), world::UInt)
+    @noinline
+    sig = unwrap_unionall(tt)
+    if isa(sig, DataType) && sig.name === Tuple.name && !isempty(sig.parameters)
+        ft = sig.parameters[1]
+        if isType(ft) && !has_free_typevars(ft)
+            raise_which_failure(type_parameter(ft), tuple_type_tail(tt), world)
+        elseif issingletontype(ft)
+            raise_which_failure(ft.instance, tuple_type_tail(tt), world)
+        end
+    end
+    # A `MethodError` needs the callee, which the type does not determine
+    throw(ErrorException(inferencebarrier(string)("no unique matching method found for the signature ", tt)))
 end
 
 """
@@ -1039,14 +1067,7 @@ function which(@nospecialize(f), @nospecialize(t))
     tt = signature_type(f, t)
     world = get_world_counter()
     match, _ = invoke_default_compiler(:_findsup, tt, nothing, world)
-    if match === nothing
-        me = MethodError(f, t, world)
-        ee = ErrorException(inferencebarrier(sprint)(io -> begin
-            println(io, "Calling invoke(f, t, args...) would throw:");
-            Base.showerror(io, me);
-        end))
-        throw(ee)
-    end
+    match === nothing && raise_which_failure(f, to_tuple_type(t), world)
     return match.method
 end
 

@@ -289,6 +289,20 @@ const curmod_str = curmod === Main ? "Main" : join(curmod_name, ".")
 # issue #13264
 @test (@which vcat(1...)).name === :vcat
 
+@testset "no matching method (#36932)" begin
+    f36932(x::Int, y) = 1
+    f36932(x, y::Int) = 2
+    msg = "MethodError: no method matching invoke sin(::Symbol)\n"
+    candidates = "\nClosest candidates are:\n  sin("
+    for err in (msg, candidates)
+        @test_throws err @which sin(:a)
+        @test_throws err @which sin(::Symbol)
+        @test_throws err @functionloc sin(:a)
+        @test_throws err @code_llvm sin(:a)
+    end
+    @test_throws "(::$Int, ::$Int) is ambiguous.\n\nCandidates:\n" @which f36932(1, 2)
+end
+
 @testset "@methods" begin
     ms = @methods sort(::AbstractVector)
     @test ms isa Base.MethodList

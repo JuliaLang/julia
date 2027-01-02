@@ -1262,6 +1262,30 @@ f20872(::Val, ::Val) = false
 
 # issue #64245
 @test_throws ErrorException which(Tuple{})
+
+struct Callable36932
+    x::Int
+end
+(::Callable36932)(::Int) = 1
+@testset "`which` without a matching method (#36932)" begin
+    nomethod(call) = "Calling invoke(f, t, args...) would throw:\nMethodError: no method matching invoke $call\n"
+    for types in ((Symbol,), Tuple{Symbol})
+        @test_throws nomethod("sin(::Symbol)") which(sin, types)
+    end
+    # The callee is known if its type has just one instance
+    @test_throws nomethod("sin(::Symbol)") which(Tuple{typeof(sin), Symbol})
+    @test_throws "\nClosest candidates are:\n  sin(" which(Tuple{typeof(sin), Symbol})
+    @test_throws nomethod("sin(::Vector{T}, ::T) where T") which(Tuple{typeof(sin), Vector{T}, T} where T)
+    @test_throws nomethod("Int8(::Symbol, ::Symbol)") which(Tuple{Type{Int8}, Symbol, Symbol})
+    @test_throws nomethod("Int8(::Symbol, ::Symbol)") which(Tuple{Core.Typeof(Int8), Symbol, Symbol})
+    @test_throws "MethodError: objects of type Nothing are not callable." which(Tuple{Nothing, Int})
+    # and otherwise there is just the signature
+    for tt in (Tuple{Callable36932, Symbol}, Tuple{Function, Int}, Tuple{Type{T}, T} where T,
+               Tuple{}, Tuple{Vararg{Int}})
+        @test_throws ErrorException("no unique matching method found for the signature $tt") which(tt)
+        @test Base._which(tt; raise=false) === nothing
+    end
+end
 @test !Core._hasmethod(Tuple{})
 @test Base.method_instance(Tuple{}) === nothing
 
