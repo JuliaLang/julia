@@ -2380,6 +2380,51 @@ precompile_test_harness("BadInvalidations") do load_path
     end
 end
 
+# On Windows, a file cannot be renamed or removed while another program has it open, but it can be copied
+precompile_test_harness("new cache files that are open in another program") do load_path
+    for code in (true, false)
+        name = code ? "HeldCacheFile" : "HeldCacheFileNoCode"
+        write(joinpath(load_path, "$name.jl"),
+            """
+            module $name
+            f() = "something"
+            $(code ? "precompile(f, ())" : "")
+            end # module
+            """)
+        script = """
+            const world = Base.get_world_counter()
+            const held = Ref(true)
+            const nrenames = Ref(0)
+            function check_held(path)
+                held[] && startswith(basename(path), "jl_") || return
+                throw(Base.IOError("the file is open in another program", Base.UV_EBUSY))
+            end
+            @eval Base.Filesystem function rename(src::AbstractString, dst::AbstractString)
+                (\$nrenames[] += 1) > 10 && error("too many attempts to move a cache file")
+                \$check_held(src)
+                return Base.invoke_in_world(\$world, rename, src, dst)
+            end
+            @eval Base.Filesystem function unlink(path::AbstractString)
+                \$check_held(path)
+                return Base.invoke_in_world(\$world, unlink, path)
+            end
+            Base.compilecache(Base.PkgId($(repr(name))))
+            nrenames[] > 0 || error("the cache files were not moved with `rename`")
+            held[] = false # so that the temporary files are removed at exit
+            """
+        pathsep = Sys.iswindows() ? ";" : ":"
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no -e $script`,
+                     "JULIA_LOAD_PATH" => join(LOAD_PATH, pathsep), "JULIA_DEPOT_PATH" => join(DEPOT_PATH, pathsep))
+        @test success(pipeline(cmd; stdout, stderr))
+        pkg = Base.PkgId(name)
+        @test Base.isprecompiled(pkg)
+        # no other copies, and the temporary files are gone
+        files = readdir(Base.compilecache_dir(pkg))
+        @test filter(startswith("$(name)_"), files) == []
+        @test filter(startswith("jl_"), files) == []
+    end
+end
+
 # https://github.com/JuliaLang/julia/issues/48074
 # A package without code has no .so, so its loaded .ji is the file that cannot be replaced.
 precompile_test_harness("WindowsCacheOverwrite") do load_path
