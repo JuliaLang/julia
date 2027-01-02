@@ -774,6 +774,8 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     ok = Ref(pass())
     params = map(strip_arg_meta, params_meta)
     va_ok = vst1_pparam_va(vcx, params[end]; eq_is_kw)
+    # a vararg with a default is itself the final optional param
+    va_has_default = is_known(va_ok) && head(params[end]) !== :...
     if is_known(va_ok)
         params = params[1:end-1]
         ok[] &= va_ok
@@ -782,7 +784,7 @@ function _calldecl_positionals(vcx, params_meta, eq_is_kw)
     for (i, p) in enumerate(params)
         if head(p) === :kw || head(p) === :(=) && eq_is_kw
             require_assign = true
-            allow_val_splat = i == lastindex(params) && !is_known(va_ok)
+            allow_val_splat = i == lastindex(params) && !va_has_default
             ok[] &= vst1_pparam_and_default(vcx, p; eq_is_kw, allow_val_splat)
         elseif head(p) === :...
             ok[] &= @fail(p, "`...` may only be used on the final parameter")
