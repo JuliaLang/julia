@@ -9984,7 +9984,30 @@ end
 @test Core.Compiler.return_type(Base.front, Tuple{Tuple{Int,Vararg{Int}}}) === Tuple{Vararg{Int}}
 @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int, Int, Vararg{Int}}}
 @test (Tuple{Vararg{T}} where T) === (Union{Tuple{T, T, Vararg{T}}, Tuple{}, Tuple{T}} where T)
-@test_broken (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
+@test (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
+# it doesn't matter if the `where` is around the union or around its components
+@test (Union{Tuple{}, Tuple{T,Vararg{T}}} where T) == Union{Tuple{}, Tuple{T,Vararg{T}} where T}
+@test (Union{Tuple{}, Tuple{T,Vararg{T}}} where T<:Real) == Union{Tuple{}, Tuple{T,Vararg{T}} where T<:Real} == (Tuple{Vararg{T}} where T<:Real)
+@test (Union{Tuple{T,T}, Tuple{T,T,T,Vararg{T}}} where T) == Union{Tuple{T,T} where T, Tuple{T,T,T,Vararg{T}} where T} == (Tuple{T,T,Vararg{T}} where T)
+@test (Union{Tuple{}, Tuple{Pair{T,S},Vararg{Pair{T,S}}} where S} where T) == Union{Tuple{}, Tuple{Pair{T,S},Vararg{Pair{T,S}}} where {T,S}}
+let S = TypeVar(:S) # still free
+    @test Union{Tuple{Pair{S,T}} where T, Tuple{Pair{S,U},Pair{S,U},Vararg{Pair{S,U}}} where U} ===
+        (Tuple{Pair{S,U},Vararg{Pair{S,U}}} where U)
+end
+@test Union{Tuple{Vararg{T,2}} where T, Tuple{T,T,T,Vararg{T}} where T} == (Tuple{T,T,Vararg{T}} where T)
+# only some of the components have a `where`
+@test Union{Tuple{}, Tuple{Vector}, Tuple{Vector{T},Vector{T},Vararg{Vector{T}}} where T} == (Tuple{Vararg{Vector{T}}} where T)
+@test Union{Tuple{}, Tuple{Vector{T}} where T, Tuple{Vector,Vector,Vararg{Vector}}} == Tuple{Vararg{Vector}}
+# unrelated components don't matter, wherever they are sorted
+struct VarargUnionOther x end
+for S in (Int, String, VarargUnionOther, Vector, Tuple{String})
+    @test (Union{Tuple{}, S, Tuple{T,Vararg{T}}} where T) == Union{Tuple{}, S, Tuple{T,Vararg{T}} where T} == Union{S, Tuple{Vararg{T}} where T}
+end
+# the tuples have to be the same except for their length
+@test !((Tuple{Vararg{T}} where T) <: Union{Tuple{}, Tuple{T,T,Vararg{T}} where T})
+@test !(Tuple{String} <: Union{Tuple{}, Tuple{T} where T<:Real, Tuple{T,T,Vararg{T}} where T})
+@test !(Tuple{Int,Float64} <: Union{Tuple{}, Tuple{T} where T, Tuple{T,T,Vararg{T}} where T})
+@test Union{Tuple{}, Tuple{T,Vararg{T,N}} where {T,N}} == Union{Tuple{}, Tuple{T,Vararg{T}} where T} # both of these
 # the length may be written as a variable (#56732)
 let A = Tuple{Int,Vararg{Int}}, A′ = Tuple{Int,Vararg{Int,N}} where N,
     B = Tuple{Float64,Vararg{Float64}}, B′ = Tuple{Float64,Vararg{Float64,N}} where N
@@ -9992,7 +10015,7 @@ let A = Tuple{Int,Vararg{Int}}, A′ = Tuple{Int,Vararg{Int,N}} where N,
     @test Tuple{Vararg{Int}} === Union{Tuple{}, A′}
     @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int,Int,Vararg{Int,N}} where N}
     @test (Tuple{Vararg{T}} where T) === (Union{Tuple{}, Tuple{T,Vararg{T,N}} where N} where T)
-    # only one of the two can take the `Tuple{}`, which must not depend on how they are written
+    # both of them take the `Tuple{}`
     @test Union{Tuple{}, A, B} === Union{Tuple{}, A′, B} === Union{Tuple{}, A, B′} === Union{Tuple{}, A′, B′}
     # unrelated components that are sorted between the tuples don't matter
     @test Union{Tuple{}, Int, A} === Union{Tuple{}, Int, A′} === Union{Int, Tuple{Vararg{Int}}}
