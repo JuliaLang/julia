@@ -110,7 +110,7 @@ function signature!(tv::Vector{Any}, expr::Expr)
             push!((sig.args[end]::Expr).args, argtype(arg))
         end
         if isexpr(expr.args[1], :curly) && isempty(tv)
-            append!(tv, mapany(tvar, (expr.args[1]::Expr).args[2:end]))
+            append!(tv, mapany(curlytvar, (expr.args[1]::Expr).args[2:end]))
         end
         allargs = sig.args[end]
         for i = length(tv):-1:1
@@ -148,6 +148,18 @@ argtype(@nospecialize other) = :Any
 
 tvar(x::Expr)   = x
 tvar(s::Symbol) = :($s <: Any)
+
+# Without `where`, the `T` in `S{T}(x)` or `S{T<:Real}(x)` counts as a type variable. Any other
+# parameter, such as the `1` in `S{1}(x)`, gets a type variable that is named after it, so that
+# the docstrings of `S{1}(x)` and `S{2}(x)` have different signatures.
+function curlytvar(@nospecialize x)
+    param = unescape(x)
+    if isa(param, Symbol) || isexpr(param, (:<:, :>:), 2) || isexpr(param, :comparison)
+        return tvar(x)
+    end
+    return tvar(Symbol(sprint(Base.show_unquoted, param)))
+end
+
 occurs(s, @nospecialize ex) = ex === s || (ex isa Expr && any(a -> occurs(s, a), ex.args))
 
 # Docsystem types.
