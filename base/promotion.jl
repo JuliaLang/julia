@@ -181,7 +181,7 @@ function typesplit(@nospecialize(a), @nospecialize(b))
     end
     if isa(a, Union)
         return Union{typesplit(a.a, b),
-                     typesplit(a.b, b)}
+                     typesplit(a.b, b)}::Type
     end
     return a
 end
@@ -207,7 +207,7 @@ Float64
 """
 function promote_typejoin(@nospecialize(a), @nospecialize(b))
     c = typejoin(_promote_typesubtract(a), _promote_typesubtract(b))
-    return Union{a, b, c}
+    return Union{a, b, c}::Type
 end
 _promote_typesubtract(@nospecialize(a)) =
     a === Any ? a :

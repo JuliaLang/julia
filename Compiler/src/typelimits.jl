@@ -867,7 +867,7 @@ end
             return Any
         end
     end
-    u = Union{types...}
+    u = Union{types...}::Type
     if issimpleenoughtype(u)
         return u
     end
@@ -964,7 +964,7 @@ end
             types[i] = typenames[i].wrapper
         end
     end
-    u = Union{types...}
+    u = Union{types...}::Type
     return u
 end
 

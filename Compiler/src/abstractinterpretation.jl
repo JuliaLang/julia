@@ -2504,6 +2504,7 @@ end
 
 function abstract_call_unionall(interp::AbstractInterpreter, argtypes::Vector{Any}, call::CallMeta)
     na = length(argtypes)
+    ⊑ = partialorder(typeinf_lattice(interp))
     if isvarargtype(argtypes[end])
         if na ≤ 2
             return CallMeta(Any, Any, EFFECTS_THROWS, call.info)
@@ -2516,21 +2517,23 @@ function abstract_call_unionall(interp::AbstractInterpreter, argtypes::Vector{An
     elseif na == 3
         a2 = argtypes[2]
         a3 = argtypes[3]
-        ⊑ = partialorder(typeinf_lattice(interp))
-        nothrow = a2 ⊑ TypeVar && (a3 ⊑ Type || a3 ⊑ TypeVar)
+        nothrow = a2 ⊑ TypeVar
     else
         return CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo())
     end
+    a2 = widenslotwrapper(a2)
+    a3 = maybe_singleton_const(widenslotwrapper(a3))
     canconst = true
     if isa(a3, Const)
         body = a3.val
-    elseif isconstType(a3)
-        # the body value is pinned exactly (`===`)
-        body = type_parameter(a3)
-    elseif isType(a3)
+    elseif isTypeEq(a3)
         body = type_parameter(a3)
         canconst = false
+    elseif isa(a3, PartialTypeVar)
+        body = a3.tv
+        canconst = false
     else
+        nothrow &= a3 ⊑ TypeVar
         return CallMeta(Any, Any, Effects(EFFECTS_TOTAL; nothrow), call.info)
     end
     if !(isa(body, Type) || isa(body, TypeVar))
@@ -2546,9 +2549,21 @@ function abstract_call_unionall(interp::AbstractInterpreter, argtypes::Vector{An
             return CallMeta(Any, Any, EFFECTS_THROWS, call.info)
         end
         isa(tv, TypeVar) || return CallMeta(Any, Any, EFFECTS_THROWS, call.info)
-        body = UnionAll(tv, body)
+        try
+            body = UnionAll(tv, body)
+        catch ex
+            ex isa InterruptException && rethrow()
+            return CallMeta(canconst ? Bottom : Any, Any, EFFECTS_THROWS, call.info)
+        end
     end
-    ret = canconst ? Const(body) : Type{body}
+    if canconst
+        ret = Const(body)
+    elseif isa(body, Type) || isTypeEq(a3)
+        ret = Type{body}
+    else
+        ret = TypeVar
+    end
+    nothrow &= !isTypeEq(a3) || isa(a2, PartialTypeVar)
     return CallMeta(ret, Any, Effects(EFFECTS_TOTAL; nothrow), call.info)
 end
 
