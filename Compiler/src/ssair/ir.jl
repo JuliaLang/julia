@@ -2119,7 +2119,13 @@ function maybe_erase_unused!(callback::Function, compact::IncrementalCompact, id
     inst = idx ≤ nresult ? compact.result[idx] : compact.new_new_nodes.stmts[idx-nresult]
     stmt = inst[:stmt]
     stmt === nothing && return false
-    inst[:type] === Bottom && return false
+    if inst[:type] === Bottom
+        # Keep a statement that does not return. But a φ, φᶜ or ϒ node with this type just has
+        # no defined value. Still keep a ϒ node with an operand: irinterp takes it for a
+        # statement that does not return, and can end a block without successors with it.
+        isa(stmt, PhiNode) || isa(stmt, PhiCNode) ||
+            (isa(stmt, UpsilonNode) && !isdefined(stmt, :val)) || return false
+    end
     if !has_flag(inst, IR_FLAGS_REMOVABLE)
         add_flag!(inst, IR_FLAG_UNUSED)
         return false
