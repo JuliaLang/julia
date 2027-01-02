@@ -9874,6 +9874,11 @@ module AmbiguousUsing60659
     @test_throws UndefVarError X
 end
 
+# `Int == Union{S,T}` with `S == Int` holds for every `T<:Int`, so `T` has no value
+sparam_upper_bound(::Vector{Type{Union{S,T}}}) where {S,T} = @isdefined(T)
+@test !sparam_upper_bound(Type{Int}[])
+@test !sparam_upper_bound(Type{Any}[])
+
 # Behavior of TypeVar with lower bound
 f_def_typevar_with_lowerbound(x::T) where {T>:Int} = @isdefined(T) ? T : false
 let r = f_def_typevar_with_lowerbound(1.0)
