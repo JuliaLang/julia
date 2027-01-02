@@ -62,7 +62,8 @@ typedef struct {
 // How certain a lower-bound contribution to an existential variable is, for
 // the purposes of the `envout` it computes (#61323). Context transitions only
 // ever lower the channel (see `jl_stenv_t.bound_channel`); per-variable, the
-// strongest contribution wins (see `jl_varbinding_t.lb_certainty`).
+// strongest contribution wins, but the binding is only `===`-certain if the one
+// that supplied it is (see `jl_varbinding_t.lb_certainty`).
 typedef enum {
     BOUND_NONE  = 0, // no (non-Bottom) lower-bound contribution yet
     BOUND_SKIP  = 1, // made during a match that some calls covered by the query
@@ -118,7 +119,9 @@ typedef struct jl_varbinding_t {
     int8_t widened_to_kind;   // Type{X} was widened: 1 to a union of kinds,
                               // 2 to all types in `ub` (see `widen_Type_to_union`)
     int8_t lb_certainty; // strongest channel (jl_bound_certainty_t) through which a
-                         // lower-bound contribution arrived; a type-valued binding
+                         // lower-bound contribution arrived, but BOUND_EGAL only if
+                         // no part of the current `lb` OBJECT was supplied through
+                         // BOUND_EQ (see `update_lb`); a type-valued binding
                          // below BOUND_EGAL is only known up to `==` (#61323) and is
                          // wrapped as an uncertainty marker in `envout`, with the
                          // marker `constrained` (defined for every `==`-equal query
@@ -128,15 +131,15 @@ typedef struct jl_varbinding_t {
     int8_t lb_required;  // a lower-bound contribution came from a covariant tuple
                          // element that is present in every concrete member of
                          // the current left-side branch
-    int8_t lb_spell;     // spelling authority (`jl_stenv_t.spell_channel`) of the
+    int8_t lb_spell;     // spelling authority (see `spell_authority`) of the
                          // contribution that supplied the current `lb` OBJECT.
-                         // Among `==`-equal spellings the runtime binding takes
-                         // whichever object won the join, so a spelling recorded
+                         // Among `==`-equal spellings, the binding takes the first one
+                         // with the most authority. So a spelling recorded
                          // through an equality wrapper (a bare argument value,
-                         // `==`-authoritative only) must not displace a canonical
-                         // type-tag-derived spelling: that keeps the binding agreed
-                         // between by-type queries and the runtime MethodInstances
-                         // they cover (#61323)
+                         // `==`-authoritative only) does not displace a canonical
+                         // one from an invariant position of a type tag: that keeps
+                         // the binding agreed between by-type queries and the runtime
+                         // MethodInstances they cover (#61323)
     int8_t tainted_inner; // 1 if this var's bounds reference a TypeVar from a vb that
                           // was pushed at depth0 *strictly greater* than this var's
                           // depth0 and has since been popped. Such "inner" tvars
@@ -199,6 +202,8 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int envsz;                // length of envout
     int envidx;               // current index in envout
     int invdepth;             // current number of invariant constructors we're nested in
+    int check_invdepth;       // `invdepth` at the start of the innermost
+                              // bounds-consistency check (0 outside of these)
     int bound_channel;        // certainty (jl_bound_certainty_t) of lower-bound
                               // contributions recorded in the current context;
                               // starts at BOUND_EGAL and is only ever lowered:
@@ -226,7 +231,7 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // egal-known, yet `Type{B}` constrains `B` only up
                               // to `==`, so `A`'s spelling must not displace a
                               // canonical (type-tag-derived) spelling of the same
-                              // binding (see `jl_varbinding_t.lb_spell`)
+                              // binding (see `spell_authority`)
     int intersection;         // true iff subtype is being called from intersection
     int triangular;           // when intersecting Ref{X} with Ref{<:Y}
     int in_bound;             // when intersecting the bound of a variable
@@ -1193,7 +1198,8 @@ static int env_unchanged(jl_stenv_t *e, jl_savedenv_t *se) JL_NOTSAFEPOINT
         if (v->concrete != se->buf[j+7])
             return 0; // check if a variable became concrete
         if (v->existential) {
-            if (v->lb != roots[i] || v->ub != roots[i + 1])
+            // the lower bound can be the same type as before, but another object (see `lb_spell`)
+            if (!jl_egal(v->lb, roots[i]) || !jl_egal(v->ub, roots[i + 1]))
                 return 0; // check if bounds changed
             int8_t saved_cov = se->buf[j];     // saved occurs_cov
             int8_t saved_diag = se->buf[j+1];  // saved cov_diag
@@ -1350,6 +1356,8 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     int saved_channel = e->bound_channel;
     int saved_spell = e->spell_channel;
     int saved_descent = e->value_descent;
+    int saved_depth = e->check_invdepth;
+    e->check_invdepth = e->invdepth;
     if (jl_has_free_typevars(x)) {
         if (e->bound_channel > BOUND_PROXY)
             e->bound_channel = BOUND_PROXY;
@@ -1363,6 +1371,7 @@ static int subtype_ccheck(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e->bound_channel = saved_channel;
     e->spell_channel = saved_spell;
     e->value_descent = saved_descent;
+    e->check_invdepth = saved_depth;
     pop_consistency_scope(e, saved_cov, nsaved_cov);
     return sub;
 }
@@ -1656,6 +1665,48 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
     return 1;
 }
 
+// Given `a <: b`, are these two spellings of the same (closed) type?
+static int is_respelling(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT
+{
+    return a != jl_bottom_type && jl_is_type(a) && jl_is_type(b) &&
+        !jl_has_free_typevars(a) && !jl_has_free_typevars(b) && jl_subtype(b, a);
+}
+
+// The authority of the spelling of a lower-bound contribution in the current context (see
+// `jl_varbinding_t.lb_spell`). An occurrence that determines the variable has more than one
+// that only bounds it, such as `x::T` or `Vector{<:T}`. The former is matched to the same type
+// in a by-type query and in every call that it covers, but the latter possibly to a smaller one.
+static int spell_authority(jl_stenv_t *e, int determines) JL_NOTSAFEPOINT
+{
+    return determines ? BOUND_EGAL + e->spell_channel : e->spell_channel;
+}
+
+// Set the lower bound of `vb` to `lb`, after a contribution `a` whose spelling has the authority
+// `spell`. `lb` is the old bound, `a`, or their join.
+static void update_lb(jl_varbinding_t *vb, jl_value_t *lb, jl_value_t *a, int spell, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    // which of them supplied the object `lb`?
+    int from_a = lb != vb->lb;
+    int from_old = lb != a;
+    if (vb->lb == a) {
+        // as for `==` spellings, the first one with the most authority
+        from_a = spell > vb->lb_spell;
+        from_old = !from_a;
+    }
+    if (a != jl_bottom_type) {
+        int eq_only = (from_a && e->bound_channel == BOUND_EQ) ||
+            (from_old && vb->lb_certainty == BOUND_EQ);
+        if (vb->lb_certainty < e->bound_channel)
+            vb->lb_certainty = e->bound_channel;
+        if (eq_only && vb->lb_certainty == BOUND_EGAL)
+            vb->lb_certainty = BOUND_EQ;
+    }
+    // a join is only as authoritative as its weaker part (a declared bound is BOUND_NONE)
+    if (from_a && !(from_old && vb->lb_spell != BOUND_NONE && vb->lb_spell < spell))
+        vb->lb_spell = spell;
+    vb->lb = lb;
+}
+
 // check that type var `b` is >: `a`, and update b's lower bound.
 static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
@@ -1689,14 +1740,16 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         return sub;
     }
     record_var_pin(bb, a, e, param);
-    if (a != jl_bottom_type && bb->lb_certainty < e->bound_channel)
-        bb->lb_certainty = e->bound_channel;
+    // below the variable's scope or a check of its bounds, `a` is (a part of) a type parameter
+    int spell = spell_authority(e, e->invdepth > bb->depth0 && e->invdepth > e->check_invdepth);
     if (bb->lb == a) {
-        if (bb->lb_spell < e->spell_channel)
-            bb->lb_spell = e->spell_channel;
+        update_lb(bb, a, a, spell, e);
         return 1;
     }
-    if (!(bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a))) {
+    // If `a` is the lower bound in another spelling, it has been compared with the upper bound before.
+    // Doing it again can fail, since that bound can now contain an inner variable whose scope has ended.
+    if (!(bb->ub == (jl_value_t*)jl_any_type && !jl_is_type(a) && !jl_is_typevar(a)) &&
+        !(is_respelling(bb->lb, a) && jl_subtype(bb->lb, a))) {
         int saved = e->ignore_lb_required;
         e->ignore_lb_required = 1;
         int ub_ok = subtype_ccheck(a, bb->ub, e);
@@ -1705,19 +1758,19 @@ static int var_gt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
             return 0;
     }
     // when the var is pinned (`lb === ub`), `a <= ub` was just checked and a
-    // join picking `a` proves `lb <= a`, i.e. `a` respells the same type: keep
-    // the existing spelling unless `a`'s is more authoritative (see `lb_spell`)
+    // join picking `a` proves `lb <= a`, i.e. `a` respells the same type
     int pinned = (bb->lb == bb->ub && bb->lb != jl_bottom_type);
     jl_value_t *lb = simple_join(bb->lb, a);
     JL_GC_PUSH1(&lb);
-    if (pinned && lb == a && e->spell_channel <= bb->lb_spell) {
-        // keep bb->lb (and bb->ub) as-is
-    }
-    else if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, b, e)) {
-        if (bb->lb != lb) {
-            bb->lb = lb;
-            bb->lb_spell = e->spell_channel;
-        }
+    // keep the existing spelling unless `a`'s is more authoritative (see `lb_spell`)
+    if (lb == a && spell <= bb->lb_spell && (pinned || is_respelling(bb->lb, a)))
+        lb = bb->lb;
+    else if (lb == bb->lb && spell > bb->lb_spell && is_respelling(a, lb))
+        lb = a;
+    if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, b, e)) {
+        if (pinned && lb == a)
+            bb->ub = lb;
+        update_lb(bb, lb, a, spell, e);
     }
     JL_GC_POP();
     // this bound should not be directly circular
@@ -2254,11 +2307,11 @@ static jl_value_t *subtype_unionall_envout_value(jl_value_t *t, jl_unionall_t *u
     if (lb == vb->ub || lb != jl_bottom_type) {
         // TODO (lb != jl_bottom_type): for now return the least solution, which is what
         // method parameters expect.
-        if (vb->tainted_inner || has_env_typevar(lb, e))
-            return wrap_tvar_env(lb, constrained && !has_existential_typevar(lb, e));
         jl_value_t *marker = eq_pinned_envout_marker(u, vb, lb, new_tvar, constrained);
         if (marker)
             return marker;
+        if (vb->tainted_inner || has_env_typevar(lb, e))
+            return wrap_tvar_env(lb, constrained && !has_existential_typevar(lb, e));
         return lb;
     }
     // `lb` is `Union{}` and `vb->ub` is not, so these bounds allow several values, and the runtime
@@ -3878,11 +3931,9 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
         return local_forall_exists_subtype(x, vb->lb, e, PARAM_INVARIANT, !jl_has_free_typevars(x)) &&
                local_forall_exists_subtype(vb->ub, x, e, PARAM_NONE, 0);
     record_var_pin(vb, x, e, PARAM_INVARIANT);
-    if (x != jl_bottom_type && vb->lb_certainty < e->bound_channel)
-        vb->lb_certainty = e->bound_channel;
+    int spell = spell_authority(e, 1);
     if (vb->lb == x) {
-        if (vb->lb_spell < e->spell_channel)
-            vb->lb_spell = e->spell_channel;
+        update_lb(vb, x, x, spell, e);
         return var_lt(v, x, e, PARAM_NONE, vb, innervar);
     }
     int saved_ignore = e->ignore_lb_required;
@@ -3897,17 +3948,18 @@ static int equal_var(jl_tvar_t *v, jl_value_t *x, jl_stenv_t *e) JL_CANSAFEPOINT
     int pinned = (vb->lb == vb->ub && vb->lb != jl_bottom_type);
     jl_value_t *lb = vb->ub == x ? simple_join(vb->lb, x) : x;
     JL_GC_PUSH1(&lb);
-    if (pinned && lb == x && e->spell_channel <= vb->lb_spell) {
-        // keep vb->lb (and vb->ub) as-is
-    }
-    else if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, v, e)) {
-        if (vb->lb != lb) {
-            vb->lb = lb;
-            vb->lb_spell = e->spell_channel;
-        }
-    }
+    // as in `var_gt`, keep the existing spelling unless `x`'s is more authoritative
+    int keep = lb == x && spell <= vb->lb_spell && (pinned || is_respelling(vb->lb, x));
+    if (keep)
+        lb = vb->lb;
+    else if (lb == vb->lb && spell > vb->lb_spell && is_respelling(x, lb))
+        lb = x;
+    if (!e->intersection || !jl_is_typevar(lb) || !reachable_var(lb, v, e))
+        update_lb(vb, lb, x, spell, e);
     JL_GC_POP();
-    if (!e->intersection || !reachable_var(x, v, e))
+    if (keep)
+        vb->ub = vb->lb;
+    else if (!e->intersection || !reachable_var(x, v, e))
         vb->ub = x;
     assert((vb->lb != (jl_value_t*)v) && (vb->ub != (jl_value_t*)v));
     return 1;
@@ -4027,6 +4079,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     }
     e->envidx = 0;
     e->invdepth = 0;
+    e->check_invdepth = 0;
     e->bound_channel = BOUND_EGAL;
     e->spell_channel = BOUND_EGAL;
     e->value_descent = 0;
@@ -4529,6 +4582,7 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.vars = e->vars;
     e2.intersection = e->intersection;
     e2.invdepth = e->invdepth;
+    e2.check_invdepth = e->check_invdepth;
     e2.envsz = e->envsz;
     e2.envout = e->envout;
     e2.envidx = e->envidx;
@@ -5785,6 +5839,24 @@ static jl_value_t *finish_unionall(jl_value_t *res JL_MAYBE_UNROOTED, jl_varbind
     return res;
 }
 
+// If the closed type `t` is another spelling of a concrete type, return that one, else NULL.
+// In that case `t` is equal to its instance with all variables at their upper bounds.
+static jl_value_t *concrete_spelling(jl_value_t *t) JL_CANSAFEPOINT
+{
+    if (!jl_is_unionall(t) || jl_has_free_typevars(t))
+        return NULL;
+    jl_value_t *c = t;
+    JL_GC_PUSH1(&c);
+    while (c != NULL && jl_is_unionall(c)) {
+        jl_unionall_t *u = (jl_unionall_t*)c;
+        c = jl_substitute_var_nothrow(u->body, u->var, u->var->ub, 2);
+    }
+    if (c != NULL && !(is_leaf_bound(c) && jl_types_equal(c, t)))
+        c = NULL;
+    JL_GC_POP();
+    return c;
+}
+
 static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param, jl_varbinding_t *vb) JL_CANSAFEPOINT
 {
     if (e->gave_up)
@@ -5830,8 +5902,20 @@ static jl_value_t *intersect_unionall_(jl_value_t *t, jl_unionall_t *u, jl_stenv
             // stands for its (nonempty) tag-homogeneous slice, so check the
             // tag-widened bound before rejecting (see `widen_Type_if_concrete`)
             jl_value_t *wlb = widen_Type_if_concrete(vb->lb, e, NULL, 1);
-            if (!is_leaf_bound(wlb))
-                res = jl_bottom_type;
+            if (!is_leaf_bound(wlb)) {
+                // the bound can come from `Type{<:T}` in another spelling than from `x::T`
+                JL_GC_PUSH1(&res);
+                jl_value_t *c = concrete_spelling(vb->lb);
+                JL_GC_POP();
+                if (c == NULL) {
+                    res = jl_bottom_type;
+                }
+                else {
+                    if (vb->ub == vb->lb)
+                        vb->ub = c;
+                    vb->lb = c;
+                }
+            }
         }
     }
 
