@@ -1219,5 +1219,17 @@ ABI_VA_BASIC(Float16, _Float16)
 DLLEXPORT int abi_probe_float16 = 0;
 #endif
 
+#ifdef _OS_LINUX_
+// If this library is preloaded, all files seem to be on a file system of the type
+// `CCALLTEST_FS_TYPE` (used in test/jit.jl). Only sets the first member of `struct statfs`,
+// `f_type`. Its header is not used, since it may rename `statfs` to `statfs64`.
+DLLEXPORT int statfs(const char *path, unsigned long *f_type)
+{
+    const char *type = getenv("CCALLTEST_FS_TYPE");
+    *f_type = type ? strtoul(type, NULL, 0) : 0;
+    return 0;
+}
+#endif
+
 // global variable for cglobal testing
 DLLEXPORT const int global_var = 1;
