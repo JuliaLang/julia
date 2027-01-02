@@ -243,6 +243,11 @@ fma(x::AbstractIrrational, y::AbstractIrrational, z::AbstractIrrational) = fma(F
 
 round(x::Irrational, r::RoundingMode) = round(float(x), r)
 
+# `:` promotes its arguments only if they differ in type, but the elements of a range from
+# a constant to itself have to be floating point, too
+(:)(start::T, stop::T) where {T<:AbstractIrrational} = Float64(start):Float64(stop)
+_colon(start::T, step::Real, stop::T) where {T<:AbstractIrrational} = (:)(promote(start, step, stop)...)
+
 """
     @irrational sym [val] def
 
