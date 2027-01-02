@@ -2592,6 +2592,148 @@ end
     end
 end
 
+@testset "Nested testsets inside @testset let" begin
+    # Test that @testset let stays transparent to nested testsets and passes its context on (#57167)
+    enclosing = get_testset()
+    child = @testset let a = 1
+        @test get_testset() === enclosing
+        @testset "foo" begin
+            @test a == 1
+        end
+    end
+    @test child isa Test.DefaultTestSet
+    @test child.description == "foo"
+    @test any(r -> r === child, enclosing.results)
+
+    top, err = Base.ScopedValues.@with(Test.CURRENT_TESTSET => Test.FallbackTestSet(),
+                                       Test.TESTSET_DEPTH => 0,
+                                       Test.TESTSET_CONTEXT => nothing,
+                                       Test.TESTSET_PRINT_ENABLE => false,
+                                       begin
+        ts = @testset let a = 1
+            @testset "foo" begin
+                @test a == 1
+            end
+        end
+        ex = try
+            @testset let a = 1
+                @testset "foo" failfast=false begin
+                    @test false
+                end
+            end
+            nothing
+        catch e
+            e
+        end
+        (ts, ex)
+    end)
+    @test top isa Test.DefaultTestSet
+    @test top.description == "foo"
+    @test err isa TestSetException
+    @test only(err.errors_and_fails).context == "a = 1"
+
+    loops = @testset let a = 1
+        @testset "for" for b in 1:2
+            @test b >= a
+        end
+    end
+    @test length(loops) == 2
+    @test all(ts -> ts isa Test.DefaultTestSet && ts.description == "for", loops)
+
+    f(x) = @testset "helper" begin
+        @test x == 1
+    end
+    helper = @testset let a = 1
+        f(a)
+    end
+    @test helper isa Test.DefaultTestSet
+    @test helper.description == "helper"
+
+    results = @testset NoThrowTestSet begin
+        @testset let a = 1
+            @test false
+            @test error("boom")
+            @test_throws BoundsError error("boom")
+        end
+        @test false
+    end
+    @test results[1] isa Fail
+    @test results[1].context == "a = 1"
+    @test results[2] isa Error
+    @test results[2].context == "a = 1"
+    @test results[3] isa Fail
+    @test results[3].backtrace !== nothing
+    @test results[4].context === nothing
+
+    expected = "b = 2\n              a = 1"
+    results = @testset NoThrowTestSet begin
+        @testset let a = 1
+            @testset let b = 2
+                @test false
+                @test error("boom")
+            end
+        end
+    end
+    @test results[1] isa Fail
+    @test results[1].context == expected
+    @test results[2] isa Error
+    @test results[2].context == expected
+
+    results = @testset let a = 1
+        @testset NoThrowTestSet begin
+            error("boom")
+        end
+    end
+    @test only(results) isa Error
+    @test only(results).context == "a = 1"
+
+    loops = @testset let a = 1
+        @testset NoThrowTestSet for b in 1:1
+            @test false
+        end
+    end
+    @test only(loops[1]).context == "a = 1"
+
+    nested = Base.ScopedValues.@with(Test.CURRENT_TESTSET => Test.FallbackTestSet(),
+                                     Test.TESTSET_DEPTH => 0,
+                                     Test.TESTSET_CONTEXT => nothing,
+                                     begin
+        @testset CustomTestSet "nested" begin
+            @testset let a = 1
+                @testset "child" begin
+                    @testset let b = 2
+                        @test false
+                        @test error("boom")
+                    end
+                end
+                @testset "loop" for b in 1:1
+                    @test true
+                end
+            end
+        end
+    end)
+    inner, loop = nested.results
+    @test inner isa CustomTestSet
+    @test inner.description == "child"
+    @test inner.results[1] isa Fail
+    @test inner.results[1].context == expected
+    @test inner.results[2] isa Error
+    @test inner.results[2].context == expected
+    @test loop isa CustomTestSet
+    @test loop.description == "loop"
+
+    for ff in (true, false)
+        outer = @testset "outer" failfast=ff begin
+            @testset let a = 1
+                @testset "child" begin
+                    @test true
+                end
+            end
+        end
+        @test only(outer.results).failfast == ff
+    end
+end
+
 @testset "io argument for Test output functions" begin
     # Test print_test_results and print_test_errors with io redirection
     io = IOBuffer()
