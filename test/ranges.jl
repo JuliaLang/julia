@@ -926,6 +926,55 @@ end
         end
     end
 end
+@testset "indexing range with small or unsigned integers" begin
+    # the type of the index does not matter, even if the offset would wrap around in it
+    for r in Any[1:Int8(2):300, 300:Int8(-2):1, -100:Int16(700):100_000, -99:2:200, -99:0x02:200,
+                 Int8(-100):Int8(2):Int8(127), 0xff:Int8(-2):0x01, -99:99, Int8(-100):Int8(100),
+                 Int128(-99):2:Int128(200), Int128(-99):Int128(99), big(-99):Int8(2):big(200),
+                 -199//2:199//2, '\0':Int8(2):'\uffff', Date(2000):Day(-2):Date(1999)]
+        x = r[100]
+        for I in (Int8, UInt8, Int16, UInt16, UInt32, UInt64, UInt128)
+            @test (@inferred r[I(100)]) == x
+            @test r[[I(1), I(100)]] == [first(r), x]
+            @test_throws BoundsError r[I(0)]
+        end
+    end
+    @test_throws BoundsError (-5:5)[0xc]
+    @test_throws BoundsError (-5:5)[typemax(UInt64)]
+    @test_throws BoundsError (-5:5)[UInt64(2)^63 + 1]
+    @test_throws BoundsError (typemax(Int) - 5:Int8(2):typemax(Int) - 1)[Int8(4)]
+    @test_throws BoundsError (UInt64(5):Int8(-2):UInt64(1))[Int8(4)]
+    # offsets that do not fit in the types of the index and the step
+    @test (Int64(0):Int32(2):Int64(2)^33)[Int32(2)^30 + Int32(10)] == Int64(2)^31 + 18
+    @test (Int128(0):Int64(2):Int128(2)^70)[Int64(2)^62 + 1] == Int128(2)^63
+    # offsets that do not fit in `Int64`
+    i = UInt64(2)^63 + 5
+    @test (typemin(Int64):Int64(1):typemax(Int64) - 1)[i] == 4
+    @test (UInt64(0):UInt64(1):typemax(UInt64) - 1)[i] == i - 1
+    @test (UInt64(0):typemax(UInt64) - 1)[i] == i - 1
+    @test (Int128(0):Int128(2)^70)[i] == i - 1
+    @test StepRange{UInt64,Int128}(0, 1, typemax(UInt64) - 1)[i] == i - 1
+
+    # unit ranges indexed by ranges
+    @test (Int8(120):Int8(127))[Int8(8):Int8(8)] === Int8(127):Int8(127)
+    @test (Int8(120):Int8(127))[Int8(8):Int8(1):Int8(8)] === Int8(127):Int8(1):Int8(127)
+    for T in (Int8, Int, Int128), I in (UInt8, UInt32, UInt64, UInt128)
+        r = T(-5):T(5)
+        @test (@inferred r[I(2):I(4)]) === T(-4):T(-2)
+        @test (@inferred r[I(4):I(3)]) === T(-2):T(-3)
+        for (s, x) in ((I(1):I(2):I(5), -5:2:-1), (I(5):-2:I(1), -1:-2:-5), (I(3):I(2):I(2), -3:2:-4))
+            y = @inferred r[s]
+            @test y isa StepRange{<:Signed,<:Signed} && y == x && first(y) == first(x)
+            @test view(r, s) === y
+        end
+    end
+    @test Base.OneTo(5)[UInt(1):UInt(2):UInt(5)] === 1:2:5
+    @test (Int32(1):Int32(5))[0x1:0x2:0x5] === Int32(1):Int32(2):Int32(5)
+    @test (Int8(-128):Int8(127))[0x01:0x80:0x81] == [-128, 0]
+    @test (UInt(1):UInt(5))[UInt(1):UInt(2):UInt(5)] === UInt(1):UInt(2):UInt(5)
+    @test (1:5)[UInt(3):typemax(UInt):UInt(3)] == 3:3
+end
+
 # indexing with negative ranges (#8351)
 for a=AbstractRange[3:6, 0:2:10], b=AbstractRange[0:1, 2:-1:0]
     @test_throws BoundsError a[b]
