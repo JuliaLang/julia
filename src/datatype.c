@@ -3118,6 +3118,8 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
             }
         }
 
+        jl_typecache_region_fieldtypes(&dcache);
+
         // Note: circular supertype chain checking is not needed here because
         // typegroup only supports struct definitions (not abstract types), so
         // types within the group can never be valid supertypes of each other.
