@@ -314,24 +314,47 @@ function apply_32026_hack(st, orig)
     _apply_32026_hack(st, orig.context)
 end
 
+# Find the `@[no]specialize x` forms that apply to the arguments of a function
+# with the body `st`, at any depth, but not in functions inside of it.  Returns a
+# map from argument name to `:specialize` or `:nospecialize`, or nothing.
+collect_arg_meta(st, argmeta=nothing) = @stm st begin
+    (_, when=is_leaf(st)) -> argmeta
+    ([:meta s ids...],
+     when=est_syntax_name(s, "") in ("specialize", "nospecialize")) -> let
+        # `@[no]specialize` without arguments overrides any earlier one
+        isempty(ids) && return nothing
+        isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
+        for id in ids
+            head(id) === :identifier &&
+                (argmeta[syntax_name(id)] = Symbol(syntax_name(s)))
+        end
+        argmeta
+    end
+    (_, when=is_quoted(st)) -> argmeta
+    (_, when=head(st) in (:function, :->, :generator, :lambda)) -> argmeta
+    ([:(=) call _], when=is_eventually_call(call)) -> argmeta
+    [:if [:generated] _ nongen] -> collect_arg_meta(nongen, argmeta)
+    _ -> let
+        for c in children(st)
+            argmeta = collect_arg_meta(c, argmeta)
+        end
+        argmeta
+    end
+end
+
+# Method metas are only collected from the top level of the body, so that they
+# can be copied to the methods for optional and keyword arguments.  Others apply
+# to the method they are in.
 function collect_body_meta(st)
-    argmeta = nothing
     mmetas = nothing
     for c in children(st)
         head(c) === :meta || continue
         spec = numchildren(c) >= 1 && head(c[1]) === :identifier ?
             syntax_name(c[1]) : ""
         if spec in ("specialize", "nospecialize")
-            meta = Symbol(spec)
             if numchildren(c) == 1
                 isnothing(mmetas) && (mmetas = SyntaxList())
                 push!(mmetas, @mknode(c[1]; head=:symbol))
-                argmeta = nothing # overrides any earlier `@[no]specialize x`
-            else
-                isnothing(argmeta) && (argmeta = Dict{String, Symbol}())
-                for id in c[2:end]
-                    head(id) === :identifier && (argmeta[syntax_name(id)] = meta)
-                end
             end
         else
             for m in children(c)
@@ -347,7 +370,7 @@ function collect_body_meta(st)
             end
         end
     end
-    argmeta, mmetas
+    collect_arg_meta(st), mmetas
 end
 
 # Absorb `meta` nodes from arguments and the function body into syntax `.meta`

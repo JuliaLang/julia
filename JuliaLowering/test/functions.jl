@@ -671,6 +671,62 @@ end
         @test only(methods(f)).nospecialize & 0b11 == flags
     end
 
+    # Annotations apply anywhere in the body, but not in inner functions
+    @testset for (stmt, flags) in [
+            :(let; @nospecialize a; end) => 0b01
+            :(begin; begin; @nospecialize a; end; end) => 0b01
+            :(if b; @nospecialize a b; end) => 0b11
+            :(try; @nospecialize a; catch; @nospecialize b; end) => 0b11
+            :(for i in b; @nospecialize a; end) => 0b01
+            :(b = begin; @nospecialize b; a; end) => 0b10
+            :(let; @nospecialize; @specialize a; end) => 0b10
+            :(@nospecialize; let; @specialize a; end) => 0b10
+            :(@specialize a; let; @nospecialize; end) => 0b11
+            :(let; @nospecialize a; end; @specialize) => 0b00
+            :(let; @nospecialize a b; end; @specialize a) => 0b10
+            :(a -> (@nospecialize a; a)) => 0b00
+            :(b -> (@nospecialize a; b)) => 0b00
+            :(g(a) = (@nospecialize a; a)) => 0b00
+            :(function g(a); @nospecialize a; end) => 0b00
+            :(map(b) do a; @nospecialize a; end) => 0b00
+            :([(@nospecialize a; i) for i in b]) => 0b00
+            :(:(@nospecialize a)) => 0b00
+            :(if $(Expr(:generated)); @nospecialize a; else; @nospecialize b; end) => 0b10
+        ], eval_ in ((m, x)->jl_eval(m, x; edition=JL_OLD_EDITION), fl_eval)
+        f = eval_(test_mod, :(function (a, b); $stmt; a; end))
+        Core.@latestworld
+        @test only(methods(f)).nospecialize & 0b11 == flags
+    end
+
+    # Annotation in a nested block with optional and keyword arguments
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        function f_nospecialize_nested_default(x, y=1)
+            let
+                @nospecialize x
+            end
+            (x, y)
+        end
+        (f_nospecialize_nested_default(10, 20), f_nospecialize_nested_default(30))
+    end
+    """) == ((10, 20), (30, 1))
+    test_arg_unspecialized(test_mod.f_nospecialize_nested_default, 1)
+    test_arg_specialized(test_mod.f_nospecialize_nested_default, 2)
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        function f_nospecialize_nested_kw(x; y=1)
+            let
+                @nospecialize x
+            end
+            (x, y)
+        end
+        (f_nospecialize_nested_kw(10; y=20), f_nospecialize_nested_kw(30))
+    end
+    """) == ((10, 20), (30, 1))
+    test_arg_unspecialized(test_mod.f_nospecialize_nested_kw, 1)
+    @test only(methods(Core.kwcall, (NamedTuple, typeof(test_mod.f_nospecialize_nested_kw), Any))
+               ).nospecialize == 1 << 2
+
     # @nospecialize with default value in signature
     @test JuliaLowering.include_string(test_mod, """
     begin
@@ -911,6 +967,12 @@ end
     begin
         f_nospecialize_capture(@nospecialize(x)) = () -> x
         fieldtypes(typeof(f_nospecialize_capture(1)))
+    end
+    """) == (Any,)
+    @test JuliaLowering.include_string(test_mod, """
+    begin
+        f_nospecialize_nested_capture(x) = (let; @nospecialize x; end; () -> x)
+        fieldtypes(typeof(f_nospecialize_nested_capture(1)))
     end
     """) == (Any,)
 
