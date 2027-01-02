@@ -1624,8 +1624,11 @@
 (define (expand-atomic-decl e)
   (error "unimplemented or unsupported atomic declaration"))
 
+(define (declarable-name? what x)
+  (or (symbol? x) (and (eq? what 'global) (globalref? x))))
+
 (define (expand-local-or-global-decl e)
-  (if (and (or (symbol? (cadr e)) (globalref? (cadr e))) (length= e 2))
+  (if (and (declarable-name? (car e) (cadr e)) (length= e 2))
       e
       (expand-forms (expand-decls (car e) (cdr e)))))
 
@@ -1660,7 +1663,7 @@
                  (loop (cdr b)
                        (cons `(decl ,@(cdr x)) (cons `(,what ,(decl-var x)) decls))
                        assigns))
-                ((or (symbol? x) (globalref? x))
+                ((declarable-name? what x)
                   ;; TODO: consider removing support for Expr(:global,
                   ;; GlobalRef(...))  and other Exprs that cannot be produced by
                   ;; the parser (tested by test/precompile.jl #50538).

@@ -95,36 +95,7 @@
 
    ;; let
    (pattern-lambda (let binds ex)
-                   (let loop ((binds (let-binds __))
-                              (vars  '()))
-                     (if (null? binds)
-                         (cons 'varlist vars)
-                         (let ((ux (unescape (car binds))))
-                              (cond
-                               ((or (symbol? ux) (decl? ux))
-                                ;; just symbol -> add local
-                                (loop (cdr binds)
-                                      (cons (let-decl-var ux) vars)))
-                               ((and (length= (car binds) 3)
-                                     (eq? (caar binds) '=))
-                                (set! ux (unescape (cadar binds)))
-                                ;; some kind of assignment
-                                (cond
-                                 ((or (symbol? ux) (decl? ux))
-                                  ;; a=b -> add argument
-                                  (loop (cdr binds)
-                                        (cons (let-decl-var ux) vars)))
-                                 ((eventually-call? (cadar binds))
-                                  ;; f()=c
-                                  (let ((name (assigned-name (cadar binds))))
-                                    (loop (cdr binds)
-                                          (cons name vars))))
-                                 ((and (pair? (cadar binds))
-                                       (eq? (caadar binds) 'tuple))
-                                  (loop (cdr binds)
-                                        (append (map let-decl-var (lhs-vars (cadar binds))) vars)))
-                                 (else '())))
-                               (else '()))))))
+                   (cons 'varlist (apply append (map let-bound-vars (let-binds __)))))
 
    ;; for/generator
    (pattern-lambda (for assgn body)
@@ -140,6 +111,8 @@
    (pattern-lambda (macro (call name . argl) body)
                    `(-> (tuple ,@argl) ,body))
 
+   (pattern-lambda (try tryb var catchb finalb elseb)
+                   (if var (list 'varlist var) '()))
    (pattern-lambda (try tryb var catchb finalb)
                    (if var (list 'varlist var) '()))
    (pattern-lambda (try tryb var catchb)
@@ -335,14 +308,12 @@
               env)))))))
 
 (define (resolve-expansion-vars-with-new-env x env m lno parent-scope inarg (outermost #f))
-  (resolve-expansion-vars-
-   x
-   (if (and (pair? x) (eq? (car x) 'let))
-       ;; let is strange in that it needs both old and new envs within
-       ;; the same expression
-       env
-       (new-expansion-env-for x env outermost))
-   m lno parent-scope inarg))
+  (if (and (pair? x) (eq? (car x) 'let))
+      ;; let is strange in that it needs both old and new envs within
+      ;; the same expression
+      (resolve-let x env m lno parent-scope inarg outermost)
+      (resolve-expansion-vars-
+       x (new-expansion-env-for x env outermost) m lno parent-scope inarg)))
 
 (define (reescape ux x)
   (if (and (pair? x) (eq? (car x) 'escape))
@@ -370,10 +341,69 @@
       (cadr (resolve-expansion-vars- (make-assignment (cadr bind) 0)
                                     newenv m lno parent-scope inarg))
       ;; expand initial values in old env
-      (resolve-expansion-vars- (caddr bind) env m lno parent-scope inarg))
+      (resolve-expansion-vars-with-new-env (caddr bind) env m lno parent-scope inarg))
     ;; Just expand everything else that's not an assignment. N.B.: This includes
     ;; assignments inside escapes, which probably need special handling (TODO).
     (resolve-expansion-vars- bind newenv m lno parent-scope inarg)))
+
+;; `x = value`, but not `f(x) = body`
+(define (value-binding? bind)
+  (and (assignment? bind) (not (function-def? bind))))
+
+;; Get the names that the value of a `let` binding declares or assigns in the scope around the `let`.
+;; This leaves out the names in inner scopes, which get their own env: outside of such a scope, the same
+;; name can be a global variable.
+(define (find-vars-in-let-value e)
+  (define (without-inner-scopes e nblocks)
+    (define (recur x) (without-inner-scopes x nblocks))
+    (define (only-values binds) ; these are outside of the scope that `binds` belong to
+      `(block ,@(map (lambda (b) (recur (caddr b))) (filter value-binding? binds))))
+    (cond ((or (not (pair? e)) (quoted? e)) e)
+          ((eq? (car e) 'hygienic-scope)
+           `(hygienic-scope ,(without-inner-scopes (cadr e) (+ nblocks 1)) ,@(cddr e)))
+          ((eq? (car e) 'escape)
+           (if (= nblocks 0) e `(escape ,(without-inner-scopes (cadr e) (- nblocks 1)))))
+          (else
+           (case (and (= nblocks 0) (car e))
+             ((-> try) '(null))
+             ((let) (only-values (let-binds e)))
+             ((for) (only-values (for-ranges-list (cadr e))))
+             ((generator)
+              (only-values (if (eq? (car (caddr e)) 'filter) (cddr (caddr e)) (cddr e))))
+             (else  (cons (car e) (map recur (cdr e))))))))
+  (let ((e (without-inner-scopes e 0)))
+    (append (find-declared-vars-in-expansion e 'local #f)
+            (find-assigned-vars-in-expansion e #f))))
+
+;; The bindings are nested scopes: `let a = x, b = y; z; end` is `let a = x; let b = y; z; end; end`. So the
+;; value of each binding is outside of the scope of its variable, but in the scope of those before it.
+(define (resolve-let e env m lno parent-scope inarg (outermost #f))
+  (let ((newenv (new-expansion-env-for e env)))
+    (define (add-to-env names env)
+      (append (filter (lambda (v) (and (memq (car v) names) (not (assq (car v) env)))) newenv)
+              env))
+    ;; get the env for the scope that has the given bindings, and then the body, in it
+    (define (env-for-rest binds env)
+      (cond ((null? binds) newenv)
+            ;; If the `let` is the outermost expression, no env around it has the variables that the
+            ;; values themselves introduce.
+            ((and outermost (value-binding? (car binds)))
+             (add-to-env (find-vars-in-let-value (caddr (car binds))) env))
+            (else env)))
+    (let loop ((binds (let-binds e))
+               (env   (env-for-rest (let-binds e) env))
+               (out   '()))
+      (if (null? binds)
+          `(let (block ,@(reverse! out))
+             ,(resolve-expansion-vars- (caddr e) env m lno parent-scope inarg))
+          (let* ((bind (car binds))
+                 (next (env-for-rest (cdr binds) (add-to-env (let-bound-vars bind) env))))
+            (loop (cdr binds)
+                  next
+                  (cons (if (function-def? bind) ; `f(x) = y` is all in the new scope
+                            (resolve-expansion-vars-with-new-env bind next m lno parent-scope inarg)
+                            (resolve-letlike-assign bind env newenv m lno parent-scope inarg))
+                        out)))))))
 
 (define (for-ranges-list ranges)
   (if (eq? (car ranges) 'escape)
@@ -497,16 +527,7 @@
                         (unescape (cadr e)))
                    ,(resolve-expansion-vars-with-new-env (caddr e) env m lno parent-scope inarg)))))
 
-           ((let)
-            (let* ((newenv (new-expansion-env-for e env))
-                   (body   (resolve-expansion-vars- (caddr e) newenv m lno parent-scope inarg))
-                   (binds  (let-binds e)))
-              `(let (block
-                     ,@(map
-                        (lambda (bind)
-                          (resolve-letlike-assign bind env newenv m lno parent-scope inarg))
-                        binds))
-                 ,body)))
+           ((let) (resolve-let e env m lno parent-scope inarg))
            ((for)
             (let* ((newenv (new-expansion-env-for e env))
                    (body   (resolve-expansion-vars- (caddr e) newenv m lno parent-scope inarg))
@@ -572,16 +593,14 @@
       (apply append (map decl-vars* (cdr e)))
       (list (decl-var* e))))
 
-;; decl-var that can sort of handle scope hygiene, but very badly
-(define (let-decl-var e)
-  (if (pair? e)
-      (case (car e)
-        ((hygienic-scope) (let-decl-var (cadr e)))
-        ((escape) (let-decl-var (cadr e)))
-        ((|::|)   (if (length= e 2) '() (let-decl-var (cadr e))))
-        (else     e))
-      e))
-
+;; the variables that a binding of `let` introduces for its body and for the bindings after it
+(define (let-bound-vars bind)
+  (let ((lhs (if (assignment? bind) (cadr bind) bind)))
+    (cond ((or (symdecl? lhs) (eventually-call? lhs))
+           (list (decl-var* lhs)))
+          ((and (pair? lhs) (eq? (car lhs) 'tuple))
+           (map decl-var* (lhs-vars lhs)))
+          (else '())))) ; for example an escaped assignment
 
 ;; count hygienic / escape pairs
 ;; and fold together a list resulting from applying the function to

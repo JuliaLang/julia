@@ -3977,6 +3977,67 @@ end
 macro z49984(s); :(let a; $(esc(s)); end); end
 @test let a = 1; @z49984(a) === 1; end
 
+# hygiene of the bindings of a `let` that is the whole result of a macro
+module LetBindingHygiene
+macro result(ex) # `ex` belongs to this module
+    return ex
+end
+macro plus_one(ex)
+    return :(1 + $(esc(ex)))
+end
+f, n, s, x = "f", "n", "s", "x"
+end
+@testset "macro hygiene of `let` bindings" begin
+    # `macroexpand` always uses the old macro expander
+    @testset for expand in (identity, ex -> macroexpand(@__MODULE__, ex))
+        result(ex) = Core.eval(@__MODULE__, expand(:(LetBindingHygiene.@result $ex)))
+
+        # variables that a value introduces
+        @test result(:(let z = begin; local s; s = 5; s; end; z; end)) === 5
+        @test result(:(let z = begin; local s = 5; s; end; (z, s); end)) === (5, 5)
+        @test result(:(let z = (s = 5); (z, s); end)) === (5, 5)
+        @test result(:(let s = begin; local s = 5; s + 1; end; s; end)) === 6
+        @test result(:(let z = @plus_one(begin; local s; s = 5; s; end); z; end)) === 6
+        @test result(:(let z = let y = (local s = 5; s); y; end; (z, s); end)) === (5, 5)
+        @test result(:(let $(esc(:y)) = 1, z = (local s = 5; s); (z, $(esc(:y))); end)) === (5, 1)
+        @test result(:(let $(esc(:(y = 1))), z = (local s = 5; s); (z, $(esc(:y))); end)) === (5, 1)
+
+        # the same names in inner scopes, and global variables
+        @test result(:(let z = (map(y -> (s = y; s), 1:2), s); z; end)) == ([1, 2], "s")
+        @test result(:(let z = (sum([s for s in 1:2]), s); z; end)) === (3, "s")
+        @test result(:(let z = let x = x; x; end; z; end)) === "x"
+        @test result(:(let z = (try; s = 1; catch; end; s); z; end)) === "s"
+        @test result(:(let z = (try; s = 1; catch; else; s = 2; end; s); z; end)) === "s"
+        @test result(:(let z = x, x = 1; (z, x); end)) === ("x", 1)
+        @test result(:(let x = x; x; end)) === "x"
+        @test result(:(let $(esc(:x)) = 1; (x, $(esc(:x))); end)) === ("x", 1)
+
+        # values that are a scope themselves
+        @test result(:(let z = x -> x + 1; z(1); end)) === 2
+        @test result(:(let z = function (x) x + 1 end; z(1); end)) === 2
+        @test result(:(let z = try; error("e"); catch x; x.msg; end; z; end)) === "e"
+        @test result(:(let z = try; error("e"); catch x; x.msg; else; 1; end; z; end)) === "e"
+
+        # the variables of earlier bindings
+        @test result(:(let x = 1, n = x; (x, n); end)) === (1, 1)
+        @test result(:(let (x, (n, s)) = (1, (2, 3)), z = n + s; z; end)) === 5
+        @test result(:(let x::Int = 1, n = (s = x; s + 1); (x, n, s); end)) === (1, 2, 1)
+
+        # functions
+        @test result(:(let f(x) = x + 1; f(1); end)) === 2
+        @test result(:(let f(x::T; n = 1) where {T} = (local s = x; (s, n, T)); f(2); end)) === (2, 1, Int)
+        @test result(:(let f(x) = x == 0 ? n : f(x - 1), n = f(1); n; end)) === "n"
+        @test result(:(let f() = n; n = 1; f(); end)) === 1
+        @test result(:(let $(esc(:y))(x) = x, z = $(esc(:(y(1)))); z; end)) === 1
+        @test result(:(begin; let f(x) = x + 1; f(1); end; end)) === 2
+    end
+    @test (LetBindingHygiene.f, LetBindingHygiene.n) === ("f", "n")
+    @test (LetBindingHygiene.s, LetBindingHygiene.x) === ("s", "x")
+
+    err = try Core.eval(@__MODULE__, Expr(:local, GlobalRef(@__MODULE__, :x))); catch e; e; end
+    @test err isa ErrorException && startswith(err.msg, "syntax: ")
+end
+
 # issues #37783, #39929, #42552, #43379, and #48332
 let x = 1 => 2
     @test_throws ErrorException @eval a => b = 2
