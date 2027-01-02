@@ -504,10 +504,11 @@ JL_DLLEXPORT void jl_set_sigint_cond(uv_async_t *cond) JL_NOTSAFEPOINT
     uv_mutex_unlock(&sigint_state_lock);
 }
 
-// Set while a ^C notification has been posted to the event loop but not yet
-// picked up by the julia-side sigint listener. While set, idle threads take
-// over running the event loop if its owning thread cannot (e.g. it is blocked
-// in a long-running foreign call) - see jl_task_get_next.
+// Set while a ^C notification has been posted but not yet claimed by a
+// dispatch pass. While set, an idle thread starts the pass from its scheduler
+// loop (unless one is running already), so that ^C does not depend on the
+// event loop, whose thread can be blocked in a long-running foreign call - see
+// jl_task_get_next.
 _Atomic(int) jl_sigint_dispatch_pending = 0;
 
 // The fatal signal that jl_exit_thread0_wake (Unix) left for thread 0 to handle
@@ -530,8 +531,8 @@ static void deliver_sigint_notification(void) JL_NOTSAFEPOINT
     if (cond != NULL) {
         jl_atomic_store_release(&jl_sigint_dispatch_pending, 1);
         uv_async_send(cond);
-        // Wake every thread: a parked thread's scheduler loop performs the
-        // dispatch pass inline on waking (see jl_dispatch_sigint_inline),
+        // Wake every thread: a parked thread's scheduler loop starts the
+        // dispatch pass on waking (see jl_sigint_dispatch_task),
         // so delivery does not depend on any particular thread - in
         // particular not on the loop-owning thread, which may be stuck in
         // a long-running foreign call. (No preemption of running tasks:
@@ -716,12 +717,8 @@ static int jl_sigint_request_cancellation(void) JL_NOTSAFEPOINT
     // Everything below reads only per-thread state and tasks' strongly-held
     // fields - no weakly-reachable source pointers.
     if (src != NULL) {
-        // Mark the dispatch pending BEFORE the per-thread sends (idle
-        // threads keep the event loop moving until the listener claims it).
-        // Skipped when no listener is registered (e.g. a trimmed binary that
-        // stubs it out): nothing would ever claim the flag, and the
-        // scheduler's stay-awake gate would keep idle threads polling
-        // forever.
+        // Mark the dispatch pending. Skipped when no listener is registered
+        // (e.g. a trimmed binary that stubs it out).
         if (have_listener)
             jl_atomic_store_release(&jl_sigint_dispatch_pending, 1);
         // Interrupt asynchronously-interruptible regions right away, on
