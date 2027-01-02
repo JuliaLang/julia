@@ -555,6 +555,23 @@ static void *init_stdio_handle(const char *stdio, uv_os_fd_t fd, int readable) J
     return handle;
 }
 
+#ifndef _OS_WINDOWS_
+// Open `/dev/null` for each standard descriptor that was closed when the process started. A new
+// descriptor gets the lowest free number, so the next ones that we create (such as those of the
+// event loop) would otherwise be mistaken for stdio, and overwritten when stdio is redirected.
+static void open_closed_stdio(void) JL_NOTSAFEPOINT
+{
+    for (int fd = STDIN_FILENO; fd <= STDERR_FILENO; fd++) {
+        if (fcntl(fd, F_GETFD) == -1 && errno == EBADF) {
+            int nullfd = open("/dev/null", O_RDWR);
+            // this is `fd`, unless another thread of an embedding program took that number first
+            if (nullfd > STDERR_FILENO)
+                close(nullfd);
+        }
+    }
+}
+#endif
+
 static void init_stdio(void) JL_NOTSAFEPOINT
 {
     JL_STDIN  = (uv_stream_t*)init_stdio_handle("stdin", UV_STDIN_FD, 1);
@@ -753,6 +770,11 @@ JL_DLLEXPORT void jl_init_(jl_image_buf_t sysimage)
 
     // Make sure we finalize the tls callback before starting any threads.
     (void)jl_get_pgcstack();
+
+#ifndef _OS_WINDOWS_
+    // This must come before anything that creates a file descriptor.
+    open_closed_stdio();
+#endif
 
     // initialize symbol-table lock
     uv_mutex_init(&symtab_lock);

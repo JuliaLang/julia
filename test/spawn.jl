@@ -530,6 +530,22 @@ end
     @test ret == ""
 end
 
+if Sys.isunix()
+    @testset "standard streams that are closed at startup" begin
+        # `closed` is shell syntax, since a `Cmd` cannot close a descriptor of the child
+        function starts(closed, code)
+            script = "exec \"\$@\" $closed"
+            return success(pipeline(`$shcmd -c $script sh $(Base.julia_cmd()) --startup-file=no -e $code`;
+                                    stdout, stderr))
+        end
+        # The descriptors of the event loop must not get the numbers 0 to 2
+        @test starts("<&-", "redirect_stdin(devnull)")
+        @test starts(">&-", "redirect_stdout(devnull)")
+        @test starts("2>&-", "redirect_stderr(devnull)")
+        @test starts("<&- >&- 2>&-", "print(stdout, 1); print(stderr, 2)")
+    end
+end
+
 @testset "/dev/null as a redirect target in a command literal" begin
     # A literal `/dev/null` is `devnull` on every system, without a portability warning
     @test `a >/dev/null` == pipeline(`a`, stdout=devnull)
