@@ -1654,6 +1654,16 @@ const _interactiveutils_some_var_ = 0
     @test isempty(recompiled)
 end
 
+@testset "code_llvm and code_native do not count as compile time (#41921)" begin
+    f41921(x) = sum(abs2, x) + length(string(x))
+    for code in (code_llvm, code_native)
+        show_code() = code(devnull, f41921, (Vector{Float64},))
+        show_code() # compile everything that `code` itself needs
+        # other tasks could compile something in the meantime, so try more than once
+        @test minimum(_ -> (@timed show_code()).compile_time, 1:3) == 0
+    end
+end
+
 @testset "world argument for varinfo and subtypes" begin
     # varinfo: a non-const binding added after the recorded world should not
     # appear when querying that older world (its partition does not yet exist
