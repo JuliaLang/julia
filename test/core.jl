@@ -547,6 +547,44 @@ let a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
     @test Tuple{Vararg} === Tuple
 end
 
+# simplifying a type parameter can remove a free type variable (`Union{S,T} where S` is `Any`),
+# then the type must be the same object as the one that is made without the variable
+struct ClosedParam{T} end
+struct ClosedParamField{T}
+    x::ClosedParam{Union{S,T} where S}
+end
+struct ClosedParamRecursive{T}
+    x::Vector{ClosedParamRecursive{Union{S,T} where S}}
+end
+struct ClosedParamBounds{A<:Integer,B} end
+struct ClosedParamEnv{T}
+    x::T
+end
+let f(x::Vector{Union{S,T} where S}, y::T) where {T} = push!(x, y)
+    @test f(Any[], 1) == Any[1]
+end
+let T = TypeVar(:T)
+    @test ClosedParam{Union{S,T} where S} === ClosedParam{Any}
+    @test fieldtype(ClosedParamField{Int}, :x) === ClosedParam{Any}
+    @test ClosedParamField{Int}(ClosedParam{Any}()).x === ClosedParam{Any}()
+    @test fieldtype(ClosedParamRecursive{Int}, :x) === Vector{ClosedParamRecursive{Any}}
+    # the bounds are checked
+    @test_throws TypeError ClosedParamBounds{Union{S,T} where S,Int}
+    @test_throws TypeError ClosedParamBounds{Union{S,T} where S,T}
+    @test UnionAll(T, ClosedParamBounds{Union{S,T} where S<:Integer,T}){Int} === ClosedParamBounds{Integer,Int}
+end
+let T = TypeVar(:T, Vector)
+    # types equal to a wrapper are replaced with it
+    @test ClosedParam{Union{S,T} where S<:(Array{A,N} where {N,A})} === ClosedParam{Array}
+end
+let T = TypeVar(:T, Vector{Real}), U = TypeVar(:U), S = TypeVar(:S, U, Real)
+    # the variable is also removed from the types of the fields
+    P = ClosedParamEnv{UnionAll(S, Union{Vector{S},T})}
+    @test Base.has_free_typevars(fieldtype(P, :x))
+    @test UnionAll(U, P){Real} === ClosedParamEnv{Vector{Real}}
+    @test fieldtype(ClosedParamEnv{Vector{Real}}, :x) === Vector{Real}
+end
+
 # a type literal in compiled code is only swapped for its wrapper if `===` to it
 const RefAlphaRenamed = Ref{S} where S
 is_RefAlphaRenamed(t) = t === RefAlphaRenamed
