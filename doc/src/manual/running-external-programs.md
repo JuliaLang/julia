@@ -43,6 +43,22 @@ hello
 The `hello` is the output of the `echo` command, sent to [`stdout`](@ref). If the external command fails to run
 successfully, the run method throws a [`ProcessFailedException`](@ref).
 
+Some programs also exit with a non-zero status when nothing went wrong. For example, `grep` exits with
+status 1 if no line matches. To run such a command without an exception, mark it with [`ignorestatus`](@ref).
+The process object that `run` returns tells whether the command succeeded, and its exit status:
+
+```jldoctest
+julia> p = run(ignorestatus(`false`));
+
+julia> success(p)
+false
+
+julia> p.exitcode
+1
+```
+
+An error is still thrown if the program cannot be started, for example because it does not exist.
+
 If you want to read the output of the external command, [`read`](@ref) or [`readchomp`](@ref)
 can be used instead:
 
@@ -150,6 +166,8 @@ julia> files = ["/etc/passwd","/Volumes/External HD/data.csv"]
 julia> `grep foo $files`
 `grep foo /etc/passwd '/Volumes/External HD/data.csv'`
 ```
+
+An empty array adds no argument at all, whereas an empty string is passed on as an empty argument.
 
 If you interpolate an array as part of a shell word, Julia emulates the shell's `{a,b,c}` argument
 generation:
@@ -482,4 +500,12 @@ foo ever!
 
 julia> run(addenv(`sh -c "echo foo \$HOWLONG"`, "HOWLONG" => "ever!"));
 foo ever!
+```
+
+Similarly, [`ignorestatus`](@ref) and [`detach`](@ref) set the keyword arguments of the same names. A
+detached command runs in a new process group, so that Ctrl-C does not interrupt it and it can outlive
+the `julia` process. Use it with `wait=false` to start a program that keeps running on its own:
+
+```julia
+run(detach(`long_job`), wait=false)
 ```

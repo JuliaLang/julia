@@ -549,10 +549,12 @@ read(cmd::AbstractCmd, ::Type{String}; cancel::CancelTokenArg=DEFAULT_CANCEL) =
 
 Run a command object, constructed with backticks (see the [Running External Programs](@ref)
 section in the manual). Throws an error if anything goes wrong, including the process
-exiting with a non-zero status (when `wait` is true).
+exiting with a non-zero status (when `wait` is true). To allow a non-zero status, wrap the
+command in [`ignorestatus`](@ref).
 
 The `args...` allow you to pass through file descriptors to the command, and are ordered
-like regular unix file descriptors (eg `stdin, stdout, stderr, FD(3), FD(4)...`).
+like regular unix file descriptors (eg `stdin, stdout, stderr, FD(3), FD(4)...`). They are
+not arguments for the program: those are part of `command`, and can be interpolated into it.
 
 If `wait` is false, the process runs asynchronously. You can later [`wait`](@ref) for it
 and check its exit status by calling `success` on the returned process object. If the
@@ -563,7 +565,27 @@ When `wait` is false, the process' I/O streams are directed to `devnull`.
 When `wait` is true, I/O streams are shared with the parent process.
 Use [`pipeline`](@ref) to control I/O redirection.
 
-See also: [`Cmd`](@ref).
+See also: [`Cmd`](@ref), [`success`](@ref).
+
+# Examples
+```jldoctest
+julia> args = ["hello", "big world"];
+
+julia> run(`echo \$args`);
+hello big world
+
+julia> io = IOBuffer();
+
+julia> run(`echo hello`, devnull, io); # stdin and stdout of the command
+
+julia> String(take!(io))
+"hello\\n"
+
+julia> p = run(ignorestatus(`false`));
+
+julia> p.exitcode
+1
+```
 """
 function run(cmds::AbstractCmd, args...; wait::Bool = true, cancel::CancelTokenArg=DEFAULT_CANCEL)
     tok = resolve_cancel_token(cancel)
