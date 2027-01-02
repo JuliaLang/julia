@@ -622,6 +622,45 @@ top:
   ret i1 %cmp
 }
 
+; The same for the expected object of a compare-and-swap. The new objects of a
+; compare-and-swap and of a swap have to stay alive to be stored.
+define i1 @root_cmpxchg_use(ptr addrspace(11) %field, i64 %a) {
+top:
+; CHECK-LABEL: @root_cmpxchg_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: %expected = call ptr addrspace(10) @jl_box_int64
+  %expected = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+; CHECK-NEXT: store ptr addrspace(10) %expected, ptr [[SLOT]]
+; CHECK-NEXT: %new = call ptr addrspace(10) @jl_box_int64
+  %new = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 {{[01]}})
+; CHECK-NEXT: store ptr addrspace(10) %new, ptr [[SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK-NEXT: cmpxchg ptr addrspace(11) %field, ptr addrspace(10) %expected, ptr addrspace(10) %new
+  %pair = cmpxchg ptr addrspace(11) %field, ptr addrspace(10) %expected, ptr addrspace(10) %new seq_cst seq_cst
+  %success = extractvalue { ptr addrspace(10), i1 } %pair, 1
+  ret i1 %success
+}
+
+define void @root_atomicrmw_use(ptr addrspace(11) %field, i64 %a) {
+top:
+; CHECK-LABEL: @root_atomicrmw_use
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 1)
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: %new = call ptr addrspace(10) @jl_box_int64
+  %new = call ptr addrspace(10) @jl_box_int64(i64 signext %a)
+; CHECK-NEXT: [[SLOT:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 0)
+; CHECK-NEXT: store ptr addrspace(10) %new, ptr [[SLOT]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+; CHECK-NEXT: atomicrmw xchg ptr addrspace(11) %field, ptr addrspace(10) %new
+  %old = atomicrmw xchg ptr addrspace(11) %field, ptr addrspace(10) %new seq_cst
+  ret void
+}
+
 @const.a = private unnamed_addr constant i64 1
 @const.b = private unnamed_addr constant i64 2
 @switch.table = private unnamed_addr constant [2 x ptr addrspace(11)] [ptr addrspace(11) addrspacecast (ptr @const.a to ptr addrspace(11)), ptr addrspace(11) addrspacecast (ptr @const.b to ptr addrspace(11))]
