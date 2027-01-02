@@ -1790,6 +1790,7 @@ end
 
 @testset "InterruptExceptions #21043" begin
     @test_throws InterruptException (@test 1 == throw(InterruptException()))
+    @test_throws InterruptException (@test_logs throw(InterruptException()))
 
     @testset begin
         @test_throws InterruptException throw(InterruptException())
@@ -1828,6 +1829,100 @@ end
         cmd = `$(Base.julia_cmd()) --startup-file=no --color=no $f`
         msg = success(pipeline(ignorestatus(cmd), stderr=devnull))
     end
+end
+
+@testset "Tests in a cancelled scope" begin
+    # Run `f(src)` in a scope that `src` can cancel, as `^C` does with the scope of the REPL or
+    # of a script
+    function in_scope(f)
+        src = Base.CancellationTokenSource()
+        return Base.ScopedValues.with(() -> f(src), Base.CANCEL_TOKEN => Base.CancellationToken(src))
+    end
+    interrupted(src) = (Base.cancel!(src); sleep(60); true)
+
+    # No test runs after the one that is interrupted
+    include_interrupted(src) = include_string(_ -> :($interrupted($src)), @__MODULE__, "nothing")
+    for (f, T) in Any[
+            (src -> @test(interrupted(src)), Base.CancellationRequest),
+            (src -> @test_broken(interrupted(src)), Base.CancellationRequest),
+            (src -> @test_throws(ErrorException, interrupted(src)), Base.CancellationRequest),
+            (src -> @test_logs(interrupted(src)), Base.CancellationRequest),
+            (src -> interrupted(src), Base.CancellationRequest),
+            (src -> @test(include_interrupted(src)), LoadError),
+            (src -> include_interrupted(src), LoadError),
+            (src -> @sync(@async(interrupted(src))), CompositeException),
+        ]
+        continued = false
+        @test_throws T in_scope() do src
+            @testset "outer" begin
+                @testset "inner $i" for i in 1:2
+                    f(src)
+                    continued = true
+                end
+                continued = true
+            end
+        end
+        @test !continued
+    end
+
+    # If the tests have no cancellation point, the outermost test set throws at its end
+    computes() = @testset Test.DefaultTestSet "outermost" begin
+        @test true
+    end
+    computes_twice() = @testset Test.DefaultTestSet "outermost $i" for i in 1:2
+        @test i == 1
+    end
+    for f in (computes, computes_twice)
+        @test_throws Base.CancellationRequest in_scope() do src
+            Base.cancel!(src)
+            Base.ScopedValues.with(f, Test.TESTSET_DEPTH => 0, Test.TESTSET_PRINT_ENABLE => false)
+        end
+    end
+
+    # The test can expect the cancellation of its own scope
+    in_scope() do src
+        @test_throws Base.CancellationRequest interrupted(src)
+        @test_throws Base.CANCEL_REQUEST_SAFE interrupted(src)
+        @test_throws Base.CancellationRequest "Safe Cancellation" interrupted(src)
+    end
+
+    # If a test cancels only a scope of its own, this is a result like any other
+    results = @testset NoThrowTestSet begin
+        @test in_scope(interrupted)
+        @test_broken in_scope(interrupted)
+        @test_throws ErrorException in_scope(interrupted)
+        @test_logs in_scope(interrupted)
+        in_scope(interrupted)
+    end
+    @test map(typeof, results) == [Test.Error, Test.Broken, Test.Fail, Test.Error, Test.Error]
+    @test [r.test_type for r in results] == [:test_error, :test, :test_throws_wrong, :test_error, :nontest_error]
+
+    # The summary, and what `JULIA_TEST_VERBOSE` adds, are printed nevertheless
+    out, err = Pipe(), Pipe()
+    cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e '
+        using Test
+        @testset "outer" begin
+            @testset "inner" begin
+                @test true
+                Base.cancel!(Base.CANCEL_TOKEN[].source)
+                @test (sleep(60); true)
+                @test true
+            end
+        end'`
+    cmd = addenv(cmd, "JULIA_TEST_VERBOSE" => "true")
+    p = run(pipeline(ignorestatus(cmd), stdout=out, stderr=err), wait=false)
+    close(out.in)
+    close(err.in)
+    err_reader = @async read(err, String)
+    @test occursin(r"""
+          Finished testset: inner .*
+        Finished testset: outer .*
+        Test Summary: \| Pass  Total +Time
+        outer         \|    1      1 .*
+          inner       \|    1      1 .*
+        $""", read(out, String))
+    @test startswith(fetch(err_reader), "ERROR: CancellationRequest")
+    @test !success(p)
 end
 
 @testset "non AbstractTestSet as testset" begin
