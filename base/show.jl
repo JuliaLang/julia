@@ -1143,35 +1143,39 @@ function _show_type(io::IO, @nospecialize(x::Type))
         return
     end
 
-    x = x::UnionAll
-    wheres = TypeVar[]
-    let io = IOContext(io)
-        while x isa UnionAll
-            var = x.var
-            if var.name === :_ || io_has_tvar_name(io, var.name, x)
-                counter = 1
-                while true
-                    newname = Symbol(var.name, counter)
-                    if !io_has_tvar_name(io, newname, x)
-                        var = TypeVar(newname, var.lb, var.ub)
-                        x = x{var}
-                        break
-                    end
-                    counter += 1
-                end
-            else
-                x = x.body
-            end
-            push!(wheres, var)
-            io = IOContext(io, :unionall_env => var)
-        end
-        if x isa DataType
-            show_datatype(io, x, wheres)
-        else
-            show(io, x)
-        end
+    env_io, x, wheres = unwrap_unionall_env(io, x::UnionAll)
+    if x isa DataType
+        show_datatype(env_io, x, wheres)
+    else
+        show(env_io, x)
     end
     show_wheres(io, wheres)
+end
+
+# unwrap `x` for printing, renaming type variables whose name is already in use in `io`
+function unwrap_unionall_env(io::IO, @nospecialize(x))
+    wheres = TypeVar[]
+    io = IOContext(io)
+    while x isa UnionAll
+        var = x.var
+        if var.name === :_ || io_has_tvar_name(io, var.name, x)
+            counter = 1
+            while true
+                newname = Symbol(var.name, counter)
+                if !io_has_tvar_name(io, newname, x)
+                    var = TypeVar(newname, var.lb, var.ub)
+                    x = x{var}
+                    break
+                end
+                counter += 1
+            end
+        else
+            x = x.body
+        end
+        push!(wheres, var)
+        io = IOContext(io, :unionall_env => var)
+    end
+    return io, x, wheres
 end
 
 # Check whether 'sym' (defined in module 'parent') is visible from module 'from'
@@ -2748,15 +2752,9 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
         print(out, demangle ? demangle_function_name(name) : name, "(...)")
         return
     end
-    tv = Any[]
     buf = IOBuffer()
     io = IOContext(buf, out)
-    env_io = io
-    while isa(sig, UnionAll)
-        push!(tv, sig.var)
-        env_io = IOContext(env_io, :unionall_env => sig.var)
-        sig = sig.body
-    end
+    env_io, sig, tv = unwrap_unionall_env(io, sig)
     n = 1
     sig = (sig::DataType).parameters
     if hasfirst
