@@ -3053,6 +3053,26 @@ for s in (Symbol("'"), Symbol("'⁻¹"))
     @test Base.ispostfixoperator(s)
 end
 
+# A quoted operator must not lex together with what is shown after it (#42508)
+@test repr(:(:(.)')) == ":((:.)')"
+@test repr(:((:.).x)) == ":((:.).x)"
+@test repr(:((:.)...)) == ":((:.)...)"
+@test repr(:((:<)::T)) == ":(:< :: T)"
+@test repr(:((:<):1)) == ":(:< : 1)"
+@test repr(:(1 + :< : 2 : 3)) == ":(1 + :< : 2 : 3)"
+@test string(Expr(:(::), GlobalRef(Base, :<), :T)) == "Base.:< :: T"
+@test string(Expr(:->, QuoteNode(:-), 1)) == ":- -> 1"
+@testset "quoted operator $op before another token" for op in
+        (:., :.., :..., :<, :>, :.<, :.>, :+, :-, :.+, :+₁, :&&, :$, :(=), :(:), :(::), :(==))
+    q = QuoteNode(op)
+    for x in (q, Expr(:., :a, q), Expr(:call, :+, 1, q), Expr(:call, :-, q), Expr(:(::), :x, q), Expr(:&, q)),
+        ex in (Expr(Symbol("'"), x), Expr(:call, Symbol("'ᵀ"), x), Expr(:., x, QuoteNode(:b)),
+               Expr(:(::), x, :T), Expr(:call, :(:), x, 1), Expr(:call, :(:), 1, x, :b),
+               Expr(:call, :f, Expr(:..., x)))
+        @test Meta.parse(string(ex)) == ex
+    end
+end
+
 @testset "method printing with non-standard identifiers ($mime)" for mime in (
     MIME("text/plain"), MIME("text/html"),
 )

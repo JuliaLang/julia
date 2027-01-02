@@ -1830,6 +1830,25 @@ is_quoted(ex::Expr)      = is_expr(ex, :quote, 1) || is_expr(ex, :inert, 1)
 unquoted(ex::QuoteNode)  = ex.value
 unquoted(ex::Expr)       = ex.args[1]
 
+# Whether the last thing shown for `ex` is a quoted operator, as in `:<`, `a.:<`, `1 + :<` and `x:::<`.
+# What directly follows it may lex as part of the operator: `:<::T` is `:<: :T`, not `(:<)::T`.
+function ends_in_quoted_operator(@nospecialize(ex))
+    if isa(ex, GlobalRef)
+        sym = ex.name
+    elseif is_quoted(ex)
+        sym = unquoted(ex)
+    elseif is_expr(ex, :(.), 2) && is_quoted((ex::Expr).args[2])
+        sym = unquoted((ex::Expr).args[2])
+    elseif isa(ex, Expr) && !isempty(ex.args)
+        # an operator expression ends with its last operand
+        op = ex.head === :call ? ex.args[1] : ex.head
+        return isa(op, Symbol) && isoperator(op) && ends_in_quoted_operator(ex.args[end])
+    else
+        return false
+    end
+    return isa(sym, Symbol) && isoperator(sym) && !isidentifier(sym) && !(sym in quoted_syms)
+end
+
 ## AST printing helpers ##
 
 function printstyled end
@@ -2157,7 +2176,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             item = args[1]
             # field
             field = unquoted(args[2])
-            parens = !is_quoted(item) && !(item isa Symbol && isidentifier(item)) && !is_expr(item, :(.))
+            parens = (!is_quoted(item) && !(item isa Symbol && isidentifier(item)) && !is_expr(item, :(.))) ||
+                ends_in_quoted_operator(item)
             parens && print(io, '(')
             show_unquoted(io, item, indent, 0, quote_level)
             parens && print(io, ')')
@@ -2198,7 +2218,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
     # infix (i.e. "x <: y" or "x = y")
     elseif (head in expr_infix_any && nargs==2)
         func_prec = operator_precedence(head)
-        head_ = head in expr_infix_wide ? " $head " : head
+        head_ = head in expr_infix_wide || ends_in_quoted_operator(args[1]) ? " $head " : head
         if head == :-> && is_expr(args[1], :...)
             args = Any[Expr(:tuple, args[1]), args[2]]
         end
@@ -2267,7 +2287,8 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         ispostfixoperator(args[1]::Symbol) && args[1]::Symbol !== Symbol("'")
     )
         op, arg1 = head === Symbol("'") ? (head, args[1]) : (args[1], args[2])
-        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol)) || (isa(arg1, Real) && signbit(arg1))
+        if isa(arg1, Expr) || (isa(arg1, Symbol) && isoperator(arg1::Symbol)) || (isa(arg1, Real) && signbit(arg1)) ||
+                ends_in_quoted_operator(arg1)
             show_enclosed_list(io, '(', Any[arg1], ", ", ')', indent, 0)
         else
             show_unquoted(io, arg1, indent, 0, quote_level)
@@ -2319,12 +2340,17 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             if (na == 2 || (na > 2 && func in (:+, :++, :*)) || (na == 3 && func === :(:))) &&
                     all(a -> !isa(a, Expr) || a.head !== :..., func_args)
                 if func === :(:)
-                    # `:` and an operand printed with a leading `:` would lex as `::`
+                    # `:` and an operand printed with a leading `:` would lex as `::`,
+                    # and an operator printed before the `:` could lex as one with it (`<:`)
                     parts = String[]
                     for a in func_args
                         push!(parts, sprint(show_list, Any[a], "", indent, func_prec, quote_level, true; context=io))
                     end
-                    sep = any(startswith(':'), @view parts[2:end]) ? " : " : ":"
+                    # (Without `@view`: `any` for a `SubArray` of unknown type makes it slower to load
+                    # packages that add methods to `any`.)
+                    spaced = any(i -> startswith(parts[i], ':'), 2:na) ||
+                        any(i -> ends_in_quoted_operator(func_args[i]), 1:na-1)
+                    sep = spaced ? " : " : ":"
                     func_prec <= prec && print(io, '(')
                     join(io, parts, sep)
                     func_prec <= prec && print(io, ')')
@@ -2476,7 +2502,11 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         dotsprec = operator_precedence(:(:)) - 1
         parens = dotsprec <= prec
         parens && print(io, "(")
-        show_unquoted(io, args[1], indent, dotsprec, quote_level)
+        if ends_in_quoted_operator(args[1])
+            show_enclosed_list(io, '(', args, "", ')', indent, 0, quote_level)
+        else
+            show_unquoted(io, args[1], indent, dotsprec, quote_level)
+        end
         print(io, "...")
         parens && print(io, ")")
 
