@@ -213,8 +213,13 @@ function validate_tokens(stream::ParseStream)
                 read(charbuf, Char)
                 if !eof(charbuf)
                     error_kind = K"ErrorOverLongCharacter"
-                    emit_diagnostic(stream, tokrange,
-                                    error="character literal contains multiple characters")
+                    # If the closing quote is missing, the token usually contains
+                    # all of the text up to the end of the file. The parser has
+                    # already reported an error and put an error node here.
+                    if kind(stream.output[i+1]) != K"error"
+                        emit_diagnostic(stream, tokrange,
+                                        error="character literal contains multiple characters")
+                    end
                 end
             end
         elseif k == K"String" && !has_flags(node, RAW_STRING_FLAG)
