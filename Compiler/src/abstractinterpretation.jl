@@ -3765,9 +3765,14 @@ function abstract_eval_new_opaque_closure(interp::AbstractInterpreter, e::Expr, 
                 argtypes[5], argtypes[6:end], mi)
             if rt === Bottom
                 effects = EFFECTS_THROWS
-            elseif ea[4] !== true && isa(rt, PartialOpaque)
+            elseif isa(rt, PartialOpaque) && (ea[4] !== true || sstate.saw_latestworld)
+                # Propagation of PartialOpaque is disabled, or the closure will run in a later
+                # world than the one we infer for, where it may call other methods
                 rt = widenconst(rt)
-                # Propagation of PartialOpaque disabled
+            end
+            if isa(sv, InferenceState)
+                # Drop the info of an earlier visit, which may not have seen `:latestworld` yet
+                sv.stmt_info[sv.currpc] = NoCallInfo()
             end
             if isa(rt, PartialOpaque) && isa(sv, InferenceState) && !call_result_unused(sv, sv.currpc)
                 # Infer this now so that the specialization is available to

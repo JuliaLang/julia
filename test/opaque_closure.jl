@@ -580,6 +580,63 @@ end
     end
 end
 
+# After `:latestworld`, a closure is created in a later world than the one that the top-level
+# code was inferred for
+@testset "created in a top-level loop after :latestworld" begin
+    m = Module()
+    results = Core.eval(m, :(using Base.Experimental: @opaque; const results = Any[]))
+    # `Int` is unknown after `:latestworld`, and so is the declared argument type
+    include_string(m, raw"""
+        for i in 1:3
+            @eval g() = $i
+            oc = @opaque (x::Int) -> x + 1
+            push!(results, oc(i))
+        end
+        """)
+    @test results == [2, 3, 4]
+    empty!(results)
+    include_string(m, raw"""
+        f() = 0
+        for i in 1:3
+            oc = @opaque (x::Int) -> (f(), x)
+            push!(results, oc(i))
+            @eval f() = $(string(i))
+        end
+        """)
+    @test results == [(0, 1), ("1", 2), ("2", 3)]
+    # all declared types, or only the bounds of the return type, are constants
+    for argt in (Tuple{Int}, :(Tuple{Int}))
+        Core.eval(m, :(f() = 0))
+        Core.eval(m, :(redefine(i) = @eval f() = $(Expr(:$, :(string(i))))))
+        empty!(results)
+        Core.eval(m, quote
+            for i in 1:3
+                oc = $(Expr(:opaque_closure, argt, Union{}, Any, true, :(x -> (f(), x))))
+                push!(results, (oc(0), Base.inferencebarrier(oc)(0), typeof(oc)))
+                redefine(i)
+                Core.@latestworld
+            end
+        end)
+        @test results == [
+            ((0, 0), (0, 0), OpaqueClosure{Tuple{Int}, Tuple{Int, Int}}),
+            (("1", 0), ("1", 0), OpaqueClosure{Tuple{Int}, Tuple{String, Int}}),
+            (("2", 0), ("2", 0), OpaqueClosure{Tuple{Int}, Tuple{String, Int}})]
+    end
+    # a declared return type is checked against what the new code returns
+    Core.eval(m, :(f() = 0))
+    Core.eval(m, :(try_call(oc) = try; oc(0); catch e; typeof(e); end))
+    empty!(results)
+    Core.eval(m, quote
+        for i in 1:3
+            oc = $(Expr(:opaque_closure, Tuple{Int}, Int, Int, true, :(x -> f())))
+            push!(results, (try; oc(0); catch e; typeof(e); end, Base.inferencebarrier(try_call)(oc)))
+            i == 1 ? (@eval f() = 1) : (@eval f() = "a")
+            Core.@latestworld
+        end
+    end)
+    @test results == [(0, 0), (1, 1), (TypeError, TypeError)]
+end
+
 # The compiled code of a closure whose arguments and return value are all boxed does not use the
 # specialized signature that its compiled callers use
 @testset "compiled call with only boxed arguments" begin
