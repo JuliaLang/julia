@@ -304,7 +304,7 @@ end
     @test diagnostic("x = ''") ==
         Diagnostic(6, 5, :error, "empty character literal")
     @test diagnostic("x = 'abc'") ==
-        Diagnostic(6, 8, :error, "character literal contains multiple characters")
+        Diagnostic(6, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("x = '\\xq'") ==
         Diagnostic(6, 7, :error, "invalid hex escape sequence")
     @test diagnostic("x = '\\uq'") ==
@@ -332,26 +332,26 @@ end
         Diagnostic(5, 13, :error, "unterminated character literal")
     # Whitespace before the closing quote, due to a tokenization error
     @test diagnostic("x in'cd '") ==
-        Diagnostic(6, 7, :error, "character literal contains multiple characters")
+        Diagnostic(6, 7, :error, "character literal contains multiple characters; use double quotes for a string")
     # Various cases from Base
     @test diagnostic("'\\xff\\xff\\xff\\xff'") ==
-        Diagnostic(2, 17, :error, "character literal contains multiple characters")
+        Diagnostic(2, 17, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\100\\42'") ==
-        Diagnostic(2, 8, :error, "character literal contains multiple characters")
+        Diagnostic(2, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\xff\\xff\\xff\\xff\\xff'") ==
-        Diagnostic(2, 21, :error, "character literal contains multiple characters")
+        Diagnostic(2, 21, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'abcd'") ==
-        Diagnostic(2, 5, :error, "character literal contains multiple characters")
+        Diagnostic(2, 5, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\uff\\xff'") ==
-        Diagnostic(2, 9, :error, "character literal contains multiple characters")
+        Diagnostic(2, 9, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\xffa'") ==
-        Diagnostic(2, 6, :error, "character literal contains multiple characters")
+        Diagnostic(2, 6, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\uffffa'") ==
-        Diagnostic(2, 8, :error, "character literal contains multiple characters")
+        Diagnostic(2, 8, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\U00002014a'") ==
-        Diagnostic(2, 12, :error, "character literal contains multiple characters")
+        Diagnostic(2, 12, :error, "character literal contains multiple characters; use double quotes for a string")
     @test diagnostic("'\\1000'") ==
-        Diagnostic(2, 6, :error, "character literal contains multiple characters")
+        Diagnostic(2, 6, :error, "character literal contains multiple characters; use double quotes for a string")
 
     # String
     @test diagnostic("x = \"abc\\xq\"") ==

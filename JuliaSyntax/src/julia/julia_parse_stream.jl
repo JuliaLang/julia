@@ -218,7 +218,7 @@ function validate_tokens(stream::ParseStream)
                     # already reported an error and put an error node here.
                     if kind(stream.output[i+1]) != K"error"
                         emit_diagnostic(stream, tokrange,
-                                        error="character literal contains multiple characters")
+                                        error="character literal contains multiple characters; use double quotes for a string")
                     end
                 end
             end
