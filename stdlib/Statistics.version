@@ -1,4 +1,4 @@
-STATISTICS_BRANCH = master
-STATISTICS_SHA1 = 59c5fece0f641364caf14f91e7d18afc3b33403d
-STATISTICS_GIT_URL := https://github.com/JuliaStats/Statistics.jl.git
-STATISTICS_TAR_URL = https://api.github.com/repos/JuliaStats/Statistics.jl/tarball/$1
+STATISTICS_BRANCH = next
+STATISTICS_SHA1 = ff44ba1c85428fa92fedf0a7fb515098f551d9b9
+STATISTICS_GIT_URL := https://github.com/KenoAIStaging/Statistics.jl.git
+STATISTICS_TAR_URL = https://api.github.com/repos/KenoAIStaging/Statistics.jl/tarball/$1

@@ -1262,7 +1262,7 @@ end
     end
     # standard libraries with a repository of their own
     m = which(det, (Matrix{Float64},))
-    prefix = r"^https://github\.com/JuliaLang/LinearAlgebra\.jl/tree/[0-9a-f]{40}/src/"
+    prefix = r"^https://github\.com/KenoAIStaging/LinearAlgebra\.jl/tree/[0-9a-f]{40}/src/"
     @test occursin(prefix, Base.url(m))
     @test endswith(Base.url(m), "/$(basename(string(m.file)))#L$(m.line)")
     for (name, repo, commit) in Base.EXTERNAL_STDLIBS
