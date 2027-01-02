@@ -337,6 +337,23 @@ end
 
 xdisplayable(D::AbstractDisplay, @nospecialize args...) = applicable(display, D, args...)
 
+# After `displays[i]` threw the MethodError `e` of `display`, `redisplay` or `show` for `x`: should
+# the displays below it get a turn? Only if there is one, and if `e` means that `displays[i]` can't
+# display `x`. A MethodError of `show` means this if `x` has no `show` method for the MIME type, or
+# has one that passed the MIME type on to a value that has none. Any other one is a mistake in some
+# `show` method, which may have written a part of its output already.
+function trynextdisplay(e::MethodError, i::Int, @nospecialize x)
+    if e.f === show
+        args = e.args
+        isa(args, Tuple{Any,MIME,Any}) || return false
+        args[3] === x || applicable(show, args[1], args[2], x) || return false
+    end
+    for j = i-1:-1:1
+        xdisplayable(displays[j], x) && return true
+    end
+    return false
+end
+
 """
     display(x)
     display(d::AbstractDisplay, x)
@@ -370,8 +387,8 @@ function display(@nospecialize x)
             try
                 return display(displays[i], x)
             catch e
-                isa(e, MethodError) && (e.f === display || e.f === show) ||
-                    rethrow()
+                isa(e, MethodError) && (e.f === display || e.f === show) &&
+                    trynextdisplay(e, i, x) || rethrow()
             end
         end
     end
@@ -429,8 +446,8 @@ function redisplay(@nospecialize x)
             try
                 return redisplay(displays[i], x)
             catch e
-                isa(e, MethodError) && e.f in (redisplay, display, show) ||
-                    rethrow()
+                isa(e, MethodError) && e.f in (redisplay, display, show) &&
+                    trynextdisplay(e, i, x) || rethrow()
             end
         end
     end
