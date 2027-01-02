@@ -1021,6 +1021,39 @@ end
           "Core.methodtable is a Core.MethodTable with $(length(Core.methodtable)) methods."
 end
 
+module var"Escape<&>"
+f(x::Type{T}, var"a<b"::Vector{<:T}; var"c&d"=1) where {T<:Number} = 1
+struct S{X} end
+(var"s&"::S{X})() where {X<:Integer} = 1
+S{X}(x) where {X<:Integer} = 1
+a & b = 1
+struct MethodVector{X} <: AbstractVector{Method} end
+Base.size(::MethodVector) = (0,)
+Core.eval(@__MODULE__, Expr(:function, Expr(:call, :location),
+                            Expr(:block, LineNumberNode(1, Symbol("/nonexistent/\"<&>.jl")), nothing)))
+end
+
+@testset "method show: escaping in HTML (#5239)" begin
+    M = var"Escape<&>"
+    name = "$(@__MODULE__).var\"Escape&lt;&amp;&gt;\""
+    html(x) = repr("text/html", x)
+    for (ms, header, signature) in (
+            (methods(M.f), "generic function <b>f</b> from $name",
+             "f(x::<b>Type{T}</b>, var\"a&lt;b\"::<b>Vector{&lt;:T}</b>; <i>var\"c&amp;d\"</i>)<i> where T&lt;:Number</i>"),
+            (methods(M.S{Int}()), "callable object",
+             "(var\"s&amp;\"::<b>$name.S{X}</b>)()<i> where X&lt;:Integer</i>"),
+            (methods(M.S{Int}, (Int,)), "type constructor", "$name.S{X}(x)<i> where X&lt;:Integer</i>"),
+            (methods(M.:&), "generic function <b>&amp;</b> from $name", "&amp;(a, b)"))
+        @test startswith(html(ms), "# 1 method for $header:<ul><li> $signature in $name at ")
+        @test startswith(html(only(ms)), "$signature in $name at ")
+    end
+    @test html(methods(<:)) ==
+          "# 1 method for builtin function <b>&lt;:</b> from Core:<ul><li> &lt;:(...) in Core</li> </ul>"
+    @test html(M.MethodVector{:<}()) == "0-element $name.MethodVector{:&lt;}"
+    @test html(only(methods(M.location))) == "location() in $name at " *
+          "<a href=\"file:///nonexistent/&quot;&lt;&amp;&gt;.jl\" target=\"_blank\">/nonexistent/\"&lt;&amp;&gt;.jl:1</a>"
+end
+
 @testset "method show: url" begin
     for (path, line) in ((:none, 1), (:string, 1), (Symbol(@__FILE__), 0), (Symbol("In[12]"), 1))
         mod = Module()
