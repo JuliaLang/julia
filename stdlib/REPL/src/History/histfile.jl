@@ -87,6 +87,13 @@ function update!(hist::HistoryFile)
     try
         lock(hist)
         bytes = read(file)
+        # Byte right before the unread region, or '\n' at the start of the file.
+        prevbyte = UInt8('\n')
+        if offset > 0
+            seek(file, offset - 1)
+            prevbyte = read(file, UInt8)
+            seekend(file)
+        end
         function findnext(data::Vector{UInt8}, index::Int, byte::UInt8, limit::Int = length(data))
             for i in index:limit
                 data[i] == byte && return i
@@ -109,6 +116,13 @@ function update!(hist::HistoryFile)
         while true
             pos >= length(bytes) && break
             entrystart = pos
+            if bytes[pos] == UInt8('\n') && (pos > 1 ? bytes[pos-1] : prevbyte) != UInt8('\n')
+                # A newline that terminates a line which was previously read
+                # without its trailing newline (e.g. added by `push!` before
+                # appending a new entry) is not a blank line.
+                pos += 1
+                continue
+            end
             if bytes[pos] != UInt8('#')
                 @warn S"Malformed history entry: expected meta-line starting with {success:'#'} at byte {emphasis:$(offset + pos - 1)} in \
                        {(underline=grey),link=$(Base.Filesystem.uripath(hist.path)):$(contractuser(hist.path))}, but found \
@@ -123,27 +137,35 @@ function update!(hist::HistoryFile)
                     pos += 1
                 end
                 metastart = pos
-                metaend = findnext(bytes, pos, UInt8(':'))
+                lineend = findnext(bytes, pos, UInt8('\n'))
+                metaend = findnext(bytes, pos, UInt8(':'), lineend)
+                if bytes[metaend] != UInt8(':')
+                    pos = lineend + 1
+                    continue
+                end
                 pos = metaend + 1
-                while pos < length(bytes) && bytes[pos] == UInt8(' ')
+                while pos < lineend && bytes[pos] == UInt8(' ')
                     pos += 1
                 end
                 valstart = pos
-                valend = findnext(bytes, pos, UInt8('\n'))
-                pos = valend + 1
+                valstop = lineend - 1
+                if valstop >= valstart && bytes[valstop] == UInt8('\r')
+                    valstop -= 1
+                end
+                pos = lineend + 1
                 if isstrmatch(bytes, metastart, "mode:")
-                    mode = if isstrmatch(bytes, valstart, "julia") && bytes[valstart + ncodeunits("julia")] ∈ (UInt8('\n'), UInt8('\r'))
+                    mode = if isstrmatch(bytes, valstart, "julia") && valstop == valstart + ncodeunits("julia") - 1
                         :julia
-                    elseif isstrmatch(bytes, valstart, "help") && bytes[valstart + ncodeunits("help")] ∈ (UInt8('\n'), UInt8('\r'))
+                    elseif isstrmatch(bytes, valstart, "help") && valstop == valstart + ncodeunits("help") - 1
                         :help
-                    elseif all(>(0x5a), view(bytes, valstart:valend-1))
-                        Symbol(bytes[valstart:valend-1])
+                    elseif all(>(0x5a), view(bytes, valstart:valstop))
+                        Symbol(bytes[valstart:valstop])
                     else
-                        Symbol(lowercase(String(bytes[valstart:valend-1])))
+                        Symbol(lowercase(String(bytes[valstart:valstop])))
                     end
                 elseif isstrmatch(bytes, metastart, "time:")
-                    valend = min(valend, valstart + ncodeunits("0000-00-00 00:00:00"))
-                    timestr = String(bytes[valstart:valend-1]) # It would be nice to avoid the string, but oh well
+                    timeend = min(valstop + 1, valstart + ncodeunits("0000-00-00 00:00:00"))
+                    timestr = String(bytes[valstart:timeend-1]) # It would be nice to avoid the string, but oh well
                     timeval = tryparse(DateTime, timestr, REPL_DATE_FORMAT)
                     if !isnothing(timeval)
                         time = timeval
@@ -152,7 +174,7 @@ function update!(hist::HistoryFile)
             end
             if pos >= length(bytes)
                 # Potentially incomplete entry; roll back to start
-                seek(file, offset + entrystart - 1)
+                pos = entrystart
                 break
             elseif bytes[pos] == UInt8(' ')
                 @warn S"Malformed history content: expected line to start with {success:'\\t'} at byte {emphasis:$(offset + pos - 1)} in \
@@ -178,15 +200,30 @@ function update!(hist::HistoryFile)
                 end
             end
             contentend, pos = pos, contentstart
-            content = Vector{UInt8}(undef, contentend - contentstart - nlines)
+            has_trailing_nl = bytes[contentend] == UInt8('\n')
+            content = Vector{UInt8}(undef, contentend - contentstart - nlines + !has_trailing_nl)
             bytescopied = 0
             while pos < contentend
                 lineend = findnext(bytes, pos, UInt8('\n'))
-                nbytes = lineend - pos - (lineend == contentend)
+                line_nl = bytes[lineend] == UInt8('\n')
+                stop = lineend - line_nl
+                # Drop the '\r' of a CRLF line ending, as `chomp` did in the
+                # earlier line-based history reader.
+                if line_nl && stop > pos && bytes[stop] == UInt8('\r')
+                    stop -= 1
+                end
+                nbytes = stop - pos
                 copyto!(content, bytescopied + 1, bytes, pos + 1, nbytes)
                 bytescopied += nbytes
+                if line_nl && lineend < contentend
+                    # Newline between the lines of a multiline entry
+                    bytescopied += 1
+                    content[bytescopied] = UInt8('\n')
+                end
                 pos = lineend + 1
             end
+            resize!(content, bytescopied)
+            pos = contentend + 1
             entry = HistEntry(mode, time, String(content), histindex += 1)
             push!(records, entry)
         end
@@ -213,6 +250,16 @@ function Base.push!(hist::HistoryFile, entry::HistEntry)
         push!(hist.records, entry)
         isopen(hist.file) || return hist
         content = IOBuffer()
+        # If the file ends with an unterminated line (e.g. an entry that was cut
+        # off), terminate that line first so the new entry starts on its own line.
+        fsize = filesize(hist.file)
+        if fsize > 0
+            savedpos = position(hist.file)
+            seek(hist.file, fsize - 1)
+            lastbyte = read(hist.file, UInt8)
+            seek(hist.file, savedpos)
+            lastbyte == UInt8('\n') || write(content, '\n')
+        end
         write(content, "# time: ",
               Dates.format(entry.date, REPL_DATE_FORMAT), "Z\n",
               "# mode: ", String(entry.mode), '\n')

@@ -128,6 +128,150 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test_nowarn update!(hist)
             @test length(hist) == 1
             @test hist[1] == HistEntry(:julia, DateTime("2025-05-10T12:34:56"), "foo()", 1)
+            # IO position must roll back to the start of the incomplete entry so
+            # that completing it later yields a valid record without warnings.
+            expected_offset = sizeof("# time: 2025-05-10 12:34:56Z\n# mode: julia\n\tfoo()\n")
+            @test position(hist.file) == expected_offset
+            open(hpath, "a") do io
+                write(io, "\tbar()\n")
+            end
+            @test_nowarn update!(hist)
+            @test length(hist) == 2
+            @test hist[2] == HistEntry(:julia, DateTime("2025-05-10T12:40:00"), "bar()", 2)
+            close(hist)
+        end
+        @testset "No trailing newline at EOF" begin
+            for (sample, expected) in [
+                ("# time: 2025-05-10 12:34:56Z\n# mode: julia\n\tx = 1", "x = 1"),
+                ("# time: 2025-05-10 12:34:56Z\n# mode: julia\n\ta", "a"),
+                ("# time: 2025-05-10 12:34:56Z\n# mode: julia\n\ta = 1\n\tb = 2", "a = 1\nb = 2"),
+                ("# time: 2025-05-10 12:34:56Z\n# mode: julia\n\ta\n\t", "a\n"),
+            ]
+                write(hpath, sample)
+                hist = HistoryFile(hpath)
+                @test_nowarn update!(hist)
+                @test length(hist) == 1
+                @test hist[1] == HistEntry(:julia, DateTime("2025-05-10T12:34:56"), expected, 1)
+                @test position(hist.file) == filesize(hpath)
+                close(hist)
+            end
+        end
+        @testset "CRLF metadata lines" begin
+            sample = "# time: 2025-05-10 12:34:56Z\r\n# mode: pkg\r\n\tst\r\n" *
+                     "# time: 2025-05-10 12:35:00Z\r\n# mode: shell\r\n\tls\r\n" *
+                     "# time: 2025-05-10 12:36:00Z\r\n# mode: JULIA\r\n\t1 + 1\r\n" *
+                     "# time: 2025-05-10 12:37:00Z\r\n# mode: help\r\n\tcos\r\n"
+            write(hpath, sample)
+            hist = HistoryFile(hpath)
+            @test_nowarn update!(hist)
+            @test length(hist) == 4
+            @test hist[1].mode === :pkg
+            @test hist[1].date == DateTime("2025-05-10T12:34:56")
+            @test hist[2].mode === :shell
+            @test hist[2].date == DateTime("2025-05-10T12:35:00")
+            @test hist[3].mode === :julia
+            @test hist[3].date == DateTime("2025-05-10T12:36:00")
+            @test hist[4].mode === :help
+            @test hist[4].date == DateTime("2025-05-10T12:37:00")
+            # The '\r' of a CRLF line ending is not part of the command either.
+            @test [r.content for r in hist] == ["st", "ls", "1 + 1", "cos"]
+            close(hist)
+        end
+        @testset "CRLF multiline content" begin
+            sample = "# time: 2025-05-10 12:34:56Z\r\n# mode: julia\r\n\ta = 1\r\n\tb = 2\r\n\t\r\n\tc\r\n" *
+                     "# time: 2025-05-10 12:35:00Z\r\n# mode: julia\r\n\td\re\r\n\tf"
+            write(hpath, sample)
+            hist = HistoryFile(hpath)
+            @test_nowarn update!(hist)
+            @test length(hist) == 2
+            @test hist[1].content == "a = 1\nb = 2\n\nc"
+            # A '\r' that is not followed by '\n' is kept.
+            @test hist[2].content == "d\re\nf"
+            close(hist)
+        end
+        @testset "Metadata line without colon" begin
+            sample = "# comment without colon\n# time: 2025-05-10 12:34:56Z\n# mode: pkg\n\tst\n"
+            write(hpath, sample)
+            hist = HistoryFile(hpath)
+            @test_nowarn update!(hist)
+            @test length(hist) == 1
+            @test hist[1] == HistEntry(:pkg, DateTime("2025-05-10T12:34:56"), "st", 1)
+            close(hist)
+        end
+        @testset "Append after an unterminated last line" begin
+            # A truncated trailing metadata line must not be glued to the next
+            # entry written by `push!`, otherwise a reader that rolled back to
+            # the start of the incomplete entry picks up the stale timestamp.
+            for truncated in ["# time: 2020-01-01 00:00:00Z\n# mode: jul",
+                              "# time: 2020-01-01 00:00:00Z\n# mode: julia",
+                              "# time: 2020-01-01 00:00:00Z"]
+                write(hpath, truncated)
+                reader = HistoryFile(hpath)
+                @test_nowarn update!(reader)
+                @test isempty(reader)
+                writer = HistoryFile(hpath)
+                push!(writer, HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 0))
+                @test read(hpath, String) == truncated * "\n# time: 2026-01-01 00:00:00Z\n# mode: julia\n\tnew_command()\n"
+                @test_nowarn update!(reader)
+                @test length(reader) == 1
+                @test reader[1] == HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 1)
+                @test length(writer) == 1
+                @test writer[1].date == DateTime("2026-01-01T00:00:00")
+                reopened = HistoryFile(hpath)
+                @test_nowarn update!(reopened)
+                @test length(reopened) == 1
+                @test reopened[1] == HistEntry(:julia, DateTime("2026-01-01T00:00:00"), "new_command()", 1)
+                close(reader)
+                close(writer)
+                close(reopened)
+            end
+            # A complete last entry without a trailing newline is kept intact
+            # when the next entry is appended.
+            complete = "# time: 2020-01-01 00:00:00Z\n# mode: julia\n\tx = 1"
+            write(hpath, complete)
+            reader = HistoryFile(hpath)
+            @test_nowarn update!(reader)
+            @test length(reader) == 1
+            writer = HistoryFile(hpath)
+            push!(writer, HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 0))
+            @test read(hpath, String) == complete * "\n# time: 2026-01-01 00:00:00Z\n# mode: pkg\n\tst\n"
+            # The reader had already consumed the last entry, so the newline
+            # inserted before the appended entry must not be reported as a
+            # malformed (blank) line.
+            @test_nowarn update!(reader)
+            @test length(reader) == 2
+            @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
+            @test reader[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            @test position(reader.file) == filesize(hpath)
+            reopened = HistoryFile(hpath)
+            @test_nowarn update!(reopened)
+            @test length(reopened) == 2
+            @test reopened[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "x = 1", 1)
+            @test reopened[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
+            close(reader)
+            close(writer)
+            close(reopened)
+            # A truncated metadata line that is completed later (not by `push!`)
+            # is still picked up by a reader that rolled back.
+            write(hpath, "# time: 2020-01-01 00:00:00Z\n# mode: jul")
+            reader = HistoryFile(hpath)
+            @test_nowarn update!(reader)
+            open(hpath, "a") do io
+                write(io, "ia\n\told()\n")
+            end
+            @test_nowarn update!(reader)
+            @test length(reader) == 1
+            @test reader[1] == HistEntry(:julia, DateTime("2020-01-01T00:00:00"), "old()", 1)
+            close(reader)
+            # A genuine blank line is still reported as malformed.
+            write(hpath, complete * "\n\n# time: 2026-01-01 00:00:00Z\n# mode: pkg\n\tst\n")
+            hist = HistoryFile(hpath)
+            # Use a test logger, since earlier tests may already have exhausted
+            # the `maxlog=3` limit of this warning on the console logger.
+            logs, = Test.collect_test_logs(() -> update!(hist))
+            @test any(l -> occursin("Malformed history entry", string(l.message)), logs)
+            @test length(hist) == 2
+            @test hist[2] == HistEntry(:pkg, DateTime("2026-01-01T00:00:00"), "st", 2)
             close(hist)
         end
     end
