@@ -826,6 +826,26 @@ let __source__ = LineNumberNode(0),
     end
 end
 
+# The error for a macro call that cannot be documented shows the call and not its expansion,
+# and has a hint
+macro undocumentable(i)
+    expansions = (:(f(x) = 1; nothing), :(begin if true; f(x) = 1 end end), :(f(1)))
+    return esc(expansions[i])
+end
+for i in 1:3
+    ex = :(@undocumentable $i)
+    msg = """
+        cannot document the following expression:
+
+        $ex
+
+        '@undocumentable' not documentable. See 'Base.@__doc__' docs for details.
+        """
+    for documented in (ex, Expr(:block, ex), Expr(:escape, ex))
+        @test_throws ErrorException(msg) @eval @doc "..." $documented
+    end
+end
+
 # Issue #15424. Non-markdown docstrings.
 
 module I15424
