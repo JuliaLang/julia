@@ -115,17 +115,15 @@ function _string_to_Expr(cursor, source, txtbuf::Vector{UInt8}, txtbuf_offset::U
             end
         end
         # ex not a string
-        if @isexpr(ex, :parens, 1)
-            ex = _strip_parens(ex)
-            if ex isa String
-                # Wrap interpolated literal strings in (string) so we can
-                # distinguish them from the surrounding text (issue #38501)
-                # Ie, "$("str")"  vs  "str"
-                # https://github.com/JuliaLang/julia/pull/38692
-                ex = Expr(:string, ex)
-            end
-        end
         @assert ex !== nothing
+        ex = fixup_Expr_child(typeof(cursor), head(cursor), ex, false)
+        if ex isa String
+            # Wrap interpolated literal strings in (string) so we can
+            # distinguish them from the surrounding text (issue #38501)
+            # Ie, "$("str")"  vs  "str"
+            # https://github.com/JuliaLang/julia/pull/38692
+            ex = Expr(:string, ex)
+        end
         pushfirst!(ret.args, ex)
         r = iterate(it, state)
     end

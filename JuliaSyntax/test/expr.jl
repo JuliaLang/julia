@@ -338,6 +338,8 @@
         @test parsestmt("`", ignore_errors=true) ==
             Expr(:macrocall, GlobalRef(Core, Symbol("@cmd")), LineNumberNode(1),
                  Expr(:string, Expr(:error)))
+        @test parsestmt("\"\$(x y)\"", ignore_errors=true) ==
+            Expr(:string, Expr(:block, :x, Expr(:error, :y)))
     end
 
     @testset "Char conversions" begin
@@ -508,6 +510,9 @@
         @test parsestmt("f(.+)")   == Expr(:call, :f, Expr(:., :+))
         @test parsestmt("(a, .+)") == Expr(:tuple, :a, Expr(:., :+))
         @test parsestmt("A.:.+")   == Expr(:., :A, QuoteNode(Symbol(".+")))
+        @test parsestmt("\"\$(.+)\"") == Expr(:string, Expr(:., :+))
+        @test parsestmt("\"a\$((.+))b\"") == Expr(:string, "a", Expr(:., :+), "b")
+        @test parsestmt("\"\"\"\n  a\$(.+)\n  b\"\"\"") == Expr(:string, "a", Expr(:., :+), "\nb")
 
         # Issue #341
         @test parsestmt("./x", ignore_errors=true) == Expr(:call, Expr(:error, Expr(:., :/)), :x)
