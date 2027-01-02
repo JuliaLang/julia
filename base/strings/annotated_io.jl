@@ -173,14 +173,14 @@ function _insert_annotations!(annots::Vector{RegionAnnotation}, newannots::Vecto
                 first(annot.region) == 1 || continue
                 i <= length(annots) || continue
                 annot.label == last(annots).label || continue
-                annot.value == last(annots).value || continue
+                isequal(annot.value, last(annots).value) || continue
                 all(1:i) do runlen
                     new = newannots[begin+runlen-1]
                     old = annots[end-i+runlen]
                     !(last(old.region) != offset ||
                     first(new.region) != 1 ||
                     old.label != new.label ||
-                    old.value != new.value)
+                    !isequal(old.value, new.value))
                 end || continue
                 break search i
             end

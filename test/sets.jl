@@ -343,6 +343,21 @@ end
     # 3-argument version is correctly covered
     @test intersect(Set([1,2]), Set([2]), Set([1,2,3])) == Set([2])
     @test intersect(Set([1,2]), Set([2]), Set([1.,2,3])) == Set([2.])
+    # elements outside the intersection need not be convertible to the result eltype
+    let s = intersect(Set([-5, -1, 0, 1]), [-1, 0, 1], UInt[0, 1])
+        @test s isa Set{UInt}
+        @test s == Set([0, 1])
+    end
+    # elements are compared before they are converted
+    @test intersect(Set([1, missing]), 1:3, [1.0]) == Set([1.0])
+    @test isempty(intersect(Set([-0.0f0]), 0:1, [-0.0]))
+    @test intersect(Set([1]), [1.0], Base.IdSet{Any}([1])) == Set([1.0])
+    @test intersect(Set([1]), [1.0], Base.IdSet{Int}([1])) == Set([1.0])
+    # a sparse argument is not copied to a `BitSet`
+    let s = BitSet([1]), a = [1, 1<<26]
+        @test intersect(s, [1], a, [1.0]) == Set([1.0])
+        @test (@allocated intersect(s, [1], a, [1.0])) < 1_000_000
+    end
 end
 
 @testset "setdiff" begin

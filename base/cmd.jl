@@ -466,6 +466,7 @@ function splitenv(e::String)
     end
     e[1:prevind(e, i)], e[nextind(e, i):end]
 end
+splitenv(e::AbstractString) = splitenv(String(e))
 
 """
     addenv(command::Cmd, env...; inherit::Bool = true)

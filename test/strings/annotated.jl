@@ -274,6 +274,11 @@ end
         @test read(seekstart(aio2), Base.AnnotatedString) ==
             Base.AnnotatedString("ab", [(1:1, :b, 1), (2:2, :a, 1), (2:2, :b, 1)])
     end
+    # Values that `==` cannot compare to a `Bool` are merged too
+    let aio2 = Base.AnnotatedIOBuffer(), str = Base.AnnotatedString("a", [(1:1, :a, missing)])
+        @test write(aio2, str) == write(aio2, str) == 1
+        @test isequal(Base.annotations(aio2), vec2ann([(1:2, :a, missing)]))
+    end
     # Working through an IOContext
     aio = Base.AnnotatedIOBuffer()
     wrapio = IOContext(aio)
