@@ -1,6 +1,7 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-# Stage 1 Native Julia `IRCode` Verifier & Phase 0 Read-Only `@inbounds` Auditor.
+# Static `IRCode` → SMT-LIB2 (`AUFLIA` with exact modular two's-complement wraparound)
+# Contract Verifier & `@inbounds` Auditor backed by Z3.
 # Included inside `module ContractsVerifier` under `Compiler` (alongside `TrimVerifier`).
 # NOTE: During bootstrap this file is loaded during `Compiler.load_irshow!()` BEFORE
 # `Base.Experimental.Contracts` is defined, so `Base.Experimental.Contracts` is
@@ -9,13 +10,11 @@
 using Base
 using ..Compiler: IRCode, CFG, BasicBlock, SSAValue, Argument, PhiNode, PiNode,
                   GotoNode, GotoIfNot, ReturnNode, EnterNode, QuoteNode,
-                  Effects, ALWAYS_TRUE, ALWAYS_FALSE, NOUB_IF_NOINBOUNDS,
+                  Effects, ALWAYS_TRUE, ALWAYS_FALSE,
                   IR_FLAG_INBOUNDS, IR_FLAG_EFFECT_FREE, IR_FLAG_NOTHROW,
                   has_flag, block_for_inst, argextype, singleton_type, widenconst,
                   get_ci_mi, decode_effects, construct_domtree, dominates,
-                  DFSTree, DFS!, stmt_effect_flags,
-                  NativeInterpreter, InferenceParams, OptimizationParams, userefs
-using ..Compiler: Compiler as CC
+                  NativeInterpreter, typeinf_ircode, userefs
 using ..IRShow: buildLineInfoNode
 
 @inline _contracts_mod() = Base.Experimental.Contracts
@@ -25,32 +24,35 @@ function _contract_of(m::Method; world::UInt=Base.get_world_counter())
     return _contracts_mod().contract_of(m; world=world)
 end
 
-struct _VerifyCacheOwner end
+function _callable_name(@nospecialize(f))
+    f isa Function && return nameof(f)
+    f isa Type && return nameof(f)
+    return nameof(typeof(f))
+end
 
 function _get_ircode(@nospecialize(f), @nospecialize(argtypes::Tuple);
                      optimize_until::Union{Int, String, Nothing}=nothing,
                      world::UInt=Base.get_world_counter())
-    interp = NativeInterpreter(world;
-        inf_params = InferenceParams(; cache_owner=_VerifyCacheOwner()),
-        opt_params = OptimizationParams(; contracts_pass=false, preserve_contract_boundaries=true))
-    return Base.code_ircode(f, argtypes; interp=interp, optimize_until=optimize_until)
+    return Base.code_ircode(f, argtypes; interp=NativeInterpreter(world), optimize_until=optimize_until)
 end
 
-function _get_effects(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    return Base.infer_effects(f, argtypes;
-        interp=NativeInterpreter(; opt_params=OptimizationParams(; contracts_pass=false)))
+function _get_ircode_for_mi(mi::Core.MethodInstance;
+                            optimize_until::Union{Int, String, Nothing}=nothing,
+                            world::UInt=Base.get_world_counter())
+    interp = NativeInterpreter(world)
+    res = typeinf_ircode(interp, mi, optimize_until)
+    res === nothing && return nothing
+    return res # Pair{IRCode, Any}
+end
+
+function _get_effects(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                      world::UInt=Base.get_world_counter())
+    return Base.infer_effects(f, argtypes; interp=NativeInterpreter(world))
 end
 
 # ============================================================================
-# 1. Report & Diagnostic Types
+# 1. Public Report Types & Verification Context
 # ============================================================================
-
-struct LostFact
-    fact_desc::String
-    established_line::Int
-    lost_line::Int
-    reason::String
-end
 
 struct VerificationObligation
     kind::Symbol              # :boundscheck | :inbounds_call | :callee_requires | :ensures | :modifies | :inference | :rcjulia
@@ -70,43 +72,23 @@ struct VerificationReport
     obligations::Vector{VerificationObligation}
     warnings::Vector{String}
     rcjulia_ok::Bool
-    consulted_contracts::Vector{Tuple{Method, Any, Tuple, Any}}
-end
-VerificationReport(func_name::Symbol, method::Union{Method, Nothing}, argtypes::Tuple,
-                   obligations::Vector{VerificationObligation}, warnings::Vector{String},
-                   rcjulia_ok::Bool) =
-    VerificationReport(func_name, method, argtypes, obligations, warnings, rcjulia_ok,
-                       Tuple{Method, Any, Tuple, Any}[])
-
-const _CONSULTED_STACK_KEY = :_ContractsVerifier_consulted_stack
-
-function _push_consulted_tracker!()
-    tls = task_local_storage()
-    stack = get(tls, _CONSULTED_STACK_KEY, nothing)
-    if stack === nothing
-        stack = Vector{Vector{Tuple{Method, Any, Tuple, Any}}}()
-        tls[_CONSULTED_STACK_KEY] = stack
-    end
-    buf = Tuple{Method, Any, Tuple, Any}[]
-    push!(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}}, buf)
-    return stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}}, buf
 end
 
-function _record_consulted_contract!(m::Method, cmeta, @nospecialize(pred_argtypes::Tuple), @nospecialize(ret_t)=nothing)
-    stack = get(task_local_storage(), _CONSULTED_STACK_KEY, nothing)
-    if stack !== nothing && !isempty(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})
-        push!((stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})[end], (m, cmeta, pred_argtypes, ret_t))
-    end
-    return nothing
+struct VerifyContext
+    world::UInt
+    verify_stack::Set{Tuple{Method, Tuple}}
+    memo::Dict{Tuple{Method, Tuple}, VerificationReport}
+    hit_cycle::Base.RefValue{Bool}
+    z3_path::String
+    timeout_ms::Int
 end
 
-function _merge_consulted_contracts!(entries::Vector{Tuple{Method, Any, Tuple, Any}})
-    isempty(entries) && return nothing
-    stack = get(task_local_storage(), _CONSULTED_STACK_KEY, nothing)
-    if stack !== nothing && !isempty(stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})
-        append!((stack::Vector{Vector{Tuple{Method, Any, Tuple, Any}}})[end], entries)
-    end
-    return nothing
+function VerifyContext(; world::UInt=Base.get_world_counter(),
+                         z3_path::String=_find_z3(),
+                         timeout_ms::Int=2000)
+    return VerifyContext(world, Set{Tuple{Method, Tuple}}(),
+                         Dict{Tuple{Method, Tuple}, VerificationReport}(),
+                         Ref(false), z3_path, timeout_ms)
 end
 
 function Base.show(io::IO, r::VerificationReport)
@@ -144,8 +126,262 @@ function Base.show(io::IO, r::VerificationReport)
 end
 
 # ============================================================================
-# 2. RCJulia Per-Specialization Conformance Checker
+# 2. Z3 SMT-LIB2 Subprocess Backend (One Persistent Session per Function)
 # ============================================================================
+
+function _find_z3()
+    env_p = get(ENV, "JULIA_Z3_PATH", "")
+    if !isempty(env_p) && isfile(env_p)
+        return env_p
+    end
+    w = Sys.which("z3")
+    w !== nothing && return w
+    for candidate in ("/opt/homebrew/bin/z3", "/usr/local/bin/z3", "/usr/bin/z3")
+        isfile(candidate) && return candidate
+    end
+    error("Z3 SMT solver not found; install `z3` or set `ENV[\"JULIA_Z3_PATH\"]`")
+end
+
+mutable struct Z3Session
+    proc::Base.Process
+    closed::Bool
+end
+
+const _Z3_PRELUDE = """
+(set-option :produce-models true)
+(define-fun wrap64 ((x Int)) Int (- (mod (+ x 9223372036854775808) 18446744073709551616) 9223372036854775808))
+(define-fun wrap32 ((x Int)) Int (- (mod (+ x 2147483648) 4294967296) 2147483648))
+(define-fun wrap16 ((x Int)) Int (- (mod (+ x 32768) 65536) 32768))
+(define-fun wrap8  ((x Int)) Int (- (mod (+ x 128) 256) 128))
+(define-fun u64 ((x Int)) Int (ite (>= x 0) x (+ x 18446744073709551616)))
+(define-fun u32 ((x Int)) Int (ite (>= x 0) x (+ x 4294967296)))
+(define-fun u16 ((x Int)) Int (ite (>= x 0) x (+ x 65536)))
+(define-fun u8  ((x Int)) Int (ite (>= x 0) x (+ x 256)))
+(define-fun sdiv_t ((a Int) (b Int)) Int (ite (>= a 0) (ite (>= b 0) (div a b) (- (div a (- b)))) (ite (>= b 0) (- (div (- a) b)) (div (- a) (- b)))))
+(declare-fun mem_len (Int) Int)
+(declare-fun mem_ptr (Int) Int)
+(declare-fun bvand_u (Int Int) Int)
+(declare-fun bvor_u (Int Int) Int)
+(declare-fun bvxor_u (Int Int) Int)
+(declare-fun bvshl_u (Int Int) Int)
+(declare-fun bvlshr_u_64 (Int Int) Int)
+(declare-fun bvlshr_u_32 (Int Int) Int)
+(declare-fun bvlshr_u_16 (Int Int) Int)
+(declare-fun bvlshr_u_8  (Int Int) Int)
+(declare-fun bvashr_u (Int Int) Int)
+"""
+
+function Z3Session(z3_path::String, timeout_ms::Int)
+    proc = open(`$z3_path -smt2 -in`, "r+")
+    s = Z3Session(proc, false)
+    write(s.proc, _Z3_PRELUDE)
+    z3_send!(s, "(set-option :timeout $timeout_ms)")
+    return s
+end
+
+function z3_send!(s::Z3Session, cmd::AbstractString)
+    write(s.proc, cmd)
+    write(s.proc, '\n')
+    return nothing
+end
+
+function Base.close(s::Z3Session)
+    s.closed && return nothing
+    s.closed = true
+    try
+        write(s.proc, "(exit)\n")
+        flush(s.proc)
+    catch
+    end
+    try
+        close(s.proc)
+    catch
+    end
+    return nothing
+end
+
+function _z3_read_sexp(io::IO)
+    buf = IOBuffer()
+    depth = 0
+    started = false
+    while !eof(io)
+        line = readline(io)
+        sline = strip(line)
+        isempty(sline) && !started && continue
+        if !started && !startswith(sline, "(")
+            return sline
+        end
+        started = true
+        write(buf, line)
+        write(buf, ' ')
+        for c in line
+            if c == '('
+                depth += 1
+            elseif c == ')'
+                depth -= 1
+            end
+        end
+        depth <= 0 && break
+    end
+    return strip(String(take!(buf)))
+end
+
+function _parse_z3_int(tok::AbstractString)
+    s = strip(tok)
+    if startswith(s, "(- ") && endswith(s, ")")
+        inner = strip(s[4:end-1])
+        v = tryparse(Int128, inner)
+        v !== nothing && return -v
+    end
+    v = tryparse(Int128, s)
+    return v !== nothing ? v : s
+end
+
+function _z3_parse_get_value(sexp::AbstractString)
+    out = Vector{Tuple{String, String}}()
+    s = strip(sexp)
+    (startswith(s, "(") && endswith(s, ")")) || return out
+    inner = strip(s[2:end-1])
+    i = firstindex(inner)
+    last_i = lastindex(inner)
+    while i <= last_i
+        while i <= last_i && isspace(inner[i])
+            i = nextind(inner, i)
+        end
+        i > last_i && break
+        inner[i] != '(' && break
+        depth = 0
+        start_p = i
+        while i <= last_i
+            c = inner[i]
+            if c == '('
+                depth += 1
+            elseif c == ')'
+                depth -= 1
+                if depth == 0
+                    pair_str = strip(inner[nextind(inner, start_p):prevind(inner, i)])
+                    pi = firstindex(pair_str)
+                    if pair_str[pi] == '('
+                        pd = 0
+                        while pi <= lastindex(pair_str)
+                            if pair_str[pi] == '('
+                                pd += 1
+                            elseif pair_str[pi] == ')'
+                                pd -= 1
+                                pd == 0 && break
+                            end
+                            pi = nextind(pair_str, pi)
+                        end
+                        expr_part = strip(pair_str[1:pi])
+                        val_part = strip(pair_str[nextind(pair_str, pi):end])
+                    else
+                        sp = findfirst(isspace, pair_str)
+                        if sp !== nothing
+                            expr_part = strip(pair_str[1:prevind(pair_str, sp)])
+                            val_part = strip(pair_str[nextind(pair_str, sp):end])
+                        else
+                            expr_part = pair_str
+                            val_part = ""
+                        end
+                    end
+                    push!(out, (expr_part, val_part))
+                    i = nextind(inner, i)
+                    break
+                end
+            end
+            i = nextind(inner, i)
+        end
+    end
+    return out
+end
+
+function z3_check_sat!(s::Z3Session, query::AbstractString;
+                       model_exprs::Vector{Tuple{String, String, Int}}=Tuple{String, String, Int}[])
+    z3_send!(s, "(push 1)")
+    z3_send!(s, "(assert $query)")
+    z3_send!(s, "(check-sat)")
+    flush(s.proc)
+    res_line = _z3_read_sexp(s.proc)
+    while startswith(res_line, "(error")
+        res_line = _z3_read_sexp(s.proc)
+    end
+    status = res_line == "unsat" ? :unsat :
+             res_line == "sat"   ? :sat : :unknown
+    model = Dict{String, Any}()
+    if status === :sat && !isempty(model_exprs)
+        expr_list = join((e[2] for e in model_exprs), " ")
+        z3_send!(s, "(get-value ($expr_list))")
+        flush(s.proc)
+        val_sexp = _z3_read_sexp(s.proc)
+        if !startswith(val_sexp, "(error")
+            pairs = _z3_parse_get_value(val_sexp)
+            for (idx, (_, raw_val)) in enumerate(pairs)
+                idx > length(model_exprs) && break
+                lbl, _, bits = model_exprs[idx]
+                model[lbl] = bits > 0 ? _parse_z3_int(raw_val) : raw_val
+            end
+        end
+    end
+    z3_send!(s, "(pop 1)")
+    return status, model
+end
+
+# ============================================================================
+# 3. Helper Utilities & RCJulia Per-Specialization Conformance Checker
+# ============================================================================
+
+function _stmt_location(ir::IRCode, idx::Int)
+    try
+        nodes = buildLineInfoNode(ir.debuginfo, ir.linetable, idx)
+        if !isempty(nodes)
+            ln = nodes[end]
+            return (ln.file, Int(ln.line))
+        end
+    catch
+    end
+    try
+        li = ir.debuginfo
+        if isdefined(li, :def) && li.def isa Method
+            return (li.def.file, Int(li.def.line))
+        end
+    catch
+    end
+    return (:unknown, 0)
+end
+
+function _resolve_callee(st, ir::IRCode)
+    if Meta.isexpr(st, :call) && !isempty(st.args)
+        f = st.args[1]
+        st_f = try singleton_type(argextype(f, ir)) catch; nothing end
+        st_f !== nothing && return st_f
+        f isa GlobalRef && return isdefined(f.mod, f.name) ? getfield(f.mod, f.name) : nothing
+        return f
+    elseif Meta.isexpr(st, :invoke) && length(st.args) >= 2
+        f = st.args[2]
+        st_f = try singleton_type(argextype(f, ir)) catch; nothing end
+        st_f !== nothing && return st_f
+        f isa GlobalRef && return isdefined(f.mod, f.name) ? getfield(f.mod, f.name) : nothing
+        return f
+    end
+    return nothing
+end
+
+function _call_args(st)
+    if Meta.isexpr(st, :call) && length(st.args) >= 2
+        return @view st.args[2:end]
+    elseif Meta.isexpr(st, :invoke) && length(st.args) >= 3
+        return @view st.args[3:end]
+    end
+    return Any[]
+end
+
+function _invoke_mi(st)
+    Meta.isexpr(st, :invoke) && !isempty(st.args) || return nothing
+    target = st.args[1]
+    target isa Core.MethodInstance && return target
+    target isa Core.CodeInstance && return get_ci_mi(target)
+    return nothing
+end
 
 function _is_finite_quantifier_container(ir::IRCode, val)
     t = try widenconst(argextype(val, ir)) catch; Any end
@@ -183,10 +419,11 @@ no `@ccall`/`foreigncall`). Recognizes finite-container `Base.checkbounds(Bool, 
 and `Base.all`/`Base.any` over concrete `Array`/`Memory` containers with terminating
 element predicates as terminating primitives.
 """
-function check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple))
+function check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                       world::UInt=Base.get_world_counter())
     reasons = String[]
     eff = try
-        _get_effects(f, argtypes)
+        _get_effects(f, argtypes; world=world)
     catch
         return (ok=false, reasons=["effect inference failed for specialization"])
     end
@@ -199,12 +436,8 @@ function check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple))
     if !eff.nortcall
         push!(reasons, "contains runtime calls")
     end
-    # Check IR for raw `:foreigncall` / `:cfunction`, and recognize finite-container
-    # `checkbounds(Bool, Array, Array{<:Integer})` / `all` / `any` as structurally terminating!
-    # SOUNDNESS: Inspect BOTH `:call` AND `:invoke` (and reject loops directly in the predicate CFG)
-    # so `checkbounds(Bool, x, y) && nonterminating_invoked_fn(x)` cannot bypass `!eff.terminates`!
     irs = try
-        _get_ircode(f, argtypes; optimize_until="CC: COMPACT_1")
+        _get_ircode(f, argtypes; optimize_until="CC: COMPACT_1", world=world)
     catch
         Any[]
     end
@@ -212,7 +445,8 @@ function check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple))
     if !isempty(irs) && irs[1].first isa IRCode
         ir = irs[1].first::IRCode
         has_foreign = false
-        has_unrecognized_call = !isempty(_find_natural_loops(ir))
+        loops, irred, has_catch, _ = _analyze_cfg(ir)
+        has_unrecognized_call = !isempty(loops) || !isempty(irred) || has_catch
         has_recognized_quant = false
         for i in 1:length(ir.stmts)
             st = ir.stmts.stmt[i]
@@ -251,2193 +485,1934 @@ function check_rcjulia(@nospecialize(f), @nospecialize(argtypes::Tuple))
 end
 
 # ============================================================================
-# 3. Symbolic Terms, Type/Field-Split Heap & Stage 1 Abstract Domain
+# 4. CFG Natural Loop, Topological Order, Irreducible & `@boundscheck` Analysis
 # ============================================================================
 
-abstract type AbstractTerm end
-
-struct ConstTerm <: AbstractTerm
-    val::Int64
+struct NaturalLoop
+    header::Int
+    blocks::Set{Int}
+    entry_preds::Vector{Int}
+    back_preds::Vector{Int}
 end
 
-struct ArgTerm <: AbstractTerm
-    id::Int           # 1-based Julia Argument index (2 = first user arg)
-end
+function _analyze_cfg(ir::IRCode)
+    cfg = ir.cfg
+    nbb = length(cfg.blocks)
+    dom = construct_domtree(cfg)
 
-struct SSATerm <: AbstractTerm
-    id::Int
-end
-
-# Return-value placeholder term used in `@ensures` predicate summaries
-struct RetTerm <: AbstractTerm end
-
-# Entry-state snapshot term (evaluated at entry `h_size = 0`, never shifted to post-call `h_size`!)
-struct EntryTerm <: AbstractTerm
-    inner::AbstractTerm
-end
-
-# Versioned 1-D structural length term: strictly for `Vector` (`Array{T,1}`) or `GenericMemory`
-struct LenTerm <: AbstractTerm
-    arr::AbstractTerm
-    h_size::Int
-end
-
-# Versioned N-D structural dimension term: `size(A, dim)` for N-D `Array`
-struct DimTerm <: AbstractTerm
-    arr::AbstractTerm
-    dim::Int
-    h_size::Int
-end
-
-# Versioned bounded-element invariant: `∀ k, lo <= arr[k] <= hi`
-struct ElemBound
-    lo::AbstractTerm
-    hi::AbstractTerm
-    h_size::Int
-    h_data::Int
-    elem_type::Any
-    established_line::Int
-    desc::String
-end
-
-"""
-    FactState
-
-Stage 1 native abstract state combining:
-1. Integer intervals (`lo <= t <= hi`) with exact `Int64` overflow awareness,
-2. Difference bounds (`a - b <= c`) over symbolic terms,
-3. Bounded-element array facts (`∀ k, lo <= arr[k] <= hi`),
-4. Type- & field-split versioned heap (`h_size` vs `h_data[T]`) + `!mightalias` pairs,
-5. Edge-sensitive boolean & integer merge `PhiNode` tracking,
-6. Fact-loss provenance log for actionable diagnostics.
-"""
-# Runtime-enforced upper bounds:
-# - `GenericMemory` / `Vector` length (`src/genericmemory.c`: `nel < MAXINTVAL - 1`): `typemax - 2`.
-# - Individual dimensions of N>=2 arrays (`Core.checked_dims` rejects `>= typemax(Int)` when
-#   another dimension is 0, allowing `typemax - 1`).
-const _MAX_ARRAY_LEN = typemax(Int64) - Int64(2)
-const _MAX_DIM       = typemax(Int64) - Int64(1)
-
-mutable struct FactState
-    aliases::Dict{AbstractTerm, AbstractTerm}
-    intervals::Dict{AbstractTerm, Tuple{Int64, Int64}}
-    diffs::Dict{Tuple{AbstractTerm, AbstractTerm}, Int64}   # (a, b) => c means a - b <= c
-    elem_bounds::Dict{AbstractTerm, ElemBound}
-    non_aliasing::Set{Tuple{AbstractTerm, AbstractTerm}}
-    not_egal::Set{Tuple{AbstractTerm, AbstractTerm}}      # object-identity `a !== b` on Arrays/Memory (immutable across resizes)
-    h_size::Int
-    h_data::Dict{Any, Int}
-    h_data_any::Int
-    lost_facts::Vector{LostFact}
-    # Map SSA `MemoryRef` -> `(owning Array/Memory term, h_size when loaded, 1-based slot index or nothing)`
-    memref_owner::Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}
-    # Map SSA `size_tuple` -> `(owning_arr, is_1d_vector, h_size_at_load)` (prevents stale `:size`!)
-    size_tuple_info::Dict{AbstractTerm, Tuple{AbstractTerm, Bool, Int}}
-    # Map SSA `Core.tuple(n)` -> `n` (for `%new(Vector, ref, tuple(n))` allocation length tracking!)
-    tuple1_elem::Dict{AbstractTerm, AbstractTerm}
-    # Boolean expressions for path-sensitivity (with captured heap versions where needed)
-    bool_exprs::Dict{Int, Any}
-    # Edge-sensitive `Bool` merge `PhiNode`s: `phi_id => Vector{Tuple{Bool, FactState}}`
-    bool_phi_branches::Dict{Int, Vector{Tuple{Bool, FactState}}}
-    # Edge-sensitive `Int64` merge `PhiNode`s: `phi_id => Vector{Tuple{AbstractTerm, FactState}}`
-    int_phi_branches::Dict{Int, Vector{Tuple{AbstractTerm, FactState}}}
-    # Optional argument display names (Argument(id) => Symbol)
-    arg_names::Dict{Int, Symbol}
-    # Provenance notes for established facts
-    established_notes::Dict{AbstractTerm, String}
-    # 2-variable sum upper bounds: `(a, b) => (u, c)` means `a + b <= u + c` in Z
-    sum_upper::Dict{Tuple{AbstractTerm, AbstractTerm}, Tuple{AbstractTerm, Int64}}
-    # 2-variable sum lower bounds: `(a, b, e1, e2)` means `a + b >= e1 + e2` in Z
-    sum_lower::Vector{Tuple{AbstractTerm, AbstractTerm, AbstractTerm, AbstractTerm}}
-    # Exact no-overflow sum decomposition: `t => (x, y, off)` means `t == x + y + off` in Z
-    add_decomp::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm, Int64}}
-    # Unsigned difference `d = sub_int(hi, lo)` with `lo <= hi`: `UInt64(d) == hi - lo >= 0`
-    unsigned_diff::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
-    # Non-negative sum `s = add_int(a, b)` with `a >= 0, b >= 0`: `UInt64(s) == a + b`
-    nonneg_sum::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
-    # Halved unsigned difference `h = (hi - lo) >>> 1` with `lo <= hi`: `0 <= h && 2*h <= hi - lo`
-    half_diff::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
-    # Midpoint upper bound `m => (u1, u2)` means `2 * m <= u1 + u2` in Z
-    midpoint_upper::Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}
-    # Raw syntactic `Int64` affine offset `ssa_id => (base, off)` for predicate constraint export
-    # (overflow-checked at use/application time via `_term_offset_no_ovf`)
-    raw_affine::Dict{Int, Tuple{AbstractTerm, Int64}}
-end
-
-function FactState(arg_names::Dict{Int, Symbol}=Dict{Int, Symbol}())
-    return FactState(
-        Dict{AbstractTerm, AbstractTerm}(),
-        Dict{AbstractTerm, Tuple{Int64, Int64}}(),
-        Dict{Tuple{AbstractTerm, AbstractTerm}, Int64}(),
-        Dict{AbstractTerm, ElemBound}(),
-        Set{Tuple{AbstractTerm, AbstractTerm}}(),
-        Set{Tuple{AbstractTerm, AbstractTerm}}(),
-        0,
-        Dict{Any, Int}(),
-        0,
-        LostFact[],
-        Dict{AbstractTerm, Tuple{AbstractTerm, Int, Union{AbstractTerm, Nothing}}}(),
-        Dict{AbstractTerm, Tuple{AbstractTerm, Bool, Int}}(),
-        Dict{AbstractTerm, AbstractTerm}(),
-        Dict{Int, Any}(),
-        Dict{Int, Vector{Tuple{Bool, FactState}}}(),
-        Dict{Int, Vector{Tuple{AbstractTerm, FactState}}}(),
-        arg_names,
-        Dict{AbstractTerm, String}(),
-        Dict{Tuple{AbstractTerm, AbstractTerm}, Tuple{AbstractTerm, Int64}}(),
-        Tuple{AbstractTerm, AbstractTerm, AbstractTerm, AbstractTerm}[],
-        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm, Int64}}(),
-        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
-        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
-        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
-        Dict{AbstractTerm, Tuple{AbstractTerm, AbstractTerm}}(),
-        Dict{Int, Tuple{AbstractTerm, Int64}}(),
-    )
-end
-
-function _copy_state(st::FactState)
-    return FactState(
-        copy(st.aliases),
-        copy(st.intervals),
-        copy(st.diffs),
-        copy(st.elem_bounds),
-        copy(st.non_aliasing),
-        copy(st.not_egal),
-        st.h_size,
-        copy(st.h_data),
-        st.h_data_any,
-        copy(st.lost_facts),
-        copy(st.memref_owner),
-        copy(st.size_tuple_info),
-        copy(st.tuple1_elem),
-        copy(st.bool_exprs),
-        copy(st.bool_phi_branches),
-        copy(st.int_phi_branches),
-        st.arg_names,
-        copy(st.established_notes),
-        copy(st.sum_upper),
-        copy(st.sum_lower),
-        copy(st.add_decomp),
-        copy(st.unsigned_diff),
-        copy(st.nonneg_sum),
-        copy(st.half_diff),
-        copy(st.midpoint_upper),
-        copy(st.raw_affine),
-    )
-end
-
-function _canon(st::FactState, t::AbstractTerm)
-    seen = 0
-    while haskey(st.aliases, t) && seen < 16
-        nxt = st.aliases[t]
-        nxt == t && break
-        t = nxt
-        seen += 1
-    end
-    if t isa LenTerm
-        ca = _canon(st, t.arr)
-        ca == t.arr || return LenTerm(ca, t.h_size)
-    elseif t isa DimTerm
-        ca = _canon(st, t.arr)
-        ca == t.arr || return DimTerm(ca, t.dim, t.h_size)
-    elseif t isa EntryTerm
-        ci = _canon(st, t.inner)
-        ci == t.inner || return EntryTerm(ci)
-    end
-    return t
-end
-
-_data_ver(st::FactState, @nospecialize(T)) = get(st.h_data, T, 0) + st.h_data_any
-
-function _term_name(st::FactState, t::AbstractTerm)
-    t = _canon(st, t)
-    if t isa ConstTerm
-        return string(t.val)
-    elseif t isa ArgTerm
-        nm = get(st.arg_names, t.id, nothing)
-        return nm === nothing ? "_$(t.id)" : string(nm)
-    elseif t isa RetTerm
-        return "result"
-    elseif t isa EntryTerm
-        return "@old(" * _term_name(st, t.inner) * ")"
-    elseif t isa SSATerm
-        return "%$(t.id)"
-    elseif t isa LenTerm
-        return "length(" * _term_name(st, t.arr) * ")"
-    elseif t isa DimTerm
-        return "size(" * _term_name(st, t.arr) * ", $(t.dim))"
-    end
-    return string(t)
-end
-
-function _get_interval(st::FactState, t::AbstractTerm)
-    t = _canon(st, t)
-    t isa ConstTerm && return (t.val, t.val)
-    haskey(st.intervals, t) && return st.intervals[t]
-    inner = t isa EntryTerm ? t.inner : t
-    inner isa LenTerm && return (Int64(0), _MAX_ARRAY_LEN)
-    inner isa DimTerm && return (Int64(0), _MAX_DIM)
-    return (typemin(Int64), typemax(Int64))
-end
-
-function _tighten_interval!(st::FactState, t::AbstractTerm, lo::Int64, hi::Int64, depth::Int=0)
-    depth >= 8 && return st
-    t = _canon(st, t)
-    t isa ConstTerm && return st
-    cur_lo, cur_hi = _get_interval(st, t)
-    new_lo, new_hi = max(cur_lo, lo), min(cur_hi, hi)
-    st.intervals[t] = (new_lo, new_hi)
-    # Stop propagation on contradictory/dead intervals (`new_lo > new_hi`) to avoid negative-cycle loops
-    new_lo > new_hi && return st
-    # If `t` became non-negative (or tightened lower bound >= 0), tighten any `sum_upper` partner
-    if new_lo >= 0 && new_lo > cur_lo && !isempty(st.sum_upper)
-        for ((a, b), (u, c)) in collect(st.sum_upper)
-            if a == t
-                nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
-                !ovf && _add_diff!(st, b, u, nc, depth + 1)
-            elseif b == t
-                nc, ovf = Base.Checked.sub_with_overflow(c, new_lo)
-                !ovf && _add_diff!(st, a, u, nc, depth + 1)
+    # Detect try/catch (`EnterNode` or virtual catch predecessor `0` on any block after entry block 1)
+    has_catch = false
+    for bb_idx in 1:nbb
+        bb = cfg.blocks[bb_idx]
+        if bb_idx > 1 && any(p -> p <= 0, bb.preds)
+            has_catch = true
+        end
+        for idx in bb.stmts
+            if ir.stmts.stmt[idx] isa EnterNode
+                has_catch = true
             end
         end
     end
-    return st
-end
 
-function _safe_add_diff(a::Int64, b::Int64)
-    r, ovf = Base.Checked.add_with_overflow(a, b)
-    return ovf ? nothing : r
-end
-
-# Add difference bound `a - b <= c`, with bounded deterministic 1-hop transitive closure
-function _add_diff!(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64, depth::Int=0)
-    depth >= 8 && return st
-    a = _canon(st, a)
-    b = _canon(st, b)
-    a == b && return st
-    if a isa ConstTerm && b isa ConstTerm
-        return st
-    elseif b isa ConstTerm
-        hi = _safe_add_diff(b.val, c)
-        hi !== nothing && _tighten_interval!(st, a, typemin(Int64), hi, depth + 1)
-        return st
-    elseif a isa ConstTerm
-        lo, ovf = Base.Checked.sub_with_overflow(a.val, c)
-        !ovf && _tighten_interval!(st, b, lo, typemax(Int64), depth + 1)
-        return st
+    # Identify all back-edges `(u => v)` where `dominates(dom, v, u)`
+    back_edges = Set{Tuple{Int, Int}}()
+    header_backs = Dict{Int, Vector{Int}}()
+    for u in 1:nbb
+        for v in cfg.blocks[u].succs
+            if v >= 1 && dominates(dom, v, u)
+                push!(back_edges, (u, v))
+                push!(get!(header_backs, v, Int[]), u)
+            end
+        end
     end
 
-    prev = get(st.diffs, (a, b), typemax(Int64))
-    c >= prev && return st
-    st.diffs[(a, b)] = c
-
-    a_lo, a_hi = _get_interval(st, a)
-    b_lo, b_hi = _get_interval(st, b)
-    if b_hi < typemax(Int64) || c < 0
-        nhi = _safe_add_diff(b_hi, c)
-        nhi !== nothing && _tighten_interval!(st, a, typemin(Int64), nhi, depth + 1)
-    end
-    if a_lo > typemin(Int64) || c < 0
-        nlo, ovf = Base.Checked.sub_with_overflow(a_lo, c)
-        !ovf && _tighten_interval!(st, b, nlo, typemax(Int64), depth + 1)
-    end
-
-    if length(st.diffs) <= 256
-        new_edges = Tuple{AbstractTerm, AbstractTerm, Int64}[]
-        for ((x, y), cxy) in st.diffs
-            if y == a && x != b
-                nc = _safe_add_diff(cxy, c)
-                if nc !== nothing && nc < get(st.diffs, (x, b), typemax(Int64))
-                    push!(new_edges, (x, b, nc))
-                end
-            elseif x == b && y != a
-                nc = _safe_add_diff(c, cxy)
-                if nc !== nothing && nc < get(st.diffs, (a, y), typemax(Int64))
-                    push!(new_edges, (a, y, nc))
+    loops = NaturalLoop[]
+    for (h, backs) in header_backs
+        body = Set{Int}((h,))
+        work = copy(backs)
+        while !isempty(work)
+            b = pop!(work)
+            if !(b in body)
+                push!(body, b)
+                for p in cfg.blocks[b].preds
+                    p <= 0 && continue
+                    p in body || push!(work, p)
                 end
             end
         end
-        for (u, v, cuv) in new_edges
-            if cuv < get(st.diffs, (u, v), typemax(Int64))
-                st.diffs[(u, v)] = cuv
-            end
-        end
+        entries = Int[p for p in cfg.blocks[h].preds if p >= 1 && !(p in body)]
+        push!(loops, NaturalLoop(h, body, entries, backs))
     end
-    return st
-end
+    sort!(loops; by = l -> length(l.blocks))
 
-function _add_eq!(st::FactState, a::AbstractTerm, b::AbstractTerm)
-    _add_diff!(st, a, b, Int64(0))
-    _add_diff!(st, b, a, Int64(0))
-    return st
-end
-
-# Tightest proved `c::Int64` such that `a - b <= c` in Z (or `nothing` if unproved).
-function _best_diff(st::FactState, a::AbstractTerm, b::AbstractTerm)
-    a = _canon(st, a)
-    b = _canon(st, b)
-    a == b && return Int64(0)
-    best = typemax(Int64)
-    found = false
-
-    a_lo, a_hi = _get_interval(st, a)
-    b_lo, b_hi = _get_interval(st, b)
-    d_int, ovf = Base.Checked.sub_with_overflow(a_hi, b_lo)
-    if !ovf
-        best = d_int
-        found = true
-    end
-
-    d_ab = get(st.diffs, (a, b), typemax(Int64))
-    if d_ab < typemax(Int64) && (!found || d_ab < best)
-        best = d_ab
-        found = true
-    end
-
-    for ((x, y), c1) in st.diffs
-        if x == a
-            c2 = get(st.diffs, (y, b), typemax(Int64))
-            if c2 < typemax(Int64)
-                s = _safe_add_diff(c1, c2)
-                if s !== nothing && (!found || s < best)
-                    best = s
-                    found = true
+    # Detect irreducible cycles via iterative 3-color DFS from block 1
+    color = zeros(Int8, nbb)
+    irred = Set{Int}()
+    stack = Tuple{Int, Int}[(1, 1)]
+    color[1] = 1
+    while !isempty(stack)
+        u, si = stack[end]
+        succs = cfg.blocks[u].succs
+        if si <= length(succs)
+            stack[end] = (u, si + 1)
+            v = succs[si]
+            v <= 0 && continue
+            if color[v] == 0
+                color[v] = 1
+                push!(stack, (v, 1))
+            elseif color[v] == 1 && !dominates(dom, v, u)
+                push!(irred, v)
+                for k in length(stack):-1:1
+                    b = stack[k][1]
+                    push!(irred, b)
+                    b == v && break
                 end
             end
+        else
+            color[u] = 2
+            pop!(stack)
         end
     end
-    return found ? best : nothing
+
+    return loops, irred, has_catch, back_edges
 end
 
-function _proves_diff(st::FactState, a::AbstractTerm, b::AbstractTerm, c::Int64)
-    d = _best_diff(st, a, b)
-    return d !== nothing && d <= c
-end
-
-# Record `a + b <= u + c` in Z and propagate single-variable bounds when `a >= 0` or `b >= 0`.
-function _add_sum_upper!(st::FactState, a::AbstractTerm, b::AbstractTerm, u::AbstractTerm, c::Int64)
-    a = _canon(st, a)
-    b = _canon(st, b)
-    u = _canon(st, u)
-    if haskey(st.sum_upper, (a, b))
-        u0, c0 = st.sum_upper[(a, b)]
-        if u0 == u && c >= c0
-            return st
-        end
-    elseif haskey(st.sum_upper, (b, a))
-        u0, c0 = st.sum_upper[(b, a)]
-        if u0 == u && c >= c0
-            return st
-        end
-        st.sum_upper[(b, a)] = (u, c)
-    else
-        length(st.sum_upper) < 128 && (st.sum_upper[(a, b)] = (u, c))
+# Topological order of `allowed_blocks` on the DAG (CFG with `back_edges` removed)
+function _topo_sort_blocks(cfg::CFG, allowed::Set{Int}, back_edges::Set{Tuple{Int, Int}}, start_bb::Int)
+    indeg = Dict{Int, Int}()
+    for b in allowed
+        indeg[b] = 0
     end
-    if haskey(st.sum_upper, (a, b))
-        st.sum_upper[(a, b)] = (u, c)
-    end
-    a_lo = _get_interval(st, a)[1]
-    if a_lo >= 0
-        nc, ovf = Base.Checked.sub_with_overflow(c, a_lo)
-        !ovf && _add_diff!(st, b, u, nc)
-    end
-    b_lo = _get_interval(st, b)[1]
-    if b_lo >= 0
-        nc, ovf = Base.Checked.sub_with_overflow(c, b_lo)
-        !ovf && _add_diff!(st, a, u, nc)
-    end
-    return st
-end
-
-function _proves_sum_upper(st::FactState, a::AbstractTerm, b::AbstractTerm, u::AbstractTerm, c::Int64)
-    a = _canon(st, a)
-    b = _canon(st, b)
-    u = _canon(st, u)
-    for ((x, y), (u0, c0)) in st.sum_upper
-        du = _best_diff(st, u0, u)
-        du === nothing && continue
-        cu = _safe_add_diff(c0, du)
-        cu === nothing && continue
-        # Match (a <= x + d1, b <= y + d2)
-        d1 = _best_diff(st, a, x)
-        d2 = _best_diff(st, b, y)
-        if d1 !== nothing && d2 !== nothing
-            d12 = _safe_add_diff(d1, d2)
-            tot = d12 === nothing ? nothing : _safe_add_diff(cu, d12)
-            tot !== nothing && tot <= c && return true
-        end
-        # Symmetric match (a <= y + d1, b <= x + d2)
-        e1 = _best_diff(st, a, y)
-        e2 = _best_diff(st, b, x)
-        if e1 !== nothing && e2 !== nothing
-            e12 = _safe_add_diff(e1, e2)
-            tot = e12 === nothing ? nothing : _safe_add_diff(cu, e12)
-            tot !== nothing && tot <= c && return true
+    for b in allowed
+        for s in cfg.blocks[b].succs
+            s in allowed || continue
+            (b, s) in back_edges && continue
+            indeg[s] += 1
         end
     end
-    return false
-end
-
-# Propagate consequences of `sum_lower` (`p1 + p2 >= e1 + e2`) with `midpoint_upper` (`2*m <= u1 + u2`):
-# If `u1 + u2 <= e1 + e2 + c_u` and `p1 <= m + d`, then `2*m <= (m + d) + p2 + c_u => m - p2 <= d + c_u`.
-function _propagate_sum_lower!(st::FactState)
-    (isempty(st.sum_lower) || isempty(st.midpoint_upper)) && return st
-    for (p1, p2, e1, e2) in st.sum_lower
-        for (m, (u1, u2)) in st.midpoint_upper
-            # Try both pairings `(u1 vs e1, u2 vs e2)` and `(u1 vs e2, u2 vs e1)`
-            best_cu = nothing
-            d_a1 = _best_diff(st, u1, e1)
-            d_a2 = _best_diff(st, u2, e2)
-            if d_a1 !== nothing && d_a2 !== nothing
-                s = _safe_add_diff(d_a1, d_a2)
-                s !== nothing && (best_cu = s)
-            end
-            d_b1 = _best_diff(st, u1, e2)
-            d_b2 = _best_diff(st, u2, e1)
-            if d_b1 !== nothing && d_b2 !== nothing
-                s = _safe_add_diff(d_b1, d_b2)
-                if s !== nothing && (best_cu === nothing || s < best_cu)
-                    best_cu = s
-                end
-            end
-            best_cu === nothing && continue
-
-            d1 = _best_diff(st, p1, m)
-            if d1 !== nothing && d1 <= Int64(1024)
-                rhs = _safe_add_diff(best_cu, d1)
-                rhs !== nothing && rhs <= Int64(1024) && _add_diff!(st, m, p2, rhs)
-            end
-            d2 = _best_diff(st, p2, m)
-            if d2 !== nothing && d2 <= Int64(1024)
-                rhs = _safe_add_diff(best_cu, d2)
-                rhs !== nothing && rhs <= Int64(1024) && _add_diff!(st, m, p1, rhs)
+    # Kahn's algorithm preferring `start_bb` first, then ascending block index
+    ready = Int[]
+    if haskey(indeg, start_bb) && indeg[start_bb] == 0
+        push!(ready, start_bb)
+    end
+    for b in sort!(collect(allowed))
+        b == start_bb && continue
+        indeg[b] == 0 && push!(ready, b)
+    end
+    order = Int[]
+    while !isempty(ready)
+        u = popfirst!(ready)
+        push!(order, u)
+        for s in cfg.blocks[u].succs
+            s in allowed || continue
+            (u, s) in back_edges && continue
+            indeg[s] -= 1
+            if indeg[s] == 0
+                push!(ready, s)
             end
         end
     end
-    return st
+    return order, length(order) == length(allowed)
 end
 
-_proves_le(st::FactState, a::AbstractTerm, b::AbstractTerm) = _proves_diff(st, a, b, Int64(0))
-_proves_lt(st::FactState, a::AbstractTerm, b::AbstractTerm) = _proves_diff(st, a, b, Int64(-1))
-_proves_ge(st::FactState, a::AbstractTerm, lo::Int64) = _get_interval(st, a)[1] >= lo || _proves_diff(st, ConstTerm(lo), a, Int64(0))
-
-function _proves_inbounds(st::FactState, idx::AbstractTerm, len::AbstractTerm)
-    return _proves_ge(st, idx, Int64(1)) && _proves_le(st, idx, len)
+struct BoundscheckSite
+    stmt_idx::Int
+    bb::Int
+    merge_bb::Int
+    region_blocks::Set{Int}
+    throw_blocks::Vector{Int}
+    is_checked::Bool
 end
 
-function _is_not_egal(st::FactState, a::AbstractTerm, b::AbstractTerm)
-    a = _canon(st, a)
-    b = _canon(st, b)
-    a == b && return false
-    return (a, b) in st.not_egal || (b, a) in st.not_egal
-end
-
-function _is_non_aliasing(st::FactState, a::AbstractTerm, b::AbstractTerm)
-    a = _canon(st, a)
-    b = _canon(st, b)
-    a == b && return false
-    return (a, b) in st.non_aliasing || (b, a) in st.non_aliasing
-end
-
-# Type- & field-split heap update on element write to `arr` of element type `elT`
-function _record_element_write!(st::FactState, arr::Union{AbstractTerm, Nothing}, @nospecialize(elT), line::Int, reason::String)
-    if elT === Any
-        # Monotonic global data bump advances EVERY seen and future/unseen element-type version in O(1)!
-        st.h_data_any += 1
-    else
-        st.h_data[elT] = get(st.h_data, elT, 0) + 1
+function _is_pure_nonthrowing_region_stmt(ir::IRCode, idx::Int)
+    st = ir.stmts.stmt[idx]
+    (st isa GotoNode || st isa GotoIfNot || st isa PhiNode || st isa PiNode ||
+     st isa SSAValue || st isa Argument || st isa QuoteNode || st isa Bool ||
+     st isa Integer || st === nothing) && return true
+    if st isa ReturnNode
+        return !isdefined(st, :val) # `unreachable` only
     end
-    for (k, eb) in collect(st.elem_bounds)
-        # Type-based alias separation: Memory{Float64} write cannot change Memory{Int}
-        if !(elT === Any || eb.elem_type === Any || elT == eb.elem_type)
-            continue
+    res_t = try widenconst(ir.stmts.type[idx]) catch; Any end
+    res_t === Union{} && return true
+    # Any non-`Union{}` call/invoke inside a `@boundscheck` region MUST be provably
+    # effect-free AND nothrow (otherwise skipping it could skip a hidden throw like `chk(w, j)`!).
+    if Meta.isexpr(st, :call)
+        callee = _resolve_callee(st, ir)
+        if callee === Core.getfield || callee === Core.tuple || callee === Core.:(===) ||
+           callee === Core.ifelse || callee === Core.Intrinsics.bitcast ||
+           callee === Core.Intrinsics.add_int || callee === Core.Intrinsics.sub_int ||
+           callee === Core.Intrinsics.mul_int || callee === Core.Intrinsics.slt_int ||
+           callee === Core.Intrinsics.sle_int || callee === Core.Intrinsics.ult_int ||
+           callee === Core.Intrinsics.ule_int || callee === Core.Intrinsics.and_int ||
+           callee === Core.Intrinsics.or_int || callee === Core.Intrinsics.xor_int ||
+           callee === Core.Intrinsics.not_int || callee === Core.Intrinsics.neg_int ||
+           callee === Core.Intrinsics.lshr_int || callee === Core.Intrinsics.ashr_int ||
+           callee === Core.Intrinsics.shl_int || callee === Core.Intrinsics.sext_int ||
+           callee === Core.Intrinsics.zext_int || callee === Core.Intrinsics.trunc_int
+            return true
         end
-        target_ver = _data_ver(st, eb.elem_type)
-        if arr !== nothing && _is_non_aliasing(st, arr, k)
-            # Survives non-aliasing store: advance its data version cleanly
-            st.elem_bounds[k] = ElemBound(eb.lo, eb.hi, eb.h_size, target_ver,
-                                          eb.elem_type, eb.established_line, eb.desc)
-            continue
-        end
-        delete!(st.elem_bounds, k)
-        push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
     end
-    return st
+    return has_flag(ir.stmts.flag[idx], IR_FLAG_NOTHROW) &&
+           has_flag(ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
 end
 
-# Full heap havoc (for unmodeled writes, non-ALWAYS_TRUE calls, raw pointer stores, catch blocks)
-function _havoc_all_heap!(st::FactState, line::Int, reason::String)
-    st.h_size += 1
-    st.h_data_any += 1
-    # `:ref` of mutable Vectors may change on opaque writes, so clear `!mightalias` pairs!
-    # (`st.not_egal` tracks object identity `a !== b`, which is immutable across all heap writes.)
-    empty!(st.non_aliasing)
-    for (k, eb) in collect(st.elem_bounds)
-        delete!(st.elem_bounds, k)
-        push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
-    end
-    return st
-end
-
-function _collect_arr_terms_at_hsize!(arrs::Set{AbstractTerm}, dims::Set{Tuple{AbstractTerm, Int}},
-                                      st::FactState, t::AbstractTerm, h_size::Int)
-    if t isa LenTerm && t.h_size == h_size
-        push!(arrs, _canon(st, t.arr))
-    elseif t isa DimTerm && t.h_size == h_size
-        ca = _canon(st, t.arr)
-        push!(arrs, ca)
-        push!(dims, (ca, t.dim))
-    end
-    return nothing
-end
-
-function _rewrite_preserved_term(st::FactState, t::AbstractTerm, old_h_size::Int, preserved::Set{AbstractTerm})
-    if t isa LenTerm && t.h_size == old_h_size
-        ca = _canon(st, t.arr)
-        return (ca in preserved) ? LenTerm(ca, st.h_size) : nothing
-    elseif t isa DimTerm && t.h_size == old_h_size
-        ca = _canon(st, t.arr)
-        return (ca in preserved) ? DimTerm(ca, t.dim, st.h_size) : nothing
-    elseif t isa ConstTerm || t isa ArgTerm || t isa SSATerm || t isa EntryTerm
-        return t
-    end
-    return nothing
-end
-
-# Framed heap havoc for a call with verified/axiomatized `@modifies mod_terms`:
-# Advances `h_size` and `h_data` so any potentially-aliasing array is safely havoc'd,
-# while preserving:
-# - lengths/dims of any `Array`/`GenericMemory` `cw` provably `cw !== cm` for every
-#   modified `Array`/`GenericMemory` `cm` (distinct `Array` structs have distinct `:size` fields),
-# - `elem_bounds` on `ck` ONLY when `ck`'s bounds rewrite through preserved lengths AND either
-#   `size_only` is true or for every `cm`, `!Base.mightalias(ck, cm)` AND `length(cm) >= 1`
-#   (preventing empty-vector shared-Memory aliasing via `Base.wrap(Array, mem, 0)`).
-function _havoc_with_modifies!(st::FactState, mod_terms::Vector{AbstractTerm}, line::Int, reason::String;
-                               all_mods_arr_mem::Bool=true, size_only::Bool=false)
-    old_h_size = st.h_size
-    cmods = AbstractTerm[_canon(st, m) for m in mod_terms]
-
-    cand_arrs = Set{AbstractTerm}()
-    cand_dims = Set{Tuple{AbstractTerm, Int}}()
-    for t in keys(st.intervals)
-        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, t, old_h_size)
-    end
-    for (a, b) in keys(st.diffs)
-        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, a, old_h_size)
-        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, b, old_h_size)
-    end
-    for (k, eb) in st.elem_bounds
-        push!(cand_arrs, _canon(st, k))
-        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.lo, old_h_size)
-        _collect_arr_terms_at_hsize!(cand_arrs, cand_dims, st, eb.hi, old_h_size)
-    end
-    for (a, b) in st.not_egal
-        push!(cand_arrs, _canon(st, a))
-        push!(cand_arrs, _canon(st, b))
-    end
-
-    # SOUNDNESS: ONLY `a !== b` between `Array`/`GenericMemory` targets preserves `length`/`size`
-    # across resizes (never `Base.mightalias`, which returns `false` on `mightalias(Int[], Int[])`!).
-    preserved_len = Set{AbstractTerm}()
-    if all_mods_arr_mem || isempty(cmods)
-        for cw in cand_arrs
-            all_distinct = true
-            for cm in cmods
-                if !_is_not_egal(st, cw, cm)
-                    all_distinct = false
-                    break
-                end
+function _find_boundscheck_sites(ir::IRCode)
+    cfg = ir.cfg
+    sites = Dict{Int, BoundscheckSite}()
+    region_of_bb = Dict{Int, Int}()
+    # Count uses of every SSAValue so we require single-use for structured `@boundscheck` sites
+    use_counts = zeros(Int, length(ir.stmts))
+    for i in 1:length(ir.stmts)
+        for u in userefs(ir.stmts.stmt[i])
+            v = u[]
+            if v isa SSAValue && 1 <= v.id <= length(use_counts)
+                use_counts[v.id] += 1
             end
-            all_distinct && push!(preserved_len, cw)
         end
     end
 
-    # SOUNDNESS: `elem_bounds` on `ck` survives a resizing `@modifies` ONLY if for every `cm`,
-    # `!Base.mightalias(ck, cm)` AND `length(cm) >= 1` held BEFORE the call (or `size_only`).
-    preserved_elems = Set{AbstractTerm}()
-    if all_mods_arr_mem || isempty(cmods)
-        for (k, _) in st.elem_bounds
-            ck = _canon(st, k)
-            if isempty(cmods)
-                push!(preserved_elems, ck)
-            elseif size_only
-                (ck in preserved_len) && push!(preserved_elems, ck)
-            else
-                ok = true
-                for cm in cmods
-                    if !(_is_non_aliasing(st, ck, cm) && _proves_ge(st, LenTerm(cm, old_h_size), Int64(1)))
-                        ok = false
-                        break
+    for (bb_idx, bb) in enumerate(cfg.blocks)
+        for idx in bb.stmts
+            st = ir.stmts.stmt[idx]
+            Meta.isexpr(st, :boundscheck) || continue
+            is_checked = isempty(st.args) ? true : (st.args[1] === true)
+            # Single-use guard: if `%bc` is used elsewhere too, do not treat as structured bypass
+            use_counts[idx] == 1 || continue
+            last_idx = last(bb.stmts)
+            term = ir.stmts.stmt[last_idx]
+            if term isa GotoIfNot && term.cond === SSAValue(idx) && bb_idx + 1 <= length(cfg.blocks)
+                merge_bb = term.dest
+                start_bb = bb_idx + 1
+                region = Set{Int}()
+                throws = Int[]
+                work = Int[start_bb]
+                valid = true
+                while !isempty(work)
+                    b = pop!(work)
+                    b == merge_bb && continue
+                    b in region && continue
+                    push!(region, b)
+                    for si in cfg.blocks[b].stmts
+                        if !_is_pure_nonthrowing_region_stmt(ir, si)
+                            valid = false
+                            break
+                        end
+                    end
+                    valid || break
+                    succs = cfg.blocks[b].succs
+                    if isempty(succs)
+                        lt = ir.stmts.stmt[last(cfg.blocks[b].stmts)]
+                        if lt isa ReturnNode && !isdefined(lt, :val)
+                            push!(throws, b)
+                        else
+                            valid = false
+                        end
+                    else
+                        for s in succs
+                            s == merge_bb || push!(work, s)
+                        end
                     end
                 end
-                ok && push!(preserved_elems, ck)
-            end
-        end
-    end
-
-    old_non_aliasing = copy(st.non_aliasing)
-    old_elem_bounds = copy(st.elem_bounds)
-
-    st.h_size += 1
-    st.h_data_any += 1
-    # Clear `mightalias` pairs whenever any target is modified, retaining `(a, b)` ONLY when:
-    # - neither `a` nor `b` was modified (`a_unmod && b_unmod`), OR
-    # - exactly one of `a`, `b` is unmodified AND BOTH were provably non-empty (`length >= 1`)
-    #   before the call (guaranteeing `!Base.mightalias` proved disjoint backing `Memory`s, and
-    #   `@modifies` promises no new memory sharing with unmodified arrays).
-    # `st.not_egal` (`a !== b`) is object identity and stays valid across all mutations!
-    if !isempty(cmods)
-        empty!(st.non_aliasing)
-        if all_mods_arr_mem
-            for (a, b) in old_non_aliasing
-                ca, cb = _canon(st, a), _canon(st, b)
-                a_unmod = ca in preserved_len
-                b_unmod = cb in preserved_len
-                if (a_unmod && b_unmod) ||
-                   ((a_unmod || b_unmod) &&
-                    _proves_ge(st, LenTerm(ca, old_h_size), Int64(1)) &&
-                    _proves_ge(st, LenTerm(cb, old_h_size), Int64(1)))
-                    push!(st.non_aliasing, (a, b))
+                # Ensure no PhiNode in `merge_bb` depends on a value computed inside `region`
+                if valid && !is_checked
+                    for si in cfg.blocks[merge_bb].stmts
+                        mst = ir.stmts.stmt[si]
+                        mst isa PhiNode || continue
+                        for (ei, e) in enumerate(mst.edges)
+                            if e in region
+                                valid = false
+                                break
+                            end
+                        end
+                        valid || break
+                    end
+                end
+                if valid && !isempty(throws)
+                    site = BoundscheckSite(idx, bb_idx, merge_bb, region, throws, is_checked)
+                    sites[idx] = site
+                    if !is_checked
+                        for rb in region
+                            region_of_bb[rb] = idx
+                        end
+                    end
                 end
             end
         end
     end
-
-    for cw in preserved_len
-        old_lt = LenTerm(cw, old_h_size)
-        new_lt = LenTerm(cw, st.h_size)
-        lo, hi = _get_interval(st, old_lt)
-        _tighten_interval!(st, new_lt, lo, hi)
-        _add_eq!(st, new_lt, old_lt)
-    end
-    for (cw, d) in cand_dims
-        if cw in preserved_len
-            old_dt = DimTerm(cw, d, old_h_size)
-            new_dt = DimTerm(cw, d, st.h_size)
-            lo, hi = _get_interval(st, old_dt)
-            _tighten_interval!(st, new_dt, lo, hi)
-            _add_eq!(st, new_dt, old_dt)
-        end
-    end
-
-    empty!(st.elem_bounds)
-    for (k, eb) in old_elem_bounds
-        ck = _canon(st, k)
-        if ck in preserved_elems
-            nlo = _rewrite_preserved_term(st, eb.lo, old_h_size, preserved_len)
-            nhi = _rewrite_preserved_term(st, eb.hi, old_h_size, preserved_len)
-            if nlo !== nothing && nhi !== nothing
-                st.elem_bounds[ck] = ElemBound(nlo, nhi, st.h_size, _data_ver(st, eb.elem_type),
-                                               eb.elem_type, eb.established_line, eb.desc)
-                continue
-            end
-        end
-        push!(st.lost_facts, LostFact(eb.desc, eb.established_line, line, reason))
-    end
-    return st
-end
-
-function _lift_hsize_for_join(s_low::FactState, s_high::FactState)
-    target_h = s_high.h_size
-    low_h = s_low.h_size
-    low_h < target_h || return s_low
-    arrs = Set{AbstractTerm}()
-    dims = Set{Tuple{AbstractTerm, Int}}()
-    for t in keys(s_high.intervals)
-        _collect_arr_terms_at_hsize!(arrs, dims, s_high, t, target_h)
-    end
-    for (a, b) in keys(s_high.diffs)
-        _collect_arr_terms_at_hsize!(arrs, dims, s_high, a, target_h)
-        _collect_arr_terms_at_hsize!(arrs, dims, s_high, b, target_h)
-    end
-    (isempty(arrs) && isempty(dims)) && return s_low
-    lifted = _copy_state(s_low)
-    for arr in arrs
-        ca = _canon(lifted, arr)
-        old_lt = LenTerm(ca, low_h)
-        new_lt = LenTerm(ca, target_h)
-        lo, hi = _get_interval(lifted, old_lt)
-        _tighten_interval!(lifted, new_lt, lo, hi)
-        _add_eq!(lifted, new_lt, old_lt)
-    end
-    for (arr, d) in dims
-        ca = _canon(lifted, arr)
-        old_dt = DimTerm(ca, d, low_h)
-        new_dt = DimTerm(ca, d, target_h)
-        lo, hi = _get_interval(lifted, old_dt)
-        _tighten_interval!(lifted, new_dt, lo, hi)
-        _add_eq!(lifted, new_dt, old_dt)
-    end
-    return lifted
-end
-
-function _lift_bound_term_for_join(t::AbstractTerm, from_h::Int, to_h::Int)
-    from_h == to_h && return t
-    if t isa LenTerm && t.h_size == from_h
-        return LenTerm(t.arr, to_h)
-    elseif t isa DimTerm && t.h_size == from_h
-        return DimTerm(t.arr, t.dim, to_h)
-    end
-    return t
-end
-
-# Conservative join (intersection of facts) of two FactStates at a CFG merge point
-function _join_states(s1::FactState, s2::FactState)
-    h1_orig = s1.h_size
-    h2_orig = s2.h_size
-    if s1.h_size < s2.h_size
-        s1 = _lift_hsize_for_join(s1, s2)
-    elseif s2.h_size < s1.h_size
-        s2 = _lift_hsize_for_join(s2, s1)
-    end
-    out = FactState(s1.arg_names)
-    out.h_size = max(s1.h_size, s2.h_size)
-    out.h_data_any = max(s1.h_data_any, s2.h_data_any)
-    for (T, _) in s1.h_data
-        v = max(_data_ver(s1, T), _data_ver(s2, T)) - out.h_data_any
-        v > 0 && (out.h_data[T] = v)
-    end
-    for (T, _) in s2.h_data
-        haskey(out.h_data, T) && continue
-        v = max(_data_ver(s1, T), _data_ver(s2, T)) - out.h_data_any
-        v > 0 && (out.h_data[T] = v)
-    end
-    for (k, v) in s1.aliases
-        get(s2.aliases, k, nothing) == v && (out.aliases[k] = v)
-    end
-    for (k, v) in s1.memref_owner
-        get(s2.memref_owner, k, nothing) == v && (out.memref_owner[k] = v)
-    end
-    for (k, v) in s1.size_tuple_info
-        get(s2.size_tuple_info, k, nothing) == v && (out.size_tuple_info[k] = v)
-    end
-    for (k, v) in s1.tuple1_elem
-        get(s2.tuple1_elem, k, nothing) == v && (out.tuple1_elem[k] = v)
-    end
-    for (k, (lo1, hi1)) in s1.intervals
-        if haskey(s2.intervals, k)
-            lo2, hi2 = s2.intervals[k]
-            out.intervals[k] = (min(lo1, lo2), max(hi1, hi2))
-        end
-    end
-    for (pair, c1) in s1.diffs
-        if haskey(s2.diffs, pair)
-            out.diffs[pair] = max(c1, s2.diffs[pair])
-        end
-    end
-    for (k, eb1) in s1.elem_bounds
-        if haskey(s2.elem_bounds, k)
-            eb2 = s2.elem_bounds[k]
-            if eb1.elem_type == eb2.elem_type &&
-               eb1.h_size == h1_orig && eb1.h_data == _data_ver(s1, eb1.elem_type) &&
-               eb2.h_size == h2_orig && eb2.h_data == _data_ver(s2, eb2.elem_type)
-                lo1 = _lift_bound_term_for_join(eb1.lo, h1_orig, out.h_size)
-                hi1 = _lift_bound_term_for_join(eb1.hi, h1_orig, out.h_size)
-                lo2 = _lift_bound_term_for_join(eb2.lo, h2_orig, out.h_size)
-                hi2 = _lift_bound_term_for_join(eb2.hi, h2_orig, out.h_size)
-                if lo1 == lo2 && hi1 == hi2
-                    out.elem_bounds[k] = ElemBound(lo1, hi1, out.h_size, _data_ver(out, eb1.elem_type),
-                                                   eb1.elem_type, eb1.established_line, eb1.desc)
-                end
-            end
-        end
-    end
-    for p in s1.non_aliasing
-        p in s2.non_aliasing && push!(out.non_aliasing, p)
-    end
-    for p in s1.not_egal
-        p in s2.not_egal && push!(out.not_egal, p)
-    end
-    # Only keep bool_exprs and int_phi_branches that agree across both branches
-    for (k, v1) in s1.bool_exprs
-        get(s2.bool_exprs, k, nothing) == v1 && (out.bool_exprs[k] = v1)
-    end
-    for (k, v1) in s1.int_phi_branches
-        get(s2.int_phi_branches, k, nothing) === v1 && (out.int_phi_branches[k] = v1)
-    end
-    for (pair, (u1, c1)) in s1.sum_upper
-        if haskey(s2.sum_upper, pair)
-            u2, c2 = s2.sum_upper[pair]
-            u1 == u2 && (out.sum_upper[pair] = (u1, max(c1, c2)))
-        elseif haskey(s2.sum_upper, (pair[2], pair[1]))
-            u2, c2 = s2.sum_upper[(pair[2], pair[1])]
-            u1 == u2 && (out.sum_upper[pair] = (u1, max(c1, c2)))
-        end
-    end
-    for sl in s1.sum_lower
-        sl in s2.sum_lower && push!(out.sum_lower, sl)
-    end
-    for (k, v) in s1.add_decomp
-        get(s2.add_decomp, k, nothing) == v && (out.add_decomp[k] = v)
-    end
-    for (k, v) in s1.unsigned_diff
-        get(s2.unsigned_diff, k, nothing) == v && (out.unsigned_diff[k] = v)
-    end
-    for (k, v) in s1.nonneg_sum
-        get(s2.nonneg_sum, k, nothing) == v && (out.nonneg_sum[k] = v)
-    end
-    for (k, v) in s1.half_diff
-        get(s2.half_diff, k, nothing) == v && (out.half_diff[k] = v)
-    end
-    for (k, v) in s1.midpoint_upper
-        get(s2.midpoint_upper, k, nothing) == v && (out.midpoint_upper[k] = v)
-    end
-    append!(out.lost_facts, s1.lost_facts)
-    for lf in s2.lost_facts
-        lf in out.lost_facts || push!(out.lost_facts, lf)
-    end
-    merge!(out.established_notes, s1.established_notes)
-    return out
-end
-
-# Import pure numerical (interval + diff) facts from an edge-sensitive phi branch
-# into `dst` (safe even when heap versions have moved, since `LenTerm` carries its exact `h_size`!).
-function _import_pure_facts!(dst::FactState, src::FactState)
-    for (k, (lo, hi)) in src.intervals
-        _tighten_interval!(dst, k, lo, hi)
-    end
-    for ((a, b), c) in src.diffs
-        _add_diff!(dst, a, b, c)
-    end
-    for ((a, b), (u, c)) in src.sum_upper
-        _add_sum_upper!(dst, a, b, u, c)
-    end
-    for (k, v) in src.midpoint_upper
-        haskey(dst.midpoint_upper, k) || (dst.midpoint_upper[k] = v)
-    end
-    # Also import elem_bounds and non_aliasing ONLY if heap versions match!
-    for (k, eb) in src.elem_bounds
-        if eb.h_size == dst.h_size && eb.h_data == _data_ver(dst, eb.elem_type) && !haskey(dst.elem_bounds, k)
-            dst.elem_bounds[k] = eb
-        end
-    end
-    for p in src.not_egal
-        push!(dst.not_egal, p)
-    end
-    if src.h_size == dst.h_size
-        for p in src.non_aliasing
-            push!(dst.non_aliasing, p)
-        end
-    end
-    return dst
+    return sites, region_of_bb
 end
 
 # ============================================================================
-# 4. Shared Statement Effect Classifier & IR Utilities (Default = HAVOC!)
+# 5. Faithful `Memory` + `Array` Heap Model & `IRCode` Symbolic Encoder
 # ============================================================================
 
-function _val_to_term(x)
-    if x isa SSAValue
-        return SSATerm(x.id)
-    elseif x isa Argument
-        return ArgTerm(x.n)
-    elseif x isa Int64
-        return ConstTerm(x)
-    elseif x isa Core.Const && x.val isa Int64
-        return ConstTerm(x.val)
+struct SymVal
+    kind::Symbol      # :int | :bool | :arr | :mem | :tuple | :struct | :memref | :unknown
+    expr::String
+    bits::Int         # bit width for :int (8, 16, 32, 64), 0 otherwise
+    const_val::Union{Nothing, Int128}
+    eltype::Any
+    ndims::Int        # for :arr (1, 2, ...), 0 otherwise
+    fields::Union{Nothing, Vector{SymVal}}
+    fnames::Union{Nothing, Vector{Symbol}}
+    ref_mem::String   # for :memref: SMT expr of backing Memory ID
+    ref_off::String   # for :memref: SMT expr of 1-based absolute element offset in Memory
+end
+
+sym_int(expr::String, bits::Int=64, cv::Union{Nothing, Int128}=nothing) =
+    SymVal(:int, expr, bits, cv, nothing, 0, nothing, nothing, "", "")
+sym_bool(expr::String) = SymVal(:bool, expr, 0, nothing, nothing, 0, nothing, nothing, "", "")
+sym_arr(expr::String, @nospecialize(elT)=Any, nd::Int=1) = SymVal(:arr, expr, 0, nothing, elT, nd, nothing, nothing, "", "")
+sym_mem(expr::String, @nospecialize(elT)=Any) = SymVal(:mem, expr, 0, nothing, elT, 1, nothing, nothing, "", "")
+sym_tuple(fields::Vector{SymVal}) = SymVal(:tuple, "", 0, nothing, nothing, 0, fields, nothing, "", "")
+sym_struct(fields::Vector{SymVal}, fnames::Vector{Symbol}) = SymVal(:struct, "", 0, nothing, nothing, 0, fields, fnames, "", "")
+sym_memref(mem::String, off::String, @nospecialize(elT)=Any) = SymVal(:memref, "", 0, nothing, elT, 0, nothing, nothing, mem, off)
+sym_unknown() = SymVal(:unknown, "", 0, nothing, nothing, 0, nothing, nothing, "", "")
+
+function _canonical_signed(val::Integer, bits::Int)
+    val isa Int64  && return Int128(val)
+    val isa Int32  && return Int128(val)
+    val isa Int16  && return Int128(val)
+    val isa Int8   && return Int128(val)
+    val isa UInt64 && return Int128(reinterpret(Int64, val))
+    val isa UInt32 && return Int128(reinterpret(Int32, val))
+    val isa UInt16 && return Int128(reinterpret(Int16, val))
+    val isa UInt8  && return Int128(reinterpret(Int8, val))
+    return Int128(val)
+end
+
+function int_lit(val::Integer, bits::Int=64)
+    s = _canonical_signed(val, bits)
+    return s < 0 ? "(- $(abs(s)))" : string(s)
+end
+
+_wrap_fn(bits::Int) = bits == 64 ? "wrap64" : bits == 32 ? "wrap32" : bits == 16 ? "wrap16" : "wrap8"
+_u_fn(bits::Int) = bits == 64 ? "u64" : bits == 32 ? "u32" : bits == 16 ? "u16" : "u8"
+_lshr_u_fn(bits::Int) = bits == 64 ? "bvlshr_u_64" : bits == 32 ? "bvlshr_u_32" : bits == 16 ? "bvlshr_u_16" : "bvlshr_u_8"
+
+function _signed_bounds(bits::Int)
+    bits == 64 ? ("(- 9223372036854775808)", "9223372036854775807") :
+    bits == 32 ? ("(- 2147483648)", "2147483647") :
+    bits == 16 ? ("(- 32768)", "32767") :
+                 ("(- 128)", "127")
+end
+
+function _int_bits(@nospecialize(T))
+    T === Int64 || T === UInt64 ? 64 :
+    T === Int32 || T === UInt32 ? 32 :
+    T === Int16 || T === UInt16 ? 16 :
+    T === Int8  || T === UInt8  ? 8 : 0
+end
+
+function _max_elems_for_eltype(@nospecialize(elT))
+    if isconcretetype(elT) && isbitstype(elT) && sizeof(elT) > 0
+        return div(typemax(Int64), Int64(sizeof(elT)))
     end
-    return nothing
+    return typemax(Int64)
 end
 
-function _is_int64(ir::IRCode, x)
-    x isa Int64 && return true
-    x isa Core.Const && return x.val isa Int64
-    t = try widenconst(argextype(x, ir)) catch; Any end
-    return t === Int64
-end
-
-function _resolve_callee(stmt, ir::IRCode)
-    if Meta.isexpr(stmt, :call) && !isempty(stmt.args)
-        c = stmt.args[1]
-        (c isa Function || c isa Core.Builtin || c isa Core.IntrinsicFunction) && return c
-        t = try argextype(c, ir) catch; Any end
-        return singleton_type(t)
-    elseif Meta.isexpr(stmt, :invoke) && length(stmt.args) >= 2
-        c = stmt.args[2]
-        t = try argextype(c, ir) catch; Any end
-        s = singleton_type(t)
-        s !== nothing && return s
-        ci = stmt.args[1]
-        if ci isa Core.CodeInstance
-            mi = get_ci_mi(ci)
-            ft = Base.unwrap_unionall(mi.specTypes).parameters[1]
-            return isdefined(ft, :instance) ? ft.instance : ft
-        end
+function _array_eltype(@nospecialize(T))
+    if T <: Array || T <: GenericMemory
+        return try eltype(T) catch; Any end
     end
-    return nothing
-end
-
-function _call_args(stmt)
-    if Meta.isexpr(stmt, :call)
-        return stmt.args[2:end]
-    elseif Meta.isexpr(stmt, :invoke)
-        return stmt.args[3:end]
-    end
-    return Any[]
-end
-
-function _array_eltype(ir::IRCode, val)
-    t = try widenconst(argextype(val, ir)) catch; Any end
-    (t <: AbstractArray || t <: GenericMemory || t <: GenericMemoryRef) && return eltype(t)
     return Any
 end
 
-function _is_array_or_memory_type(ir::IRCode, val)
-    t = try widenconst(argextype(val, ir)) catch; Any end
-    return t <: Array || t <: GenericMemory
+# Heap state modeling Julia `Array` and `Memory` faithfully:
+# - `arr_mem[a]`: backing `Memory` ID of Array `a`
+# - `arr_off[a]`: 1-based starting element offset of `a.ref` inside `arr_mem[a]` (`>= 1`)
+# - `arr_len[a]`: logical `length(a)` (`0 <= arr_len[a] <= mem_len(arr_mem[a]) - arr_off[a] + 1`)
+# - `arr_dim[a][d]`: heap-versioned d-th dimension of Array `a` (`>= 0`)
+# - `data[m][abs_off]`: 64-bit element payload in Memory `m` at absolute 1-based offset `abs_off`
+struct HeapState
+    arr_mem::String   # (Array Int Int)
+    arr_off::String   # (Array Int Int)
+    arr_len::String   # (Array Int Int)
+    arr_dim::String   # (Array Int (Array Int Int))
+    data::String      # (Array Int (Array Int Int))
 end
 
-function _is_vector_type(ir::IRCode, val)
-    t = try widenconst(argextype(val, ir)) catch; Any end
-    return t <: Vector
+mutable struct SMTEncoder
+    z3::Z3Session
+    ctx::VerifyContext
+    ir::IRCode
+    prefix::String
+    counter::Int
+    # Tracked Arrays: (arr_sym, arg_label_or_empty)
+    arrays::Vector{Tuple{SymVal, String}}
+    # Tracked Memories: (mem_sym, arg_label_or_empty)
+    memories::Vector{Tuple{SymVal, String}}
+    model_vars::Vector{Tuple{String, String, Int}}
+    arg_vals::Vector{SymVal}
+    ssa_vals::Vector{SymVal}
+    bb_reach::Vector{String}
+    bb_threw::Vector{String}
+    bb_exit_heap::Vector{HeapState}
+    edge_cond::Dict{Tuple{Int, Int}, String}
+    entry_heap::HeapState
+    loops::Vector{NaturalLoop}
+    loop_by_header::Dict{Int, NaturalLoop}
+    irred_blocks::Set{Int}
+    back_edges::Set{Tuple{Int, Int}}
+    bc_sites::Dict{Int, BoundscheckSite}
+    region_of_bb::Dict{Int, Int}
+    # Direct `@inbounds` memoryref bounds checks: (bc_idx, reach, mem_expr, abs_off_expr)
+    direct_memref_checks::Vector{Tuple{Int, String, String, String}}
+    obligations::Vector{VerificationObligation}
+    # Mutations tracked for `@modifies` verification:
+    resized_arrs::Vector{Tuple{String, String}}         # (arr_expr, reach)
+    written_mems::Vector{Tuple{String, String, String}} # (mem_expr, reach, arr_mem_heap)
+    unknown_mutation::Bool
+    unknown_mutation_cond::String
+    has_unmodeled::Bool
+    unmodeled_reasons::Vector{String}
+    cfg_unsupported::Bool
+    returns::Vector{Tuple{Int, String, SymVal, HeapState}}
+    is_predicate::Bool
+    old_heap::Union{Nothing, HeapState}
+    audit_only::Bool
 end
 
-function _is_memory_type(ir::IRCode, val)
-    t = try widenconst(argextype(val, ir)) catch; Any end
-    return t <: GenericMemory
+function assume!(enc::SMTEncoder, reach::String, fact::String)
+    if reach == "true"
+        z3_send!(enc.z3, "(assert $fact)")
+    elseif reach != "false"
+        z3_send!(enc.z3, "(assert (=> $reach $fact))")
+    end
+    return nothing
 end
 
-function _trace_memref_owner_in_ir(ir::IRCode, val)
-    seen = 0
-    cur = val
-    while cur isa SSAValue && cur.id >= 1 && cur.id <= length(ir.stmts) && seen < 8
-        st = ir.stmts.stmt[cur.id]
-        callee = _resolve_callee(st, ir)
-        args = _call_args(st)
-        if callee === Core.memoryrefnew && length(args) >= 1
-            cur = args[1]
-            seen += 1
-        elseif callee === Core.getfield && length(args) >= 2 &&
-               (args[2] === QuoteNode(:ref) || args[2] === :ref) &&
-               _is_array_or_memory_type(ir, args[1])
-            return _val_to_term(args[1])
+function fresh_name!(enc::SMTEncoder, base::AbstractString)
+    enc.counter += 1
+    return string(enc.prefix, "_", base, "_", enc.counter)
+end
+
+function fresh_int!(enc::SMTEncoder, base::AbstractString, bits::Int=64)
+    nm = fresh_name!(enc, base)
+    z3_send!(enc.z3, "(declare-const $nm Int)")
+    if bits > 0
+        lo, hi = _signed_bounds(bits)
+        z3_send!(enc.z3, "(assert (and (>= $nm $lo) (<= $nm $hi)))")
+    end
+    return nm
+end
+
+function fresh_bool!(enc::SMTEncoder, base::AbstractString)
+    nm = fresh_name!(enc, base)
+    z3_send!(enc.z3, "(declare-const $nm Bool)")
+    return nm
+end
+
+function fresh_obj_id!(enc::SMTEncoder, base::AbstractString)
+    nm = fresh_name!(enc, base)
+    z3_send!(enc.z3, "(declare-const $nm Int)")
+    return nm
+end
+
+function fresh_arr_int!(enc::SMTEncoder, base::AbstractString)
+    nm = fresh_name!(enc, base)
+    z3_send!(enc.z3, "(declare-const $nm (Array Int Int))")
+    return nm
+end
+
+function fresh_arr_arr_int!(enc::SMTEncoder, base::AbstractString)
+    nm = fresh_name!(enc, base)
+    z3_send!(enc.z3, "(declare-const $nm (Array Int (Array Int Int)))")
+    return nm
+end
+
+function _assert_arr_invariants!(enc::SMTEncoder, reach::String, heap::HeapState, a::SymVal)
+    ae = a.expr
+    me = "(select $(heap.arr_mem) $ae)"
+    oe = "(select $(heap.arr_off) $ae)"
+    le = "(select $(heap.arr_len) $ae)"
+    max_e = _max_elems_for_eltype(a.eltype)
+    assume!(enc, reach, "(and (>= $oe 1) (>= $le 0) (<= $le $max_e) (>= (mem_len $me) 0) (<= (mem_len $me) $max_e) (<= (+ $oe (- $le 1)) (mem_len $me)))")
+    if a.ndims == 1
+        assume!(enc, reach, "(= (select (select $(heap.arr_dim) $ae) 1) $le)")
+    elseif a.ndims == 2
+        d1 = "(select (select $(heap.arr_dim) $ae) 1)"
+        d2 = "(select (select $(heap.arr_dim) $ae) 2)"
+        assume!(enc, reach, "(and (>= $d1 0) (<= $d1 9223372036854775807) (>= $d2 0) (<= $d2 9223372036854775807) (= $le (wrap64 (* $d1 $d2))))")
+    elseif a.ndims >= 3
+        for d in 1:a.ndims
+            dd = "(select (select $(heap.arr_dim) $ae) $d)"
+            assume!(enc, reach, "(and (>= $dd 0) (<= $dd 9223372036854775807))")
+        end
+    end
+end
+
+function _assert_mem_tbaa!(enc::SMTEncoder, reach::String, m1_expr::String, @nospecialize(elT1),
+                           m2_expr::String, @nospecialize(elT2))
+    # Distinct concrete element types cannot share a Memory or its pointer
+    if isconcretetype(elT1) && isconcretetype(elT2) && elT1 !== elT2
+        assume!(enc, reach, "(not (= $m1_expr $m2_expr))")
+        assume!(enc, reach, "(not (= (mem_ptr $m1_expr) (mem_ptr $m2_expr)))")
+    else
+        # For same-eltype non-empty memories, `mem_ptr` is injective (`mem_ptr(m1) == mem_ptr(m2) <=> m1 == m2`)
+        assume!(enc, reach, "(=> (and (> (mem_len $m1_expr) 0) (> (mem_len $m2_expr) 0)) (= (= (mem_ptr $m1_expr) (mem_ptr $m2_expr)) (= $m1_expr $m2_expr)))")
+    end
+end
+
+function register_memory!(enc::SMTEncoder, m::SymVal, label::String, reach::String;
+                          is_fresh::Bool=false, fresh_len_expr::String="")
+    max_e = _max_elems_for_eltype(m.eltype)
+    assume!(enc, reach, "(and (>= (mem_len $(m.expr)) 0) (<= (mem_len $(m.expr)) $max_e))")
+    for (pm, _) in enc.memories
+        if is_fresh
+            # Empty `Memory{T}(undef, 0)` may share a singleton empty instance! Only non-empty fresh memories are distinct.
+            guard = isempty(fresh_len_expr) ? "(and $reach (> (mem_len $(m.expr)) 0))" : "(and $reach (> $fresh_len_expr 0))"
+            assume!(enc, guard, "(and (not (= $(m.expr) $(pm.expr))) (not (= (mem_ptr $(m.expr)) (mem_ptr $(pm.expr)))))")
         else
-            break
+            _assert_mem_tbaa!(enc, reach, m.expr, m.eltype, pm.expr, pm.eltype)
         end
     end
-    return _is_array_or_memory_type(ir, cur) ? _val_to_term(cur) : nothing
-end
-
-# Single shared effect classifier used by BOTH `_step_stmt!` and `_loop_written_effects`.
-# SOUNDNESS RULE: Default is `:havoc`! Only explicitly allowlisted pure statements or
-# `ALWAYS_TRUE` `:effect_free` calls are `:pure`.
-function _classify_stmt_effect(ir::IRCode, idx::Int)
-    stmt = ir.stmts.stmt[idx]
-    (stmt === nothing || stmt isa PhiNode || stmt isa PiNode || stmt isa GotoNode ||
-     stmt isa GotoIfNot || stmt isa ReturnNode || stmt isa EnterNode ||
-     stmt isa GlobalRef || stmt isa QuoteNode || stmt isa Core.BindingPartition ||
-     stmt isa SSAValue || stmt isa Argument || stmt isa Number || stmt isa Symbol ||
-     stmt isa String || stmt isa Bool || stmt isa DataType) && return (:pure, nothing, Any)
-
-    if stmt isa Expr
-        h = stmt.head
-        (h === :boundscheck || h === :new || h === :splatnew || h === :isdefined ||
-         h === :static_parameter || h === :meta || h === :loopinfo || h === :leave ||
-         h === :pop_exception || h === :the_exception || h === :gc_preserve_begin ||
-         h === :gc_preserve_end || h === :aliasscope || h === :popaliasscope ||
-         h === :throw_undef_if_not) && return (:pure, nothing, Any)
-
-        callee = _resolve_callee(stmt, ir)
-        args = _call_args(stmt)
-
-        # Element write via `Core.memoryrefset!` or `Core.memoryrefunset!` (does NOT resize; element-type partitioned)
-        if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
-            owner = _trace_memref_owner_in_ir(ir, args[1])
-            return (:element_write, owner, _array_eltype(ir, args[1]))
-        end
-
-        # Check `CodeInstance` effects for `:invoke` (ONLY `ALWAYS_TRUE` preserves heap!)
-        if h === :invoke && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance
-            ci = stmt.args[1]::Core.CodeInstance
-            eff = decode_effects(ci.ipo_purity_bits)
-            eff.effect_free === ALWAYS_TRUE && return (:pure, nothing, Any)
-            # Known non-resizing `setindex!` strictly for Base methods on `Array`/`Memory`
-            # with `Int` index and value type `<: eltype` (never user-overloaded `setindex!`)!
-            mi = get_ci_mi(ci)
-            if callee === Base.setindex! && mi.def isa Method && mi.def.module === Base &&
-               length(args) >= 3 && _is_array_or_memory_type(ir, args[1])
-                elT = _array_eltype(ir, args[1])
-                valT = try widenconst(argextype(args[2], ir)) catch; Any end
-                all_int_idx = all(a -> _is_int64(ir, a), args[3:end])
-                if valT <: elT && all_int_idx
-                    return (:element_write, _val_to_term(args[1]), elT)
-                end
-            end
-            cname = mi.def isa Method ? string(mi.def.name) : "invoke"
-            return (:havoc, cname, Any)
-        end
-
-        # Rely on Compiler's own `IR_FLAG_EFFECT_FREE` and `stmt_effect_flags` instead of
-        # hand-maintained pure intrinsic/builtin lists (while still guarding raw foreign/atomic/setfield).
-        if !(h === :foreigncall || h === :invoke_modify || h === :cfunction) &&
-           callee !== Core.setfield! && callee !== Core._apply_iterate &&
-           callee !== Core.invoke && callee !== Core.invokelatest &&
-           callee !== Core.memoryrefswap! && callee !== Core.memoryrefmodify! &&
-           callee !== Core.memoryrefreplace! && callee !== Core.memoryrefsetonce!
-            if has_flag(ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
-                return (:pure, nothing, Any)
-            end
-            if callee isa Core.IntrinsicFunction || callee isa Core.Builtin
-                _, removable, _ = stmt_effect_flags(CC.fallback_lattice, stmt, ir.stmts.type[idx], ir)
-                removable && return (:pure, nothing, Any)
-                if callee === Base.Intrinsics.checked_sdiv_int || callee === Base.Intrinsics.checked_srem_int ||
-                   callee === Base.Intrinsics.checked_udiv_int || callee === Base.Intrinsics.checked_urem_int ||
-                   callee === Core.memorynew
-                    return (:pure, nothing, Any)
-                end
-            end
-        end
-
-        # Everything else (`setfield!`, `foreigncall`, `memoryrefswap!/modify!`,
-        # `atomic_pointer*`, `llvmcall`, `_apply_iterate`, `Core.invoke`, dynamic `:call`) -> HAVOC!
-        cname = callee === nothing ? string(h) : string(callee)
-        return (:havoc, cname, Any)
-    end
-
-    return (:havoc, "unknown stmt", Any)
-end
-
-function _stmt_line_info(ir::IRCode, idx::Int, fallback_file::Symbol, fallback_line::Int)
-    try
-        linetable = buildLineInfoNode(ir.debuginfo, nothing, idx)
-        if !isempty(linetable)
-            ln = linetable[end]
-            return (ln.file, Int(ln.line))
-        end
-    catch
-    end
-    return (fallback_file, fallback_line)
-end
-
-function _arg_names_for_method(m::Union{Method, Nothing})
-    d = Dict{Int, Symbol}()
-    m === nothing && return d
-    try
-        syms = Base.method_argnames(m)
-        for (i, s) in enumerate(syms)
-            s !== Symbol("#self#") && s !== :_ && (d[i] = s)
-        end
-    catch
-    end
-    return d
-end
-
-# Compute iterative Reverse Post-Order (RPO) over `cfg` using Compiler's `DFSTree`/`DFS!`,
-# plus an iterative fallback for unreachable / catch blocks (with virtual pred 0).
-function _compute_rpo(cfg::CFG)
-    nbb = length(cfg.blocks)
-    nbb == 0 && return Int[]
-    D = DFSTree(nbb)
-    DFS!(D, cfg.blocks, false)
-    visited = falses(nbb)
-    rpo = Int[]
-    sizehint!(rpo, nbb)
-    for k in length(D.from_post):-1:1
-        b = D.from_post[k]
-        if b >= 1 && b <= nbb && !visited[b]
-            visited[b] = true
-            push!(rpo, b)
-        end
-    end
-    extra_post = Int[]
-    work = Tuple{Int, Bool}[]
-    for seed in 1:nbb
-        visited[seed] && continue
-        empty!(extra_post)
-        push!(work, (seed, false))
-        while !isempty(work)
-            u, done = pop!(work)
-            if done
-                push!(extra_post, u)
-            elseif !visited[u]
-                visited[u] = true
-                push!(work, (u, true))
-                for v in cfg.blocks[u].succs
-                    if v >= 1 && v <= nbb && !visited[v]
-                        push!(work, (v, false))
-                    end
-                end
-            end
-        end
-        for k in length(extra_post):-1:1
-            push!(rpo, extra_post[k])
-        end
-    end
-    return rpo
-end
-
-# ============================================================================
-# 5. Sound Precondition & Postcondition Fact Analysis (Unified on `_analyze_ircode`)
-# ============================================================================
-
-function _ingest_own_requires!(st::FactState, meta, argtypes::Tuple;
-                               world::UInt=Base.get_world_counter())
-    cmod = _contracts_mod()
-    ingested = false
-    for cl in meta.requires
-        pf = cmod.predicate_function(meta, cl)
-        pf === nothing && continue
-        pres = _get_pred_summary(pf, argtypes, world, false, st.arg_names, cl.line, cl.expr_str)
-        (pres === nothing || pres.necessary === nothing) && continue
-        off = meta.has_self_param ? 1 : 0
-        arg_map = Dict{Int, AbstractTerm}(i => ArgTerm(i - off) for i in 2:max(length(argtypes) + 1, 16))
-        _export_state_facts!(st, pres.necessary, nothing, arg_map, cl.line, "@requires $(cl.expr_str)")
-        ingested = true
-    end
-    return ingested
-end
-
-function _is_exportable_term(t::AbstractTerm)
-    t isa ConstTerm && return true
-    t isa ArgTerm && return true
-    t isa RetTerm && return true
-    t isa EntryTerm && return _is_exportable_term(t.inner)
-    t isa LenTerm && return _is_exportable_term(t.arr)
-    t isa DimTerm && return _is_exportable_term(t.arr)
-    return false
-end
-
-function _constraint_is_exportable(cf)
-    k = cf[1]
-    if k === :and
-        return _constraint_is_exportable(cf[2]) && _constraint_is_exportable(cf[3])
-    elseif k === :not
-        return _constraint_is_exportable(cf[2])
-    elseif k === :le || k === :lt || k === :eq || k === :mightalias || k === :egal_arr ||
-           k === :checkbounds_arr || k === :checkbounds_scalar || k === :ult_bounds
-        return _is_exportable_term(cf[2]) && _is_exportable_term(cf[3])
-    elseif k === :le_off || k === :lt_off || k === :eq_off
-        return _is_exportable_term(cf[2]) && _is_exportable_term(cf[4])
-    end
-    return false
-end
-
-# Substitute `RetTerm` -> `ret_term`, `EntryTerm(inner)` -> `_subst_term(inner, nothing, arg_map, old_h_size, old_h_size)`,
-# and `ArgTerm(k)` -> `arg_map[k]`.
-function _subst_term(t::AbstractTerm, ret_term::Union{AbstractTerm, Nothing}, arg_map::Dict{Int, AbstractTerm},
-                     h_size::Int, old_h_size::Int=0)
-    if t isa ConstTerm
-        return t
-    elseif t isa RetTerm
-        return ret_term
-    elseif t isa EntryTerm
-        return _subst_term(t.inner, nothing, arg_map, old_h_size, old_h_size)
-    elseif t isa ArgTerm
-        return get(arg_map, t.id, nothing)
-    elseif t isa LenTerm
-        inner = _subst_term(t.arr, ret_term, arg_map, h_size, old_h_size)
-        return inner === nothing ? nothing : LenTerm(inner, h_size)
-    elseif t isa DimTerm
-        inner = _subst_term(t.arr, ret_term, arg_map, h_size, old_h_size)
-        return inner === nothing ? nothing : DimTerm(inner, t.dim, h_size)
-    end
-    return nothing
-end
-
-# Remap `@ensures` predicate terms: `Argument(2)` is `RetTerm()`, `Argument(k >= 3)` is `ArgTerm(k - 1)`.
-function _remap_ensures_term(t::AbstractTerm)
-    if t isa ArgTerm
-        return t.id == 2 ? RetTerm() : ArgTerm(t.id - 1)
-    elseif t isa EntryTerm
-        return EntryTerm(_remap_ensures_term(t.inner))
-    elseif t isa LenTerm
-        return LenTerm(_remap_ensures_term(t.arr), t.h_size)
-    elseif t isa DimTerm
-        return DimTerm(_remap_ensures_term(t.arr), t.dim, t.h_size)
-    end
-    return t
-end
-
-function _remap_ensures_constraint(cf)
-    k = cf[1]
-    if k === :and
-        return (:and, _remap_ensures_constraint(cf[2]), _remap_ensures_constraint(cf[3]))
-    elseif k === :not
-        return (:not, _remap_ensures_constraint(cf[2]))
-    elseif k === :le || k === :lt || k === :eq || k === :egal_arr || k === :ult_bounds
-        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]))
-    elseif k === :mightalias || k === :checkbounds_scalar
-        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]), cf[4])
-    elseif k === :checkbounds_arr
-        return (k, _remap_ensures_term(cf[2]), _remap_ensures_term(cf[3]), cf[4], cf[5], cf[6])
-    elseif k === :le_off || k === :lt_off || k === :eq_off
-        return (k, _remap_ensures_term(cf[2]), cf[3], _remap_ensures_term(cf[4]), cf[5])
-    end
-    return cf
-end
-
-function _remap_ensures_state(src::FactState)
-    dst = FactState(src.arg_names)
-    for (t, (lo, hi)) in src.intervals
-        _is_exportable_term(t) || continue
-        _tighten_interval!(dst, _remap_ensures_term(t), lo, hi)
-    end
-    for ((a, b), c) in src.diffs
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        _add_diff!(dst, _remap_ensures_term(a), _remap_ensures_term(b), c)
-    end
-    for (arr, eb) in src.elem_bounds
-        (_is_exportable_term(arr) && _is_exportable_term(eb.lo) && _is_exportable_term(eb.hi)) || continue
-        dst.elem_bounds[_remap_ensures_term(arr)] = ElemBound(
-            _remap_ensures_term(eb.lo), _remap_ensures_term(eb.hi),
-            0, 0, eb.elem_type, eb.established_line, eb.desc)
-    end
-    for (a, b) in src.non_aliasing
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        push!(dst.non_aliasing, (_remap_ensures_term(a), _remap_ensures_term(b)))
-    end
-    for (a, b) in src.not_egal
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        push!(dst.not_egal, (_remap_ensures_term(a), _remap_ensures_term(b)))
-    end
-    return dst
-end
-
-# Resolve a term in `st` to `(exportable_base, Int64_offset)` for constraint export.
-function _resolve_exportable_affine(st::FactState, t::AbstractTerm)
-    ct = _canon(st, t)
-    _is_exportable_term(ct) && return (ct, Int64(0))
-    if ct isa SSATerm && haskey(st.raw_affine, ct.id)
-        base, off = st.raw_affine[ct.id]
-        cb = _canon(st, base)
-        _is_exportable_term(cb) && return (cb, off)
-    end
-    lo, hi = _get_interval(st, ct)
-    lo == hi && return (ConstTerm(lo), Int64(0))
-    for ((a, b), off) in st.diffs
-        if a == ct && _is_exportable_term(b) && !(b isa ConstTerm) &&
-           off != typemin(Int64) && get(st.diffs, (b, ct), nothing) === -off
-            return (b, off)
-        end
-    end
-    return nothing
-end
-
-function _export_bool_constraint(st::FactState, be)
-    be === nothing && return nothing
-    k = be[1]
-    if k === :and
-        ea = _export_bool_constraint(st, be[2])
-        eb = _export_bool_constraint(st, be[3])
-        return (ea === nothing || eb === nothing) ? nothing : (:and, ea, eb)
-    elseif k === :not
-        ei = _export_bool_constraint(st, be[2])
-        return ei === nothing ? nothing : (:not, ei)
-    elseif k === :le || k === :lt || k === :eq
-        aa = _resolve_exportable_affine(st, be[2])
-        bb = _resolve_exportable_affine(st, be[3])
-        (aa === nothing || bb === nothing) && return nothing
-        if aa[2] == 0 && bb[2] == 0
-            return (k, aa[1], bb[1])
+    for (pa, _) in enc.arrays
+        pme = "(select $(enc.entry_heap.arr_mem) $(pa.expr))"
+        if is_fresh
+            guard = isempty(fresh_len_expr) ? "(and $reach (> (mem_len $(m.expr)) 0))" : "(and $reach (> $fresh_len_expr 0))"
+            assume!(enc, guard, "(and (not (= $(m.expr) $pme)) (not (= (mem_ptr $(m.expr)) (mem_ptr $pme))))")
         else
-            ok = k === :le ? :le_off : k === :lt ? :lt_off : :eq_off
-            return (ok, aa[1], aa[2], bb[1], bb[2])
+            _assert_mem_tbaa!(enc, reach, m.expr, m.eltype, pme, pa.eltype)
         end
-    elseif k === :ult_bounds || k === :egal_arr
-        ca, cb = _canon(st, be[2]), _canon(st, be[3])
-        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb) : nothing
-    elseif k === :mightalias || k === :checkbounds_scalar
-        ca, cb = _canon(st, be[2]), _canon(st, be[3])
-        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb, 0) : nothing
-    elseif k === :checkbounds_arr
-        ca, cb = _canon(st, be[2]), _canon(st, be[3])
-        return (_is_exportable_term(ca) && _is_exportable_term(cb)) ? (k, ca, cb, be[4], 0, 0) : nothing
+    end
+    push!(enc.memories, (m, label))
+    if !isempty(label) && !enc.is_predicate
+        push!(enc.model_vars, ("length($label)", "(mem_len $(m.expr))", 64))
+        push!(enc.model_vars, ("mem($label)", m.expr, 64))
     end
     return nothing
 end
 
-_is_const_bool(x, val::Bool) = x === val || (x isa Core.Const && x.val === val)
+function register_array!(enc::SMTEncoder, a::SymVal, label::String, reach::String, heap::HeapState)
+    _assert_arr_invariants!(enc, reach, heap, a)
+    me = "(select $(heap.arr_mem) $(a.expr))"
+    for (pa, _) in enc.arrays
+        if isconcretetype(a.eltype) && isconcretetype(pa.eltype) && a.eltype !== pa.eltype
+            assume!(enc, reach, "(not (= $(a.expr) $(pa.expr)))")
+        end
+        pme = "(select $(heap.arr_mem) $(pa.expr))"
+        _assert_mem_tbaa!(enc, reach, me, a.eltype, pme, pa.eltype)
+    end
+    for (pm, _) in enc.memories
+        _assert_mem_tbaa!(enc, reach, me, a.eltype, pm.expr, pm.eltype)
+    end
+    push!(enc.arrays, (a, label))
+    if !isempty(label) && !enc.is_predicate
+        push!(enc.model_vars, ("length($label)", "(select $(heap.arr_len) $(a.expr))", 64))
+        push!(enc.model_vars, ("mem($label)", "(select $(heap.arr_mem) $(a.expr))", 64))
+        push!(enc.model_vars, ("id($label)", a.expr, 0))
+    end
+    return nothing
+end
 
-# Summarize a predicate's normal inlined IR using the SAME `_analyze_ircode` abstract
-# interpreter: computes both `necessary` (sound join of all true-returning states) and
-# `sufficient` (exact conjunctive constraints when a unique loop-free true-return path exists).
-function _summarize_predicate_ircode(pir::IRCode, pred_argtypes::Tuple, line::Int, desc::String;
-                                     is_ensures::Bool=false, world::UInt=Base.get_world_counter())
-    res = _analyze_ircode(pir, nothing, pred_argtypes, :predicate, line;
-                          world=world, allow_own_requires=false)
-    stmt_states = res.stmt_states
-    in_edges = res.in_edges
-    dead_edges = res.dead_edges
-    has_loops = !isempty(_find_natural_loops(pir))
-
-    true_states = FactState[]
-    # Each entry: `(start_bb, return_constraint_or_nothing, return_cond_ok::Bool)`
-    true_branches = Tuple{Int, Any, Bool}[]
-
-    for bb_idx in 1:length(pir.cfg.blocks)
-        bb = pir.cfg.blocks[bb_idx]
-        ret_idx = bb.stmts.stop
-        stmt = pir.stmts.stmt[ret_idx]
-        (stmt isa ReturnNode && isdefined(stmt, :val) && haskey(stmt_states, ret_idx)) || continue
-        rval = stmt.val
-        _is_const_bool(rval, false) && continue
-        st_ret = stmt_states[ret_idx]
-
-        if _is_const_bool(rval, true)
-            push!(true_states, _copy_state(st_ret))
-            push!(true_branches, (bb_idx, nothing, true))
-        elseif rval isa SSAValue
-            rstmt = pir.stmts.stmt[rval.id]
-            if rstmt isa PhiNode && (rval.id in bb.stmts)
-                for k in 1:length(rstmt.edges)
-                    pred = Int(rstmt.edges[k])
-                    ((pred, bb_idx) in dead_edges || !haskey(in_edges, (pred, bb_idx))) && continue
-                    isassigned(rstmt.values, k) || continue
-                    pval = rstmt.values[k]
-                    _is_const_bool(pval, false) && continue
-                    est = _copy_state(in_edges[(pred, bb_idx)])
-                    if _is_const_bool(pval, true)
-                        push!(true_states, est)
-                        push!(true_branches, (pred, nothing, true))
-                    elseif pval isa SSAValue && haskey(est.bool_exprs, pval.id)
-                        be = est.bool_exprs[pval.id]
-                        exp = _export_bool_constraint(est, be)
-                        _apply_bool_fact!(est, be, true, line, desc)
-                        exp !== nothing && _apply_bool_fact!(est, exp, true, line, desc)
-                        push!(true_states, est)
-                        push!(true_branches, (pred, exp, exp !== nothing))
-                    else
-                        push!(true_states, est)
-                        push!(true_branches, (pred, nothing, false))
-                    end
+function _make_arg_names(ir::IRCode, m::Union{Method, Nothing})
+    nargs = length(ir.argtypes)
+    names = String["arg$i" for i in 1:nargs]
+    if m !== nothing
+        try
+            snames = Base.method_argnames(m)
+            for i in 1:min(nargs, length(snames))
+                nm = string(snames[i])
+                if !isempty(nm) && !startswith(nm, "#")
+                    names[i] = nm
                 end
-            elseif haskey(st_ret.bool_exprs, rval.id)
-                st2 = _copy_state(st_ret)
-                be = st2.bool_exprs[rval.id]
-                exp = _export_bool_constraint(st2, be)
-                _apply_bool_fact!(st2, be, true, line, desc)
-                exp !== nothing && _apply_bool_fact!(st2, exp, true, line, desc)
-                push!(true_states, st2)
-                push!(true_branches, (bb_idx, exp, exp !== nothing))
-            elseif haskey(st_ret.bool_phi_branches, rval.id)
-                t_list = FactState[bs for (b, bs) in st_ret.bool_phi_branches[rval.id] if b]
-                if !isempty(t_list)
-                    jt = _copy_state(t_list[1])
-                    for k in 2:length(t_list); jt = _join_states(jt, t_list[k]); end
-                    push!(true_states, jt)
-                    push!(true_branches, (bb_idx, nothing, false))
+            end
+        catch
+        end
+    end
+    return names
+end
+
+function _make_sym_for_type!(enc::SMTEncoder, @nospecialize(T), label::String, heap::HeapState)
+    WT = widenconst(T)
+    if WT === Bool
+        nm = fresh_bool!(enc, label)
+        !enc.is_predicate && push!(enc.model_vars, (label, nm, 0))
+        return sym_bool(nm)
+    end
+    bits = _int_bits(WT)
+    if bits > 0
+        nm = fresh_int!(enc, label, bits)
+        !enc.is_predicate && push!(enc.model_vars, (label, nm, bits))
+        return sym_int(nm, bits)
+    end
+    if WT isa DataType && WT <: Array
+        nm = fresh_obj_id!(enc, label)
+        elT = _array_eltype(WT)
+        nd = try ndims(WT) catch; 1 end
+        a = sym_arr(nm, elT, nd)
+        register_array!(enc, a, label, "true", heap)
+        return a
+    end
+    if WT isa DataType && WT <: GenericMemory
+        nm = fresh_obj_id!(enc, label)
+        elT = _array_eltype(WT)
+        m = sym_mem(nm, elT)
+        register_memory!(enc, m, label, "true")
+        return m
+    end
+    if WT isa DataType && WT <: Tuple && !WT.isva && isconcretetype(WT) && length(WT.parameters) <= 8
+        flds = SymVal[_make_sym_for_type!(enc, WT.parameters[k], "$(label)_$k", heap) for k in 1:length(WT.parameters)]
+        return sym_tuple(flds)
+    end
+    if WT isa DataType && isconcretetype(WT) && !ismutabletype(WT) && fieldcount(WT) > 0 && fieldcount(WT) <= 8
+        fnames = Symbol[fieldname(WT, k) for k in 1:fieldcount(WT)]
+        flds = SymVal[_make_sym_for_type!(enc, fieldtype(WT, k), "$(label)_$(fnames[k])", heap) for k in 1:fieldcount(WT)]
+        return sym_struct(flds, fnames)
+    end
+    return sym_unknown()
+end
+
+function _resolve_val(enc::SMTEncoder, val, heap::HeapState)
+    if val isa SSAValue
+        id = val.id
+        if 1 <= id <= length(enc.ssa_vals)
+            sv = enc.ssa_vals[id]
+            sv.kind !== :unknown && return sv
+        end
+        return sym_unknown()
+    elseif val isa Argument
+        n = val.n
+        1 <= n <= length(enc.arg_vals) && return enc.arg_vals[n]
+        return sym_unknown()
+    elseif val isa Bool
+        return sym_bool(val ? "true" : "false")
+    elseif val isa Integer
+        bits = _int_bits(typeof(val))
+        if bits > 0
+            cv = _canonical_signed(val, bits)
+            return sym_int(int_lit(val, bits), bits, cv)
+        end
+        return sym_unknown()
+    elseif val isa QuoteNode
+        return _resolve_val(enc, val.value, heap)
+    elseif val isa PiNode
+        return _resolve_val(enc, val.val, heap)
+    elseif val isa GlobalRef
+        if isdefined(val.mod, val.name)
+            v = getfield(val.mod, val.name)
+            if v isa Bool || v isa Integer
+                return _resolve_val(enc, v, heap)
+            end
+        end
+    end
+    return sym_unknown()
+end
+
+function _is_unchecked_bc_ssa(enc::SMTEncoder, val)
+    val isa SSAValue || return false
+    st = enc.ir.stmts.stmt[val.id]
+    return Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false && !haskey(enc.bc_sites, val.id)
+end
+
+function _is_known_pure_builtin(@nospecialize(callee))
+    return callee === Core.getfield || callee === Core.tuple || callee === Core.ifelse ||
+           callee === Core.:(===) || callee === Core.memoryrefnew ||
+           callee === Core.memoryrefoffset || callee === Core.memoryrefget ||
+           callee === Core.Intrinsics.bitcast || callee === Core.Intrinsics.not_int ||
+           callee === Core.Intrinsics.neg_int || callee === Core.Intrinsics.sext_int ||
+           callee === Core.Intrinsics.zext_int || callee === Core.Intrinsics.trunc_int ||
+           callee === Core.Intrinsics.add_int || callee === Core.Intrinsics.sub_int ||
+           callee === Core.Intrinsics.mul_int || callee === Core.Intrinsics.slt_int ||
+           callee === Core.Intrinsics.sle_int || callee === Core.Intrinsics.ult_int ||
+           callee === Core.Intrinsics.ule_int || callee === Core.Intrinsics.and_int ||
+           callee === Core.Intrinsics.or_int || callee === Core.Intrinsics.xor_int ||
+           callee === Core.Intrinsics.sdiv_int || callee === Core.Intrinsics.srem_int ||
+           callee === Core.Intrinsics.udiv_int || callee === Core.Intrinsics.urem_int ||
+           callee === Core.Intrinsics.lshr_int || callee === Core.Intrinsics.ashr_int ||
+           callee === Core.Intrinsics.shl_int || callee === Core.Intrinsics.checked_sdiv_int ||
+           callee === Core.Intrinsics.checked_srem_int || callee === Core.Intrinsics.checked_sadd_int ||
+           callee === Core.Intrinsics.checked_ssub_int || callee === Core.Intrinsics.checked_smul_int ||
+           callee === Core.Intrinsics.checked_uadd_int || callee === Core.Intrinsics.checked_usub_int ||
+           callee === Core.Intrinsics.checked_umul_int ||
+           callee === Core.isa || callee === Core.typeof || callee === Core.isdefined ||
+           callee === Core.nfields || callee === Core.fieldtype || callee === Core.sizeof ||
+           callee === Core.apply_type || callee === Core.svec ||
+           callee === Core.Intrinsics.add_float || callee === Core.Intrinsics.sub_float ||
+           callee === Core.Intrinsics.mul_float || callee === Core.Intrinsics.div_float ||
+           callee === Core.Intrinsics.neg_float || callee === Core.Intrinsics.abs_float ||
+           callee === Core.Intrinsics.lt_float || callee === Core.Intrinsics.le_float ||
+           callee === Core.Intrinsics.eq_float || callee === Core.Intrinsics.ne_float ||
+           callee === Core.Intrinsics.sitofp || callee === Core.Intrinsics.uitofp ||
+           callee === Core.Intrinsics.fptosi || callee === Core.Intrinsics.fptoui ||
+           callee === Core.Intrinsics.fpext || callee === Core.Intrinsics.fptrunc ||
+           callee === Core.Intrinsics.sqrt_llvm || callee === Core.Intrinsics.fma_float ||
+           callee === Core.Intrinsics.muladd_float || callee === Core.Intrinsics.copysign_float ||
+           callee === Core.Intrinsics.flipsign_int || callee === Core.Intrinsics.ctlz_int ||
+           callee === Core.Intrinsics.cttz_int || callee === Core.Intrinsics.ctpop_int ||
+           callee === Core.Intrinsics.bswap_int ||
+           callee === Core.Intrinsics.pointerref || callee === Core.Intrinsics.cglobal
+end
+
+function _havoc_all_heap!(enc::SMTEncoder, idx::Int, reach::String)
+    nam = fresh_arr_int!(enc, "ham$idx")
+    nao = fresh_arr_int!(enc, "hao$idx")
+    nal = fresh_arr_int!(enc, "hal$idx")
+    nad = fresh_arr_arr_int!(enc, "had$idx")
+    nd  = fresh_arr_arr_int!(enc, "hdata$idx")
+    h = HeapState(nam, nao, nal, nad, nd)
+    for (a, _) in enc.arrays
+        _assert_arr_invariants!(enc, reach, h, a)
+        # Re-establish TBAA between distinct concrete eltypes on the new heap
+        me = "(select $nam $(a.expr))"
+        for (pa, _) in enc.arrays
+            pa.expr == a.expr && continue
+            _assert_mem_tbaa!(enc, reach, me, a.eltype, "(select $nam $(pa.expr))", pa.eltype)
+        end
+        for (pm, _) in enc.memories
+            _assert_mem_tbaa!(enc, reach, me, a.eltype, pm.expr, pm.eltype)
+        end
+    end
+    enc.unknown_mutation = true
+    enc.unknown_mutation_cond = "(or $(enc.unknown_mutation_cond) $reach)"
+    return h
+end
+
+function _encode_builtin_or_intrinsic(enc::SMTEncoder, @nospecialize(callee), raw_args,
+                                      svs::Vector{SymVal}, idx::Int, heap::HeapState,
+                                      reach::String, allow_mutate::Bool)
+    new_heap = heap
+    throw_cond = "false"
+    res_t = try widenconst(enc.ir.stmts.type[idx]) catch; Any end
+
+    # Core.getfield (2-arg or 3-arg)
+    if callee === Core.getfield && length(raw_args) >= 2
+        obj = svs[1]
+        fld = raw_args[2]
+        fld = fld isa QuoteNode ? fld.value : fld
+        if obj.kind === :arr
+            if fld === :size
+                nd = obj.ndims
+                if nd == 1
+                    return sym_tuple(SymVal[sym_int("(select $(heap.arr_len) $(obj.expr))", 64)]), new_heap, throw_cond
+                elseif nd >= 2
+                    flds = SymVal[sym_int("(select (select $(heap.arr_dim) $(obj.expr)) $d)", 64) for d in 1:nd]
+                    return sym_tuple(flds), new_heap, throw_cond
                 end
+            elseif fld === :ref
+                return sym_memref("(select $(heap.arr_mem) $(obj.expr))",
+                                  "(select $(heap.arr_off) $(obj.expr))", obj.eltype), new_heap, throw_cond
+            end
+        elseif obj.kind === :mem
+            if fld === :length
+                return sym_int("(mem_len $(obj.expr))", 64), new_heap, throw_cond
+            elseif fld === :ptr
+                return sym_int("(mem_ptr $(obj.expr))", 64), new_heap, throw_cond
+            end
+        elseif obj.kind === :memref
+            if fld === :mem && !isempty(obj.ref_mem)
+                return sym_mem(obj.ref_mem, obj.eltype), new_heap, throw_cond
+            end
+            # `ptr_or_offset` is a raw byte/pointer offset (NOT the 1-based element offset!) -> fresh unconstrained
+            return _fresh_for_stmt!(enc, res_t, "mrf$idx"), new_heap, throw_cond
+        elseif obj.kind === :tuple && fld isa Integer && obj.fields !== nothing
+            1 <= fld <= length(obj.fields) && return obj.fields[fld], new_heap, throw_cond
+        elseif obj.kind === :struct && obj.fields !== nothing && obj.fnames !== nothing
+            if fld isa Integer && 1 <= fld <= length(obj.fields)
+                return obj.fields[fld], new_heap, throw_cond
+            elseif fld isa Symbol
+                fi = findfirst(==(fld), obj.fnames)
+                fi !== nothing && return obj.fields[fi], new_heap, throw_cond
+            end
+        end
+        return _fresh_for_stmt!(enc, res_t, "gf$idx"), new_heap, throw_cond
+    end
+
+    # Core.setfield!
+    if callee === Core.setfield! && length(raw_args) >= 3 && allow_mutate
+        obj = svs[1]
+        fld = raw_args[2]
+        fld = fld isa QuoteNode ? fld.value : fld
+        val = svs[3]
+        if obj.kind === :arr && fld === :size
+            nl = fresh_arr_int!(enc, "len$idx")
+            ndm = fresh_arr_arr_int!(enc, "dim$idx")
+            if val.kind === :tuple && val.fields !== nothing && !isempty(val.fields) && all(f -> f.kind === :int && f.bits == 64, val.fields)
+                k = length(val.fields)
+                new_len = k == 1 ? val.fields[1].expr :
+                          k == 2 ? "(wrap64 (* $(val.fields[1].expr) $(val.fields[2].expr)))" :
+                                   fresh_int!(enc, "setlen$idx", 64)
+                z3_send!(enc.z3, "(assert (= $nl (store $(heap.arr_len) $(obj.expr) $new_len)))")
+                cur_d = "(select $(heap.arr_dim) $(obj.expr))"
+                for d in 1:k
+                    cur_d = "(store $cur_d $d $(val.fields[d].expr))"
+                end
+                z3_send!(enc.z3, "(assert (= $ndm (store $(heap.arr_dim) $(obj.expr) $cur_d)))")
             else
-                push!(true_states, _copy_state(st_ret))
-                push!(true_branches, (bb_idx, nothing, false))
+                fl = fresh_int!(enc, "setlen$idx", 64)
+                z3_send!(enc.z3, "(assert (= $nl (store $(heap.arr_len) $(obj.expr) $fl)))")
             end
+            push!(enc.resized_arrs, (obj.expr, reach))
+            new_heap = HeapState(heap.arr_mem, heap.arr_off, nl, ndm, heap.data)
+            return val, new_heap, throw_cond
+        elseif obj.kind === :arr && fld === :ref && val.kind === :memref && !isempty(val.ref_mem)
+            nam = fresh_arr_int!(enc, "am$idx")
+            nao = fresh_arr_int!(enc, "ao$idx")
+            z3_send!(enc.z3, "(assert (= $nam (store $(heap.arr_mem) $(obj.expr) $(val.ref_mem))))")
+            z3_send!(enc.z3, "(assert (= $nao (store $(heap.arr_off) $(obj.expr) $(val.ref_off))))")
+            push!(enc.resized_arrs, (obj.expr, reach))
+            new_heap = HeapState(nam, nao, heap.arr_len, heap.arr_dim, heap.data)
+            return val, new_heap, throw_cond
         else
-            push!(true_states, _copy_state(st_ret))
-            push!(true_branches, (bb_idx, nothing, false))
+            new_heap = _havoc_all_heap!(enc, idx, reach)
+            return val, new_heap, throw_cond
         end
     end
 
-    joined = if isempty(true_states)
-        nothing
-    else
-        j = _copy_state(true_states[1])
-        for k in 2:length(true_states); j = _join_states(j, true_states[k]); end
-        is_ensures ? _remap_ensures_state(j) : j
+    # Core.tuple
+    if callee === Core.tuple
+        return sym_tuple(svs), new_heap, throw_cond
     end
 
-    # SOUNDNESS: If the predicate invokes a contracted callee that may throw, its `@ensures`
-    # may have been ingested into `necessary` without callers proving the throw cannot happen!
-    has_throwing_contract_call = false
-    for i in 1:length(pir.stmts)
-        st_p = pir.stmts.stmt[i]
-        if Meta.isexpr(st_p, :invoke) && !isempty(st_p.args) && st_p.args[1] isa Core.CodeInstance
-            ci_p = st_p.args[1]::Core.CodeInstance
-            mi_p = get_ci_mi(ci_p)
-            if mi_p.def isa Method && _contract_of(mi_p.def::Method; world=world) !== nothing
-                if decode_effects(ci_p.ipo_purity_bits).nothrow !== ALWAYS_TRUE
-                    has_throwing_contract_call = true
-                    break
+    # Core.memorynew(Memory{T}, n)
+    if callee === Core.memorynew && length(raw_args) >= 2
+        n_sv = svs[2]
+        nm = fresh_obj_id!(enc, "mem$idx")
+        elT = _array_eltype(res_t)
+        m = sym_mem(nm, elT)
+        if n_sv.kind === :int && n_sv.bits == 64
+            throw_cond = "(< $(n_sv.expr) 0)"
+            post_reach = "(and $reach (not $throw_cond))"
+            assume!(enc, post_reach, "(= (mem_len $nm) $(n_sv.expr))")
+            register_memory!(enc, m, "", post_reach; is_fresh=true, fresh_len_expr=n_sv.expr)
+        else
+            register_memory!(enc, m, "", reach; is_fresh=true)
+        end
+        return m, new_heap, throw_cond
+    end
+
+    # Core.memoryrefnew
+    if callee === Core.memoryrefnew && length(raw_args) >= 1
+        base = svs[1]
+        if length(raw_args) == 1 && base.kind === :mem
+            return sym_memref(base.expr, "1", base.eltype), new_heap, throw_cond
+        elseif length(raw_args) >= 2
+            idx_sv = svs[2]
+            mem_e = base.kind === :memref ? base.ref_mem : (base.kind === :mem ? base.expr : "")
+            base_off = base.kind === :memref ? base.ref_off : "1"
+            if !isempty(mem_e) && idx_sv.kind === :int && idx_sv.bits == 64
+                abs_off = base_off == "1" ? idx_sv.expr :
+                          "(+ $base_off (- $(idx_sv.expr) 1))"
+                if length(raw_args) >= 3
+                    if raw_args[3] === true
+                        # `memoryrefnew(ref, i, true)` checks against backing Memory capacity (`mem_len`), NOT `Array` length!
+                        throw_cond = "(not (< (u64 (wrap64 (- $abs_off 1))) (u64 (mem_len $mem_e))))"
+                    elseif !enc.is_predicate && _is_unchecked_bc_ssa(enc, raw_args[3])
+                        push!(enc.direct_memref_checks, ((raw_args[3]::SSAValue).id, reach, mem_e, abs_off))
+                    end
+                end
+                return sym_memref(mem_e, abs_off, base.eltype), new_heap, throw_cond
+            end
+        end
+        return sym_unknown(), new_heap, throw_cond
+    end
+
+    # Core.memoryrefoffset
+    if callee === Core.memoryrefoffset && length(raw_args) >= 1
+        ref = svs[1]
+        if ref.kind === :memref && !isempty(ref.ref_off)
+            return sym_int(ref.ref_off, 64), new_heap, throw_cond
+        end
+        return _fresh_for_stmt!(enc, res_t, "mroff$idx"), new_heap, throw_cond
+    end
+
+    # Core.memoryrefget
+    if callee === Core.memoryrefget && length(raw_args) >= 1
+        ref = svs[1]
+        if length(raw_args) >= 3 && !enc.is_predicate && _is_unchecked_bc_ssa(enc, raw_args[3]) &&
+           ref.kind === :memref && !isempty(ref.ref_mem)
+            push!(enc.direct_memref_checks, ((raw_args[3]::SSAValue).id, reach, ref.ref_mem, ref.ref_off))
+        end
+        bits = _int_bits(res_t)
+        if ref.kind === :memref && !isempty(ref.ref_mem) && bits == 64
+            # Constrain read element to `[-2^63, 2^63-1]` via fresh alias so `u64(rv)` is exact!
+            rv = fresh_int!(enc, "mrget$idx", 64)
+            assume!(enc, reach, "(= $rv (select (select $(heap.data) $(ref.ref_mem)) $(ref.ref_off)))")
+            return sym_int(rv, 64), new_heap, throw_cond
+        end
+        return _fresh_for_stmt!(enc, res_t, "mrget$idx"), new_heap, throw_cond
+    end
+
+    # Core.memoryrefset!
+    if callee === Core.memoryrefset! && length(raw_args) >= 2 && allow_mutate
+        ref = svs[1]
+        val = svs[2]
+        if length(raw_args) >= 4 && !enc.is_predicate && _is_unchecked_bc_ssa(enc, raw_args[4]) &&
+           ref.kind === :memref && !isempty(ref.ref_mem)
+            push!(enc.direct_memref_checks, ((raw_args[4]::SSAValue).id, reach, ref.ref_mem, ref.ref_off))
+        end
+        if ref.kind === :memref && !isempty(ref.ref_mem)
+            nd = fresh_arr_arr_int!(enc, "data_set$idx")
+            wval = (val.kind === :int && val.bits == 64) ? val.expr : fresh_int!(enc, "wrval$idx", 64)
+            z3_send!(enc.z3, "(assert (= $nd (store $(heap.data) $(ref.ref_mem) (store (select $(heap.data) $(ref.ref_mem)) $(ref.ref_off) $wval))))")
+            push!(enc.written_mems, (ref.ref_mem, reach, heap.arr_mem))
+            new_heap = HeapState(heap.arr_mem, heap.arr_off, heap.arr_len, heap.arr_dim, nd)
+            return val, new_heap, throw_cond
+        else
+            new_heap = _havoc_all_heap!(enc, idx, reach)
+            return val, new_heap, throw_cond
+        end
+    end
+
+    # Core.memoryrefunset!
+    if callee === Core.memoryrefunset! && length(raw_args) >= 1 && allow_mutate
+        ref = svs[1]
+        if length(raw_args) >= 3 && !enc.is_predicate && _is_unchecked_bc_ssa(enc, raw_args[3]) &&
+           ref.kind === :memref && !isempty(ref.ref_mem)
+            push!(enc.direct_memref_checks, ((raw_args[3]::SSAValue).id, reach, ref.ref_mem, ref.ref_off))
+        end
+        if ref.kind === :memref && !isempty(ref.ref_mem)
+            nd = fresh_arr_arr_int!(enc, "data_unset$idx")
+            fv = fresh_int!(enc, "unsetval$idx", 64)
+            z3_send!(enc.z3, "(assert (= $nd (store $(heap.data) $(ref.ref_mem) (store (select $(heap.data) $(ref.ref_mem)) $(ref.ref_off) $fv))))")
+            push!(enc.written_mems, (ref.ref_mem, reach, heap.arr_mem))
+            new_heap = HeapState(heap.arr_mem, heap.arr_off, heap.arr_len, heap.arr_dim, nd)
+        else
+            new_heap = _havoc_all_heap!(enc, idx, reach)
+        end
+        return sym_unknown(), new_heap, throw_cond
+    end
+
+    # Core.ifelse
+    if callee === Core.ifelse && length(raw_args) == 3
+        c, a, b = svs[1], svs[2], svs[3]
+        if c.kind === :bool
+            if a.kind === :int && b.kind === :int && a.bits == b.bits
+                return sym_int("(ite $(c.expr) $(a.expr) $(b.expr))", a.bits), new_heap, throw_cond
+            elseif a.kind === :bool && b.kind === :bool
+                return sym_bool("(ite $(c.expr) $(a.expr) $(b.expr))"), new_heap, throw_cond
+            elseif a.kind === :arr && b.kind === :arr
+                nd = a.ndims == b.ndims ? a.ndims : 0
+                return sym_arr("(ite $(c.expr) $(a.expr) $(b.expr))", a.eltype === b.eltype ? a.eltype : Any, nd), new_heap, throw_cond
+            elseif a.kind === :mem && b.kind === :mem
+                return sym_mem("(ite $(c.expr) $(a.expr) $(b.expr))", a.eltype === b.eltype ? a.eltype : Any), new_heap, throw_cond
+            end
+        end
+        return _fresh_for_stmt!(enc, res_t, "ite$idx"), new_heap, throw_cond
+    end
+
+    # Core.:(===)
+    if callee === Core.:(===) && length(raw_args) == 2
+        a, b = svs[1], svs[2]
+        if a.kind === :int && b.kind === :int && a.bits == b.bits
+            return sym_bool("(= $(a.expr) $(b.expr))"), new_heap, throw_cond
+        elseif a.kind === :bool && b.kind === :bool
+            return sym_bool("(= $(a.expr) $(b.expr))"), new_heap, throw_cond
+        elseif (a.kind === :arr && b.kind === :arr) || (a.kind === :mem && b.kind === :mem)
+            return sym_bool("(= $(a.expr) $(b.expr))"), new_heap, throw_cond
+        end
+        return sym_bool(fresh_bool!(enc, "eq$idx")), new_heap, throw_cond
+    end
+
+    # Core.Intrinsics.bitcast
+    if callee === Core.Intrinsics.bitcast && length(raw_args) == 2
+        x = svs[2]
+        dst_bits = _int_bits(res_t)
+        if x.kind === :int && dst_bits > 0 && x.bits == dst_bits
+            return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+        end
+        return _fresh_for_stmt!(enc, res_t, "bc$idx"), new_heap, throw_cond
+    end
+
+    # Unary integer/boolean intrinsics
+    if callee === Core.Intrinsics.not_int && length(raw_args) == 1
+        x = svs[1]
+        x.kind === :bool && return sym_bool("(not $(x.expr))"), new_heap, throw_cond
+        x.kind === :int && return sym_int("(- (- 1) $(x.expr))", x.bits), new_heap, throw_cond
+    elseif callee === Core.Intrinsics.neg_int && length(raw_args) == 1
+        x = svs[1]
+        x.kind === :int && return sym_int("($(_wrap_fn(x.bits)) (- $(x.expr)))", x.bits), new_heap, throw_cond
+    elseif (callee === Core.Intrinsics.sext_int || callee === Core.Intrinsics.zext_int || callee === Core.Intrinsics.trunc_int) && length(raw_args) == 2
+        x = svs[2]
+        dst_bits = _int_bits(res_t)
+        if x.kind === :int && dst_bits > 0
+            if callee === Core.Intrinsics.sext_int && dst_bits >= x.bits
+                return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+            elseif callee === Core.Intrinsics.zext_int && dst_bits > x.bits
+                return sym_int("($(_u_fn(x.bits)) $(x.expr))", dst_bits), new_heap, throw_cond
+            elseif callee === Core.Intrinsics.trunc_int && dst_bits < x.bits
+                return sym_int("($(_wrap_fn(dst_bits)) $(x.expr))", dst_bits), new_heap, throw_cond
+            elseif dst_bits == x.bits
+                return sym_int(x.expr, dst_bits, x.const_val), new_heap, throw_cond
+            end
+        end
+    elseif length(raw_args) == 2
+        a, b = svs[1], svs[2]
+        if a.kind === :bool && b.kind === :bool
+            callee === Core.Intrinsics.and_int && return sym_bool("(and $(a.expr) $(b.expr))"), new_heap, throw_cond
+            callee === Core.Intrinsics.or_int  && return sym_bool("(or $(a.expr) $(b.expr))"), new_heap, throw_cond
+            callee === Core.Intrinsics.xor_int && return sym_bool("(xor $(a.expr) $(b.expr))"), new_heap, throw_cond
+        elseif a.kind === :int && b.kind === :int
+            if callee === Core.Intrinsics.lshr_int || callee === Core.Intrinsics.ashr_int || callee === Core.Intrinsics.shl_int
+                bits = a.bits
+                wf = _wrap_fn(bits)
+                uf = _u_fn(bits)
+                if b.const_val !== nothing && 0 <= b.const_val < bits
+                    k = Int(b.const_val)
+                    k == 0 && return a, new_heap, throw_cond
+                    pow2 = string(Int128(1) << k)
+                    if callee === Core.Intrinsics.lshr_int
+                        return sym_int("(div ($uf $(a.expr)) $pow2)", bits), new_heap, throw_cond
+                    elseif callee === Core.Intrinsics.ashr_int
+                        return sym_int("(div $(a.expr) $pow2)", bits), new_heap, throw_cond
+                    else
+                        return sym_int("($wf (* $(a.expr) $pow2))", bits), new_heap, throw_cond
+                    end
+                else
+                    # Separate uninterpreted `bvlshr_u_<width>` per bit width (fixes cross-width lshr unsoundness!)
+                    fn = callee === Core.Intrinsics.lshr_int ? _lshr_u_fn(bits) :
+                         callee === Core.Intrinsics.ashr_int ? "bvashr_u" : "bvshl_u"
+                    return sym_int("($wf ($fn $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                end
+            end
+            if a.bits == b.bits
+                bits = a.bits
+                wf = _wrap_fn(bits)
+                uf = _u_fn(bits)
+                lo_b, hi_b = _signed_bounds(bits)
+                callee === Core.Intrinsics.add_int && return sym_int("($wf (+ $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.sub_int && return sym_int("($wf (- $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.mul_int && return sym_int("($wf (* $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.slt_int && return sym_bool("(< $(a.expr) $(b.expr))"), new_heap, throw_cond
+                callee === Core.Intrinsics.sle_int && return sym_bool("(<= $(a.expr) $(b.expr))"), new_heap, throw_cond
+                callee === Core.Intrinsics.ult_int && return sym_bool("(< ($uf $(a.expr)) ($uf $(b.expr)))"), new_heap, throw_cond
+                callee === Core.Intrinsics.ule_int && return sym_bool("(<= ($uf $(a.expr)) ($uf $(b.expr)))"), new_heap, throw_cond
+                callee === Core.Intrinsics.sdiv_int && return sym_int("($wf (sdiv_t $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.srem_int && return sym_int("(- $(a.expr) (* $(b.expr) (sdiv_t $(a.expr) $(b.expr))))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.udiv_int && return sym_int("($wf (div ($uf $(a.expr)) ($uf $(b.expr))))", bits), new_heap, throw_cond
+                callee === Core.Intrinsics.urem_int && return sym_int("($wf (mod ($uf $(a.expr)) ($uf $(b.expr))))", bits), new_heap, throw_cond
+                if callee === Core.Intrinsics.and_int
+                    if b.const_val !== nothing && b.const_val > 0 && (b.const_val & (b.const_val + 1)) == 0
+                        return sym_int("(mod ($uf $(a.expr)) $(b.const_val + 1))", bits), new_heap, throw_cond
+                    end
+                    return sym_int("($wf (bvand_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.or_int
+                    return sym_int("($wf (bvor_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.xor_int
+                    return sym_int("($wf (bvxor_u $(a.expr) $(b.expr)))", bits), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_sdiv_int
+                    throw_cond = "(or (= $(b.expr) 0) (and (= $(a.expr) $lo_b) (= $(b.expr) (- 1))))"
+                    return sym_int("(sdiv_t $(a.expr) $(b.expr))", bits), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_srem_int
+                    throw_cond = "(= $(b.expr) 0)"
+                    return sym_int("(- $(a.expr) (* $(b.expr) (sdiv_t $(a.expr) $(b.expr))))", bits), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_sadd_int
+                    raw = "(+ $(a.expr) $(b.expr))"
+                    ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_ssub_int
+                    raw = "(- $(a.expr) $(b.expr))"
+                    ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_smul_int
+                    raw = "(* $(a.expr) $(b.expr))"
+                    ovf = "(or (< $raw $lo_b) (> $raw $hi_b))"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_uadd_int
+                    maxu = string((Int128(1) << bits) - 1)
+                    raw = "(+ ($uf $(a.expr)) ($uf $(b.expr)))"
+                    ovf = "(> $raw $maxu)"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_usub_int
+                    raw = "(- ($uf $(a.expr)) ($uf $(b.expr)))"
+                    ovf = "(< $raw 0)"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
+                elseif callee === Core.Intrinsics.checked_umul_int
+                    maxu = string((Int128(1) << bits) - 1)
+                    raw = "(* ($uf $(a.expr)) ($uf $(b.expr)))"
+                    ovf = "(> $raw $maxu)"
+                    return sym_tuple(SymVal[sym_int("($wf $raw)", bits), sym_bool(ovf)]), new_heap, throw_cond
                 end
             end
         end
     end
 
-    sufficient = nothing
-    if !has_throwing_contract_call && !has_loops && length(true_branches) == 1 && true_branches[1][3]
-        start_bb, ret_exp, _ = true_branches[1]
-        conjuncts = Any[]
-        ret_exp !== nothing && push!(conjuncts, ret_exp)
-        ok = true
-        cur = start_bb
-        visited = Set{Int}()
-        while cur != 1
-            if cur in visited
-                ok = false; break
-            end
-            push!(visited, cur)
-            preds = Int[]
-            for p in pir.cfg.blocks[cur].preds
-                (p != 0 && haskey(in_edges, (p, cur)) && !((p, cur) in dead_edges)) && push!(preds, p)
-            end
-            if length(preds) != 1
-                ok = false; break
-            end
-            p = preds[1]
-            pterm_idx = pir.cfg.blocks[p].stmts.stop
-            pterm = pir.stmts.stmt[pterm_idx]
-            if pterm isa GotoIfNot
-                if pterm.dest == cur && p + 1 == cur
-                    ok = false; break
-                end
-                truth = (pterm.dest != cur)
-                pst = get(stmt_states, pterm_idx, nothing)
-                be = (pst !== nothing && pterm.cond isa SSAValue) ? get(pst.bool_exprs, pterm.cond.id, nothing) : nothing
-                exp = be === nothing ? nothing : _export_bool_constraint(pst, truth ? be : (:not, be))
-                if exp === nothing
-                    ok = false; break
-                end
-                push!(conjuncts, exp)
-            end
-            cur = p
-        end
-        if ok && !isempty(conjuncts)
-            reverse!(conjuncts)
-            if is_ensures
-                conjuncts = Any[_remap_ensures_constraint(c) for c in conjuncts]
-            end
-            all(_constraint_is_exportable, conjuncts) && (sufficient = conjuncts)
-        end
+    # Default-to-havoc for any unmodeled builtin/intrinsic NOT allow-listed as pure and NOT IR_FLAG_EFFECT_FREE!
+    # Covers `invokelatest`, `_apply_iterate`, `invoke_in_world`, `pointerset`, `memoryrefswap!`, `swapfield!`, etc.
+    if allow_mutate && !_is_known_pure_builtin(callee) && !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+        new_heap = _havoc_all_heap!(enc, idx, reach)
     end
-    return (necessary=joined, sufficient=sufficient)
+    if callee isa Core.IntrinsicFunction || !_is_known_pure_builtin(callee)
+        enc.has_unmodeled = true
+        push!(enc.unmodeled_reasons, string("unmodeled op ", callee))
+    end
+    return _fresh_for_stmt!(enc, res_t, "op$idx"), new_heap, throw_cond
 end
 
-function _export_state_facts!(dst::FactState, src::FactState, ret_term::Union{AbstractTerm, Nothing},
-                              arg_map::Dict{Int, AbstractTerm}, line::Int, desc::String;
-                              old_h_size::Int=0)
-    for (t, (lo, hi)) in src.intervals
-        _is_exportable_term(t) || continue
-        st_t = _subst_term(t, ret_term, arg_map, dst.h_size, old_h_size)
-        st_t !== nothing && _tighten_interval!(dst, st_t, lo, hi)
+function _fresh_for_stmt!(enc::SMTEncoder, @nospecialize(T), base::String)
+    WT = widenconst(T)
+    if WT === Bool
+        return sym_bool(fresh_bool!(enc, base))
     end
-    for ((a, b), c) in src.diffs
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
-        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
-        (sa !== nothing && sb !== nothing) && _add_diff!(dst, sa, sb, c)
+    bits = _int_bits(WT)
+    if bits > 0
+        return sym_int(fresh_int!(enc, base, bits), bits)
     end
-    for (arr, eb) in src.elem_bounds
-        (_is_exportable_term(arr) && _is_exportable_term(eb.lo) && _is_exportable_term(eb.hi)) || continue
-        sarr = _subst_term(arr, ret_term, arg_map, dst.h_size, old_h_size)
-        slo  = _subst_term(eb.lo, ret_term, arg_map, dst.h_size, old_h_size)
-        shi  = _subst_term(eb.hi, ret_term, arg_map, dst.h_size, old_h_size)
-        if sarr !== nothing && slo !== nothing && shi !== nothing
-            dst.elem_bounds[_canon(dst, sarr)] = ElemBound(
-                slo, shi, dst.h_size, _data_ver(dst, eb.elem_type),
-                eb.elem_type, line, desc)
-            dst.established_notes[_canon(dst, sarr)] = "known at line $line: $desc"
-        end
+    if WT isa DataType && WT <: Array
+        nm = fresh_obj_id!(enc, base)
+        nd = try ndims(WT) catch; 1 end
+        return sym_arr(nm, _array_eltype(WT), nd)
     end
-    for (a, b) in src.non_aliasing
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
-        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
-        (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.non_aliasing, (_canon(dst, sa), _canon(dst, sb)))
+    if WT isa DataType && WT <: GenericMemory
+        nm = fresh_obj_id!(enc, base)
+        return sym_mem(nm, _array_eltype(WT))
     end
-    for (a, b) in src.not_egal
-        (_is_exportable_term(a) && _is_exportable_term(b)) || continue
-        sa = _subst_term(a, ret_term, arg_map, dst.h_size, old_h_size)
-        sb = _subst_term(b, ret_term, arg_map, dst.h_size, old_h_size)
-        (sa !== nothing && sb !== nothing && sa != sb) && push!(dst.not_egal, (_canon(dst, sa), _canon(dst, sb)))
-    end
-    return dst
-end
-
-# Check whether `t + off` provably cannot overflow or underflow `Int64` in `st`.
-function _term_offset_no_ovf(st::FactState, t::AbstractTerm, off::Int64)
-    off == 0 && return true
-    lo, hi = _get_interval(st, t)
-    if off > 0
-        _, ovf = Base.Checked.add_with_overflow(hi, off)
-        return !ovf
-    else
-        _, ovf = Base.Checked.add_with_overflow(lo, off)
-        return !ovf
-    end
-end
-
-# Check whether a single conjunctive constraint `cf` is proved by `st` under `(ret_term, arg_map)`
-function _proves_constraint(st::FactState, cf, ret_term::Union{AbstractTerm, Nothing}, arg_map::Dict{Int, AbstractTerm})
-    k = cf[1]
-    if k === :and
-        return _proves_constraint(st, cf[2], ret_term, arg_map) && _proves_constraint(st, cf[3], ret_term, arg_map)
-    elseif k === :not
-        inner = cf[2]
-        if inner[1] === :le
-            return _proves_constraint(st, (:lt, inner[3], inner[2]), ret_term, arg_map)
-        elseif inner[1] === :lt
-            return _proves_constraint(st, (:le, inner[3], inner[2]), ret_term, arg_map)
-        elseif inner[1] === :le_off
-            return _proves_constraint(st, (:lt_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
-        elseif inner[1] === :lt_off
-            return _proves_constraint(st, (:le_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
-        elseif inner[1] === :eq
-            sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
-            sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
-            return sa !== nothing && sb !== nothing && (_proves_lt(st, sa, sb) || _proves_lt(st, sb, sa))
-        elseif inner[1] === :eq_off
-            return _proves_constraint(st, (:lt_off, inner[2], inner[3], inner[4], inner[5]), ret_term, arg_map) ||
-                   _proves_constraint(st, (:lt_off, inner[4], inner[5], inner[2], inner[3]), ret_term, arg_map)
-        elseif inner[1] === :mightalias
-            sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
-            sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
-            return sa !== nothing && sb !== nothing && _is_non_aliasing(st, sa, sb)
-        elseif inner[1] === :egal_arr
-            sa = _subst_term(inner[2], ret_term, arg_map, st.h_size)
-            sb = _subst_term(inner[3], ret_term, arg_map, st.h_size)
-            return sa !== nothing && sb !== nothing && _is_not_egal(st, sa, sb)
-        end
-        return false
-    elseif k === :le
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        return sa !== nothing && sb !== nothing && _proves_le(st, sa, sb)
-    elseif k === :lt
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        return sa !== nothing && sb !== nothing && _proves_lt(st, sa, sb)
-    elseif k === :eq
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sb = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        return sa !== nothing && sb !== nothing && _proves_le(st, sa, sb) && _proves_le(st, sb, sa)
-    elseif k === :le_off
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        o1 = cf[3]::Int64
-        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
-        o2 = cf[5]::Int64
-        (sa === nothing || sb === nothing) && return false
-        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
-        c, ovf = Base.Checked.sub_with_overflow(o2, o1)
-        return !ovf && _proves_diff(st, sa, sb, c)
-    elseif k === :lt_off
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        o1 = cf[3]::Int64
-        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
-        o2 = cf[5]::Int64
-        (sa === nothing || sb === nothing) && return false
-        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
-        c1, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
-        c, ovf2 = Base.Checked.sub_with_overflow(c1, Int64(1))
-        return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c)
-    elseif k === :eq_off
-        sa = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        o1 = cf[3]::Int64
-        sb = _subst_term(cf[4], ret_term, arg_map, st.h_size)
-        o2 = cf[5]::Int64
-        (sa === nothing || sb === nothing) && return false
-        (_term_offset_no_ovf(st, sa, o1) && _term_offset_no_ovf(st, sb, o2)) || return false
-        c, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
-        nc, ovf2 = Base.Checked.sub_with_overflow(o1, o2)
-        return !ovf1 && !ovf2 && _proves_diff(st, sa, sb, c) && _proves_diff(st, sb, sa, nc)
-    elseif k === :checkbounds_arr
-        stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        if stgt !== nothing && sidx !== nothing
-            cidx = _canon(st, sidx)
-            if haskey(st.elem_bounds, cidx)
-                eb = st.elem_bounds[cidx]
-                return eb.h_size == st.h_size && eb.h_data == _data_ver(st, eb.elem_type) &&
-                       _proves_le(st, ConstTerm(1), eb.lo) && _proves_le(st, eb.hi, LenTerm(_canon(st, stgt), st.h_size))
-            end
-        end
-        return false
-    elseif k === :ult_bounds
-        sidx = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        slen = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        return sidx !== nothing && slen !== nothing && _proves_inbounds(st, sidx, slen)
-    elseif k === :checkbounds_scalar
-        stgt = _subst_term(cf[2], ret_term, arg_map, st.h_size)
-        sidx = _subst_term(cf[3], ret_term, arg_map, st.h_size)
-        if stgt !== nothing && sidx !== nothing
-            return _proves_inbounds(st, sidx, LenTerm(_canon(st, stgt), st.h_size))
-        end
-        return false
-    end
-    return false
-end
-
-# Thread-safe memoized predicate summary cache: `(pf, pf_argtypes, world, is_ensures)` -> `(necessary, sufficient)`
-const _CACHE_LOCK = Base.ReentrantLock()
-const _PRED_SUMMARY_CACHE = Dict{Tuple{Any, Tuple, UInt, Bool}, Any}()
-
-function _get_pred_summary(@nospecialize(pf), @nospecialize(pf_argtypes::Tuple),
-                           world::UInt, is_ensures::Bool,
-                           arg_names::Dict{Int, Symbol}, line::Int, desc::String)
-    key = (pf, pf_argtypes, world, is_ensures)
-    cached = Base.@lock _CACHE_LOCK get(_PRED_SUMMARY_CACHE, key, nothing)
-    cached !== nothing && return cached
-
-    # Guard against self-referential predicates (e.g. `@axiom g(x) @ensures r -> r == g(x)`)
-    active_preds = get!(() -> Set{Any}(), task_local_storage(), :_ContractsVerifier_active_preds)::Set{Any}
-    key in active_preds && return nothing
-    push!(active_preds, key)
-    res = try
-        pirs = try _get_ircode(pf, pf_argtypes; world=world) catch; Any[] end
-        (isempty(pirs) || !(pirs[1].first isa IRCode)) && return nothing
-        pir = pirs[1].first::IRCode
-        _summarize_predicate_ircode(pir, pf_argtypes, line, desc; is_ensures=is_ensures, world=world)
-    finally
-        delete!(active_preds, key)
-    end
-    Base.@lock _CACHE_LOCK begin
-        length(_PRED_SUMMARY_CACHE) > 2048 && empty!(_PRED_SUMMARY_CACHE)
-        _PRED_SUMMARY_CACHE[key] = res
-    end
-    return res
-end
-
-# Refine an integer merge `PhiNode` `%phi_id` when a comparison (`a <= b` or `a < b`)
-# rules out all incoming branches except one (handles `UnitRange(c1, c2)` diamond PHIs!).
-function _refine_int_phi_from_cmp!(st::FactState, a::AbstractTerm, b::AbstractTerm, is_strict::Bool)
-    if a isa SSATerm && haskey(st.int_phi_branches, a.id)
-        branches = st.int_phi_branches[a.id]
-        surviving = Tuple{AbstractTerm, FactState}[]
-        for (vt, pst) in branches
-            # We learned `a <= b` (or `a < b`). Branch is contradicted if `pst` proves `b < vt` (or `b <= vt`).
-            contradicted = is_strict ? _proves_le(pst, b, vt) : _proves_lt(pst, b, vt)
-            contradicted || push!(surviving, (vt, pst))
-        end
-        if length(surviving) == 1
-            vt, pst = surviving[1]
-            _add_eq!(st, a, vt)
-            _import_pure_facts!(st, pst)
-        end
-    end
-    if b isa SSATerm && haskey(st.int_phi_branches, b.id)
-        branches = st.int_phi_branches[b.id]
-        surviving = Tuple{AbstractTerm, FactState}[]
-        for (vt, pst) in branches
-            # We learned `a <= b` (or `a < b`). Branch is contradicted if `pst` proves `vt < a` (or `vt <= a`).
-            contradicted = is_strict ? _proves_le(pst, vt, a) : _proves_lt(pst, vt, a)
-            contradicted || push!(surviving, (vt, pst))
-        end
-        if length(surviving) == 1
-            vt, pst = surviving[1]
-            _add_eq!(st, b, vt)
-            _import_pure_facts!(st, pst)
-        end
-    end
-    return st
-end
-
-function _apply_bool_fact!(st::FactState, fact, truth::Bool, line::Int, desc::String)
-    fact === nothing && return st
-    kind = fact[1]
-    if kind === :not
-        return _apply_bool_fact!(st, fact[2], !truth, line, desc)
-    elseif kind === :and
-        if truth
-            _apply_bool_fact!(st, fact[2], true, line, desc)
-            _apply_bool_fact!(st, fact[3], true, line, desc)
-        end
-        return st
-    elseif kind === :le
-        a, b = fact[2], fact[3]
-        if truth
-            _add_diff!(st, a, b, Int64(0))
-            _refine_int_phi_from_cmp!(st, a, b, false)
-        else
-            _add_diff!(st, b, a, Int64(-1))
-            _refine_int_phi_from_cmp!(st, b, a, true)
-        end
-    elseif kind === :lt
-        a, b = fact[2], fact[3]
-        if truth
-            _add_diff!(st, a, b, Int64(-1))
-            _refine_int_phi_from_cmp!(st, a, b, true)
-        else
-            _add_diff!(st, b, a, Int64(0))
-            # If `a` is a `UnitRange(start, stop)` clamped stop (`ifelse(start <= stop, stop, start - 1)`)
-            # and `!(a < start)` (i.e. `a >= start`), then `a == stop` and `start <= stop`!
-            if a isa SSATerm && haskey(st.bool_exprs, a.id)
-                uf = st.bool_exprs[a.id]
-                if uf[1] === :unitrange_stop && _canon(st, uf[2]) == _canon(st, b)
-                    _add_eq!(st, a, uf[3])
-                    _add_diff!(st, uf[2], uf[3], Int64(0))
-                end
-            end
-            _refine_int_phi_from_cmp!(st, b, a, false)
-        end
-    elseif kind === :eq
-        a, b = fact[2], fact[3]
-        if truth
-            _add_eq!(st, a, b)
-        else
-            if _proves_le(st, a, b)
-                _add_diff!(st, a, b, Int64(-1))
-            elseif _proves_le(st, b, a)
-                _add_diff!(st, b, a, Int64(-1))
-            end
-        end
-    elseif kind === :le_off
-        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
-        if !truth
-            return _apply_bool_fact!(st, (:lt_off, b, o2, a, o1), true, line, desc)
-        end
-        # Soundness under Int64 wrap:
-        # - LHS `a + o1`: safe if `o1 <= 0` (underflow makes LHS larger, strengthening `<=`), or no-overflow when `o1 > 0`.
-        # - RHS `b + o2`: safe if `o2 >= 0` (overflow makes RHS smaller, strengthening `<=`), or no-underflow when `o2 < 0`.
-        lhs_safe = o1 <= 0 || _term_offset_no_ovf(st, a, o1)
-        rhs_safe = o2 >= 0 || _term_offset_no_ovf(st, b, o2)
-        if lhs_safe && rhs_safe
-            c, ovf = Base.Checked.sub_with_overflow(o2, o1)
-            !ovf && _add_diff!(st, a, b, c)
-        end
-    elseif kind === :lt_off
-        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
-        if !truth
-            return _apply_bool_fact!(st, (:le_off, b, o2, a, o1), true, line, desc)
-        end
-        lhs_safe = o1 <= 0 || _term_offset_no_ovf(st, a, o1)
-        rhs_safe = o2 >= 0 || _term_offset_no_ovf(st, b, o2)
-        if lhs_safe && rhs_safe
-            c1, ovf1 = Base.Checked.sub_with_overflow(o2, o1)
-            c, ovf2 = Base.Checked.sub_with_overflow(c1, Int64(1))
-            (!ovf1 && !ovf2) && _add_diff!(st, a, b, c)
-        end
-    elseif kind === :eq_off
-        a, o1, b, o2 = fact[2], fact[3]::Int64, fact[4], fact[5]::Int64
-        if truth
-            _apply_bool_fact!(st, (:le_off, a, o1, b, o2), true, line, desc)
-            _apply_bool_fact!(st, (:le_off, b, o2, a, o1), true, line, desc)
-        end
-    elseif kind === :ult_bounds
-        # SOUNDNESS: `ult_int(UInt(idx - 1), UInt(len))` implies `1 <= idx <= len` ONLY when `len >= 0`!
-        idx, len = fact[2], fact[3]
-        if truth && _proves_ge(st, len, Int64(0))
-            _tighten_interval!(st, idx, Int64(1), typemax(Int64))
-            _add_diff!(st, idx, len, Int64(0))
-        end
-    elseif kind === :checkbounds_scalar
-        tgt, idx, hs = fact[2], fact[3], fact[4]
-        if truth && hs == st.h_size
-            lt = LenTerm(tgt, st.h_size)
-            _tighten_interval!(st, idx, Int64(1), typemax(Int64))
-            _add_diff!(st, idx, lt, Int64(0))
-        end
-    elseif kind === :checkbounds_arr
-        tgt, idx_arr, elT, hs, hd = fact[2], fact[3], fact[4], fact[5], fact[6]
-        if truth && hs == st.h_size && hd == _data_ver(st, elT)
-            lt = LenTerm(tgt, st.h_size)
-            st.elem_bounds[_canon(st, idx_arr)] = ElemBound(
-                ConstTerm(1), lt, st.h_size, hd, elT, line, desc)
-            st.established_notes[_canon(st, idx_arr)] = "known at line $line: $desc"
-        end
-    elseif kind === :mightalias
-        a, b, hs = _canon(st, fact[2]), _canon(st, fact[3]), fact[4]
-        if !truth && hs == st.h_size && a != b
-            push!(st.non_aliasing, (a, b))
-        end
-    elseif kind === :egal_arr
-        a, b = _canon(st, fact[2]), _canon(st, fact[3])
-        if !truth && a != b
-            push!(st.not_egal, (a, b))
-        end
-    end
-    return st
+    return sym_unknown()
 end
 
 # ============================================================================
-# 6. Natural Loops & Sound Inductive Loop Invariant Verification
+# 6. Inline Predicate & `@old` Sub-IR Encoding (Shared Encoder!)
 # ============================================================================
 
-function _unwrap_trivial_phi(ir::IRCode, x)
-    seen = 0
-    while x isa SSAValue && x.id >= 1 && x.id <= length(ir.stmts) && seen < 8
-        st = ir.stmts.stmt[x.id]
-        if st isa PhiNode
-            uniq = nothing
-            n_assigned = 0
-            all_same = true
-            for k in 1:length(st.edges)
-                isassigned(st.values, k) || continue
-                v = st.values[k]
-                if n_assigned == 0
-                    uniq = v
-                elseif uniq != v
-                    all_same = false
-                    break
+function _encode_sub_ir(enc::SMTEncoder, sub_fn, sub_argtypes::Tuple,
+                        bound_args::Vector{SymVal},
+                        pre_heap::HeapState, post_heap::HeapState)
+    irs = try
+        _get_ircode(sub_fn, sub_argtypes; world=enc.ctx.world)
+    catch
+        Any[]
+    end
+    if length(irs) != 1 || !(irs[1].first isa IRCode)
+        return nothing, "sub-IR inference did not return a unique IRCode"
+    end
+    sub_ir = irs[1].first::IRCode
+    sub_pfx = fresh_name!(enc, "pred")
+    nbb = length(sub_ir.cfg.blocks)
+    loops, irred, has_catch, back_edges = _analyze_cfg(sub_ir)
+    if has_catch || !isempty(irred)
+        return nothing, "predicate contains try/catch or irreducible CFG"
+    end
+    bc_sites, region_of_bb = _find_boundscheck_sites(sub_ir)
+
+    p_args = SymVal[sym_unknown()]
+    append!(p_args, bound_args)
+    while length(p_args) < length(sub_ir.argtypes)
+        push!(p_args, sym_unknown())
+    end
+
+    sub = SMTEncoder(
+        enc.z3, enc.ctx, sub_ir, sub_pfx, 0,
+        copy(enc.arrays), copy(enc.memories), Tuple{String, String, Int}[],
+        p_args, SymVal[sym_unknown() for _ in 1:length(sub_ir.stmts)],
+        fill("false", nbb), fill("false", nbb), fill(post_heap, nbb),
+        Dict{Tuple{Int, Int}, String}(),
+        post_heap, loops, Dict(l.header => l for l in loops), irred, back_edges,
+        bc_sites, region_of_bb, Tuple{Int, String, String, String}[],
+        VerificationObligation[],
+        Tuple{String, String}[], Tuple{String, String, String}[], false, "false",
+        false, String[], false, Tuple{Int, String, SymVal, HeapState}[],
+        true, pre_heap, false
+    )
+    _encode_cfg!(sub)
+    if sub.cfg_unsupported
+        return nothing, "unsupported CFG in predicate"
+    end
+    if sub.has_unmodeled
+        enc.has_unmodeled = true
+        append!(enc.unmodeled_reasons, sub.unmodeled_reasons)
+    end
+    return sub, ""
+end
+
+function _encode_predicate_clause(enc::SMTEncoder, pred_fn, pred_argtypes::Tuple,
+                                  bound_args::Vector{SymVal},
+                                  pre_heap::HeapState, post_heap::HeapState)
+    sub, err = _encode_sub_ir(enc, pred_fn, pred_argtypes, bound_args, pre_heap, post_heap)
+    sub === nothing && return nothing, err
+    isempty(sub.returns) && return nothing, "predicate has no reachable normal return"
+    parts = String[]
+    for (_, rcond, rval, _) in sub.returns
+        if rval.kind === :bool
+            push!(parts, "(and $rcond $(rval.expr))")
+        else
+            return nothing, "predicate return value is not statically a Bool"
+        end
+    end
+    expr = length(parts) == 1 ? parts[1] : "(or " * join(parts, " ") * ")"
+    return expr, ""
+end
+
+function _encode_old_call_value(enc::SMTEncoder, old_fn, old_argtypes::Tuple,
+                                bound_args::Vector{SymVal}, pre_heap::HeapState,
+                                @nospecialize(res_t), idx::Int)
+    sub, _ = _encode_sub_ir(enc, old_fn, old_argtypes, bound_args, pre_heap, pre_heap)
+    if sub === nothing || isempty(sub.returns)
+        return _fresh_for_stmt!(enc, res_t, "old$idx"), "false"
+    end
+    # Combine all normal returns of the `@old(...)` expression on `pre_heap`
+    r_sv = _fresh_for_stmt!(enc, res_t, "old$idx")
+    any_ret = String[]
+    for (_, rcond, rval, _) in sub.returns
+        push!(any_ret, rcond)
+        if r_sv.kind === rval.kind && r_sv.bits == rval.bits &&
+           (r_sv.kind === :int || r_sv.kind === :bool || r_sv.kind === :arr || r_sv.kind === :mem)
+            z3_send!(enc.z3, "(assert (=> $rcond (= $(r_sv.expr) $(rval.expr))))")
+        end
+    end
+    # If `@old(...)` could throw (no normal return reached), propagate throw condition!
+    throw_cond = "(not $(_or_expr(any_ret)))"
+    return r_sv, throw_cond
+end
+
+# ============================================================================
+# 7. CFG Encoding (True Topological Order) & Houdini Loop Invariants
+# ============================================================================
+
+function _or_expr(xs::Vector{String})
+    isempty(xs) && return "false"
+    length(xs) == 1 && return xs[1]
+    return "(or " * join(xs, " ") * ")"
+end
+
+function _and_expr(xs::Vector{String})
+    isempty(xs) && return "true"
+    length(xs) == 1 && return xs[1]
+    return "(and " * join(xs, " ") * ")"
+end
+
+function _merge_heaps!(enc::SMTEncoder, preds::Vector{Int}, bb::Int)
+    isempty(preds) && return enc.entry_heap
+    first_h = enc.bb_exit_heap[preds[1]]
+    same_am = true; same_ao = true; same_al = true; same_ad = true; same_dt = true
+    for p in preds
+        ph = enc.bb_exit_heap[p]
+        ph.arr_mem != first_h.arr_mem && (same_am = false)
+        ph.arr_off != first_h.arr_off && (same_ao = false)
+        ph.arr_len != first_h.arr_len && (same_al = false)
+        ph.arr_dim != first_h.arr_dim && (same_ad = false)
+        ph.data    != first_h.data    && (same_dt = false)
+    end
+    am = first_h.arr_mem
+    if !same_am
+        am = fresh_arr_int!(enc, "mam_b$bb")
+        for p in preds
+            ec = get(enc.edge_cond, (p, bb), "false")
+            ec == "false" && continue
+            z3_send!(enc.z3, "(assert (=> $ec (= $am $(enc.bb_exit_heap[p].arr_mem))))")
+        end
+    end
+    ao = first_h.arr_off
+    if !same_ao
+        ao = fresh_arr_int!(enc, "mao_b$bb")
+        for p in preds
+            ec = get(enc.edge_cond, (p, bb), "false")
+            ec == "false" && continue
+            z3_send!(enc.z3, "(assert (=> $ec (= $ao $(enc.bb_exit_heap[p].arr_off))))")
+        end
+    end
+    al = first_h.arr_len
+    if !same_al
+        al = fresh_arr_int!(enc, "mal_b$bb")
+        for p in preds
+            ec = get(enc.edge_cond, (p, bb), "false")
+            ec == "false" && continue
+            z3_send!(enc.z3, "(assert (=> $ec (= $al $(enc.bb_exit_heap[p].arr_len))))")
+        end
+    end
+    ad = first_h.arr_dim
+    if !same_ad
+        ad = fresh_arr_arr_int!(enc, "mad_b$bb")
+        for p in preds
+            ec = get(enc.edge_cond, (p, bb), "false")
+            ec == "false" && continue
+            z3_send!(enc.z3, "(assert (=> $ec (= $ad $(enc.bb_exit_heap[p].arr_dim))))")
+        end
+    end
+    dt = first_h.data
+    if !same_dt
+        dt = fresh_arr_arr_int!(enc, "mdata_b$bb")
+        for p in preds
+            ec = get(enc.edge_cond, (p, bb), "false")
+            ec == "false" && continue
+            z3_send!(enc.z3, "(assert (=> $ec (= $dt $(enc.bb_exit_heap[p].data))))")
+        end
+    end
+    return HeapState(am, ao, al, ad, dt)
+end
+
+function _merge_phis!(enc::SMTEncoder, bb_idx::Int, active_preds::Vector{Int}, heap::HeapState)
+    bb = enc.ir.cfg.blocks[bb_idx]
+    for idx in bb.stmts
+        st = enc.ir.stmts.stmt[idx]
+        st isa PhiNode || continue
+        res_t = try widenconst(enc.ir.stmts.type[idx]) catch; Any end
+        sv = _fresh_for_stmt!(enc, res_t, "phi$idx")
+        enc.ssa_vals[idx] = sv
+        for p in active_preds
+            ec = get(enc.edge_cond, (p, bb_idx), "false")
+            ec == "false" && continue
+            pos = findfirst(==(p), st.edges)
+            if pos !== nothing && isassigned(st.values, pos)
+                val_sv = _resolve_val(enc, st.values[pos], enc.bb_exit_heap[p])
+                if sv.kind === val_sv.kind && sv.bits == val_sv.bits &&
+                   (sv.kind === :int || sv.kind === :bool || sv.kind === :arr || sv.kind === :mem)
+                    z3_send!(enc.z3, "(assert (=> $ec (= $(sv.expr) $(val_sv.expr))))")
                 end
-                n_assigned += 1
             end
-            if n_assigned >= 1 && all_same
-                x = uniq
-                seen += 1
-                continue
+        end
+    end
+end
+
+function _encode_block_stmts!(enc::SMTEncoder, bb_idx::Int, reach::String, heap::HeapState)
+    bb = enc.ir.cfg.blocks[bb_idx]
+    threw = "false"
+    cur_heap = heap
+    in_unchecked_bc = haskey(enc.region_of_bb, bb_idx)
+
+    for idx in bb.stmts
+        st = enc.ir.stmts.stmt[idx]
+        st isa PhiNode && continue
+        st isa GotoNode && continue
+        st isa GotoIfNot && continue
+        if st isa ReturnNode
+            if isdefined(st, :val)
+                rv = _resolve_val(enc, st.val, cur_heap)
+                r_active = threw == "false" ? reach : "(and $reach (not $threw))"
+                push!(enc.returns, (bb_idx, r_active, rv, cur_heap))
+            else
+                threw = "true"
             end
-        elseif st isa PiNode
-            x = st.val
-            seen += 1
             continue
         end
-        break
+        if st isa EnterNode
+            enc.cfg_unsupported = true
+            continue
+        end
+        if st isa PiNode
+            enc.ssa_vals[idx] = _resolve_val(enc, st.val, cur_heap)
+            continue
+        end
+        if st isa SSAValue || st isa Argument || st isa QuoteNode || st isa Bool || st isa Integer
+            enc.ssa_vals[idx] = _resolve_val(enc, st, cur_heap)
+            continue
+        end
+
+        stmt_reach = threw == "false" ? reach : "(and $reach (not $threw))"
+        res_t = try widenconst(enc.ir.stmts.type[idx]) catch; Any end
+
+        if Meta.isexpr(st, :boundscheck)
+            is_checked = isempty(st.args) ? true : (st.args[1] === true)
+            enc.ssa_vals[idx] = sym_bool(haskey(enc.bc_sites, idx) ? "true" : (is_checked ? "true" : "false"))
+            continue
+        end
+
+        if Meta.isexpr(st, :new) && !isempty(st.args)
+            if res_t isa DataType && res_t <: Array && length(st.args) >= 3
+                ref_sv = _resolve_val(enc, st.args[2], cur_heap)
+                sz_sv = _resolve_val(enc, st.args[3], cur_heap)
+                nm = fresh_obj_id!(enc, "arr$idx")
+                elT = _array_eltype(res_t)
+                nd = try ndims(res_t) catch; 1 end
+                arr = sym_arr(nm, elT, nd)
+                nam = fresh_arr_int!(enc, "am_new$idx")
+                nao = fresh_arr_int!(enc, "ao_new$idx")
+                nal = fresh_arr_int!(enc, "al_new$idx")
+                nad = fresh_arr_arr_int!(enc, "ad_new$idx")
+                mem_e = (ref_sv.kind === :memref && !isempty(ref_sv.ref_mem)) ? ref_sv.ref_mem : fresh_obj_id!(enc, "newmem$idx")
+                off_e = (ref_sv.kind === :memref && !isempty(ref_sv.ref_off)) ? ref_sv.ref_off : fresh_int!(enc, "newoff$idx", 64)
+                z3_send!(enc.z3, "(assert (= $nam (store $(cur_heap.arr_mem) $nm $mem_e)))")
+                z3_send!(enc.z3, "(assert (= $nao (store $(cur_heap.arr_off) $nm $off_e)))")
+                if sz_sv.kind === :tuple && sz_sv.fields !== nothing && !isempty(sz_sv.fields) && all(f -> f.kind === :int && f.bits == 64, sz_sv.fields)
+                    k = length(sz_sv.fields)
+                    new_len = k == 1 ? sz_sv.fields[1].expr :
+                              k == 2 ? "(wrap64 (* $(sz_sv.fields[1].expr) $(sz_sv.fields[2].expr)))" :
+                                       fresh_int!(enc, "newarrlen$idx", 64)
+                    z3_send!(enc.z3, "(assert (= $nal (store $(cur_heap.arr_len) $nm $new_len)))")
+                    cur_d = "(select $(cur_heap.arr_dim) $nm)"
+                    for d in 1:k
+                        cur_d = "(store $cur_d $d $(sz_sv.fields[d].expr))"
+                    end
+                    z3_send!(enc.z3, "(assert (= $nad (store $(cur_heap.arr_dim) $nm $cur_d)))")
+                else
+                    fl = fresh_int!(enc, "newarrlen$idx", 64)
+                    z3_send!(enc.z3, "(assert (= $nal (store $(cur_heap.arr_len) $nm $fl)))")
+                    z3_send!(enc.z3, "(assert (= $nad $(cur_heap.arr_dim)))")
+                end
+                # Fresh Array wrapper object (distinct ID from all existing Arrays on this path!)
+                for (pa, _) in enc.arrays
+                    assume!(enc, stmt_reach, "(not (= $nm $(pa.expr)))")
+                end
+                cur_heap = HeapState(nam, nao, nal, nad, cur_heap.data)
+                register_array!(enc, arr, "", stmt_reach, cur_heap)
+                enc.ssa_vals[idx] = arr
+            elseif res_t isa DataType && isconcretetype(res_t) && !ismutabletype(res_t) && fieldcount(res_t) == length(st.args) - 1
+                fnames = Symbol[fieldname(res_t, k) for k in 1:fieldcount(res_t)]
+                flds = SymVal[_resolve_val(enc, st.args[k + 1], cur_heap) for k in 1:fieldcount(res_t)]
+                enc.ssa_vals[idx] = sym_struct(flds, fnames)
+            else
+                enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "new$idx")
+            end
+            continue
+        end
+
+        if Meta.isexpr(st, :call) || Meta.isexpr(st, :invoke)
+            callee = _resolve_callee(st, enc.ir)
+            raw_args = _call_args(st)
+            # `Contracts._old_call(old_fn, args...)` inside `@ensures` predicate IR
+            if enc.is_predicate && enc.old_heap !== nothing && isdefined(Base.Experimental, :Contracts) &&
+               callee === _contracts_mod()._old_call && length(raw_args) >= 1
+                old_fn = try singleton_type(argextype(raw_args[1], enc.ir)) catch; nothing end
+                if old_fn !== nothing
+                    old_raw = raw_args[2:end]
+                    old_ts = Tuple(try widenconst(argextype(a, enc.ir)) catch; Any end for a in old_raw)
+                    old_svs = SymVal[_resolve_val(enc, a, enc.old_heap::HeapState) for a in old_raw]
+                    sv, tcond = _encode_old_call_value(enc, old_fn, old_ts, old_svs, enc.old_heap::HeapState, res_t, idx)
+                    enc.ssa_vals[idx] = sv
+                    if tcond != "false"
+                        threw = threw == "false" ? tcond : "(or $threw $tcond)"
+                    end
+                else
+                    enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "old$idx")
+                    enc.has_unmodeled = true
+                    push!(enc.unmodeled_reasons, "unresolved `@old` helper at %$idx")
+                end
+                continue
+            end
+            if res_t === Union{}
+                threw = "true"
+                continue
+            end
+            if Meta.isexpr(st, :call)
+                svs = SymVal[_resolve_val(enc, a, cur_heap) for a in raw_args]
+                if callee isa Core.Builtin || callee isa Core.IntrinsicFunction
+                    sv, cur_heap, tcond = _encode_builtin_or_intrinsic(enc, callee, raw_args, svs, idx, cur_heap, stmt_reach, !in_unchecked_bc)
+                    enc.ssa_vals[idx] = sv
+                    if tcond != "false"
+                        threw = threw == "false" ? tcond : "(or $threw $tcond)"
+                    end
+                else
+                    enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "dyn$idx")
+                    if !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE) && !in_unchecked_bc
+                        cur_heap = _havoc_all_heap!(enc, idx, stmt_reach)
+                    end
+                    enc.has_unmodeled = true
+                    push!(enc.unmodeled_reasons, "dynamic call at %$idx")
+                end
+            else
+                cur_heap = _encode_invoke!(enc, st, idx, res_t, stmt_reach, cur_heap, in_unchecked_bc)
+            end
+            continue
+        end
+
+        if Meta.isexpr(st, :foreigncall) || Meta.isexpr(st, :invoke_modify)
+            enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "fc$idx")
+            if !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE) && !in_unchecked_bc
+                cur_heap = _havoc_all_heap!(enc, idx, stmt_reach)
+            end
+            enc.has_unmodeled = true
+            push!(enc.unmodeled_reasons, "$(st.head) at %$idx")
+            continue
+        end
+
+        # Default: any other potentially effectful Expr havocs heap conservatively!
+        enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "st$idx")
+        if st isa Expr && !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE) && !in_unchecked_bc
+            cur_heap = _havoc_all_heap!(enc, idx, stmt_reach)
+        end
     end
-    return x
+
+    enc.bb_threw[bb_idx] = threw
+    enc.bb_exit_heap[bb_idx] = cur_heap
+    live = threw == "false" ? reach : "(and $reach (not $threw))"
+    last_idx = last(bb.stmts)
+    term = enc.ir.stmts.stmt[last_idx]
+    if term isa GotoNode
+        enc.edge_cond[(bb_idx, term.label)] = live
+    elseif term isa GotoIfNot
+        c_sv = _resolve_val(enc, term.cond, cur_heap)
+        c_expr = c_sv.kind === :bool ? c_sv.expr : fresh_bool!(enc, "br$last_idx")
+        fall = bb_idx + 1
+        if term.cond isa SSAValue && haskey(enc.bc_sites, (term.cond::SSAValue).id)
+            site = enc.bc_sites[(term.cond::SSAValue).id]
+            enc.edge_cond[(bb_idx, fall)] = live
+            enc.edge_cond[(bb_idx, term.dest)] = site.is_checked ? "false" : live
+        else
+            enc.edge_cond[(bb_idx, fall)] = "(and $live $c_expr)"
+            enc.edge_cond[(bb_idx, term.dest)] = "(and $live (not $c_expr))"
+        end
+    elseif !(term isa ReturnNode) && bb_idx + 1 <= length(enc.ir.cfg.blocks)
+        enc.edge_cond[(bb_idx, bb_idx + 1)] = live
+    end
+    return nothing
 end
 
-function _find_natural_loops(ir::IRCode)
-    domtree = construct_domtree(ir)
-    nbb = length(ir.cfg.blocks)
-    loop_bodies = Dict{Int, Set{Int}}()
-    for bb_idx in 1:nbb
-        for succ in ir.cfg.blocks[bb_idx].succs
-            if dominates(domtree, succ, bb_idx)
-                body = get!(loop_bodies, succ, Set{Int}([succ]))
-                work = Int[bb_idx]
-                while !isempty(work)
-                    cur = pop!(work)
-                    if !(cur in body)
-                        push!(body, cur)
-                        for p in ir.cfg.blocks[cur].preds
-                            p > 0 && !(p in body) && push!(work, p)
-                        end
+function _encode_invoke!(enc::SMTEncoder, st::Expr, idx::Int, @nospecialize(res_t),
+                         reach::String, pre_heap::HeapState, in_unchecked_bc::Bool)
+    ret_sv = _fresh_for_stmt!(enc, res_t, "inv$idx")
+    enc.ssa_vals[idx] = ret_sv
+    mi = _invoke_mi(st)
+    callee = _resolve_callee(st, enc.ir)
+    raw_args = _call_args(st)
+    svs = SymVal[_resolve_val(enc, a, pre_heap) for a in raw_args]
+
+    is_effect_free = has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+    if !is_effect_free && st.args[1] isa Core.CodeInstance
+        ieff = decode_effects((st.args[1]::Core.CodeInstance).ipo_purity_bits)
+        is_effect_free = (ieff.effect_free === ALWAYS_TRUE)
+    end
+
+    cmeta = (mi !== nothing && mi.def isa Method) ? _contract_of(mi.def::Method; world=enc.ctx.world) : nothing
+
+    if cmeta === nothing
+        enc.has_unmodeled = true
+        push!(enc.unmodeled_reasons, string("uncontracted call to ", callee))
+        if !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
+            file, line = _stmt_location(enc.ir, idx)
+            push!(enc.obligations, VerificationObligation(
+                :inbounds_call, :skipped, idx, file, line,
+                "unverified `@inbounds` call to $(callee)",
+                "", String["non-inlined `@inbounds` call has no verified `@contract`"]))
+        end
+        if !is_effect_free && !in_unchecked_bc
+            return _havoc_all_heap!(enc, idx, reach)
+        end
+        return pre_heap
+    end
+
+    arg_ts = Tuple(try widenconst(argextype(a, enc.ir)) catch; Any end for a in raw_args)
+    pred_arg_ts = cmeta.has_self_param ? (typeof(callee), arg_ts...) : arg_ts
+    pred_svs = cmeta.has_self_param ? SymVal[sym_unknown(), svs...] : svs
+
+    # Check every `@requires` clause at this call site!
+    # Inside predicates (`enc.is_predicate`), NEVER assume callee `@ensures` if callee has unchecked `@requires`!
+    all_req_proved = true
+    if !isempty(cmeta.requires)
+        if enc.is_predicate
+            all_req_proved = false
+        else
+            for cl in cmeta.requires
+                p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, pred_arg_ts, pred_svs, pre_heap, pre_heap)
+                file, line = _stmt_location(enc.ir, idx)
+                if p_expr === nothing
+                    all_req_proved = false
+                    push!(enc.obligations, VerificationObligation(
+                        :callee_requires, :skipped, idx, file, line,
+                        "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String[err]))
+                else
+                    status, model = z3_check_sat!(enc.z3, "(and $reach (not $p_expr))"; model_exprs=enc.model_vars)
+                    if status === :unsat
+                        push!(enc.obligations, VerificationObligation(
+                            :callee_requires, :proved, idx, file, line,
+                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String[]))
+                    elseif status === :sat
+                        all_req_proved = false
+                        ce = _format_counterexample(enc, model)
+                        push!(enc.obligations, VerificationObligation(
+                            :callee_requires, :failed, idx, file, line,
+                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "",
+                            isempty(ce) ? String[] : String[ce]))
+                    else
+                        all_req_proved = false
+                        push!(enc.obligations, VerificationObligation(
+                            :callee_requires, :skipped, idx, file, line,
+                            "$(cmeta.func_name) `@requires $(cl.expr_str)`", "", String["Z3 returned unknown/timeout"]))
                     end
                 end
             end
         end
     end
-    return loop_bodies
-end
 
-# Uses the shared `_classify_stmt_effect` classifier with staleness checks for loop writes!
-# SOUNDNESS: If a `memoryrefset!`/`memoryrefunset!` inside `body_bbs` writes through a ref loaded
-# outside `body_bbs` that is stale relative to `pre_st.h_size`, or cannot be traced strictly inside
-# `body_bbs` to a fresh `getfield(arr, :ref)`, conservatively report `owner = nothing` (havocs all `elT`).
-function _loop_written_effects(ir::IRCode, body_bbs::Set{Int}, pre_st::Union{FactState, Nothing}=nothing)
-    written_targets = Tuple{Union{AbstractTerm, Nothing}, Any}[]
-    has_havoc = false
-    havoc_reason = ""
-    for bb_idx in body_bbs
-        for i in ir.cfg.blocks[bb_idx].stmts
-            eff_kind, info, elT = _classify_stmt_effect(ir, i)
-            if eff_kind === :havoc
-                has_havoc = true
-                isempty(havoc_reason) && (havoc_reason = string(info))
-            elseif eff_kind === :element_write
-                owner = info
-                stmt = ir.stmts.stmt[i]
-                callee = _resolve_callee(stmt, ir)
-                args = _call_args(stmt)
-                if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
-                    ref_arg = args[1]
-                    owner = nothing
-                    cur = ref_arg
-                    seen = 0
-                    while cur isa SSAValue && cur.id >= 1 && cur.id <= length(ir.stmts) && seen < 8
-                        cur_bb = block_for_inst(ir, cur.id)
-                        if !(cur_bb in body_bbs)
-                            if pre_st !== nothing
-                                rinfo = get(pre_st.memref_owner, _canon(pre_st, SSATerm(cur.id)), nothing)
-                                if rinfo !== nothing && rinfo[2] == pre_st.h_size
-                                    owner = _canon(pre_st, rinfo[1])
-                                end
-                            end
-                            break
-                        end
-                        cst = ir.stmts.stmt[cur.id]
-                        ccallee = _resolve_callee(cst, ir)
-                        cargs = _call_args(cst)
-                        if ccallee === Core.memoryrefnew && length(cargs) >= 1
-                            cur = cargs[1]
-                            seen += 1
-                        elseif ccallee === Core.getfield && length(cargs) >= 2 &&
-                               (cargs[2] === QuoteNode(:ref) || cargs[2] === :ref) &&
-                               _is_array_or_memory_type(ir, cargs[1])
-                            owner = _val_to_term(cargs[1])
-                            break
-                        else
-                            break
-                        end
+    # Verify the EXACT invoked `MethodInstance` `mi` (never re-dispatch via `which(callee, arg_ts)`!)
+    established = false
+    if all_req_proved && mi !== nothing
+        if cmeta.is_axiom
+            established = true
+        else
+            sub_rep = _verify_mi(enc.ctx, mi, callee; audit_only=false)
+            established = _is_report_clean(sub_rep)
+        end
+    end
+
+    if !enc.is_predicate && has_flag(enc.ir.stmts.flag[idx], IR_FLAG_INBOUNDS)
+        file, line = _stmt_location(enc.ir, idx)
+        push!(enc.obligations, VerificationObligation(
+            :inbounds_call, established ? :proved : :needs_precondition, idx, file, line,
+            "`@inbounds` call to $(cmeta.func_name)", "", String[]))
+    end
+
+    # Apply heap transition (`@modifies` framing ONLY if ALL listed modified targets are tracked arrays/memories!)
+    post_heap = pre_heap
+    if !is_effect_free && !in_unchecked_bc
+        if established && cmeta.modifies !== nothing
+            mod_arrs = SymVal[]
+            mod_mems = SymVal[]
+            all_targets_tracked = true
+            for midx in cmeta.modifies
+                pi = midx - 1
+                if 1 <= pi <= length(pred_svs)
+                    sv = pred_svs[pi]
+                    if sv.kind === :arr
+                        push!(mod_arrs, sv)
+                    elseif sv.kind === :mem
+                        push!(mod_mems, sv)
+                    else
+                        # Non-array mutable struct (e.g. `Box` holding a `Vector`) -> cannot frame, must havoc!
+                        all_targets_tracked = false
+                        break
                     end
-                    if owner === nothing && !(ref_arg isa SSAValue) && _is_array_or_memory_type(ir, ref_arg)
-                        owner = _val_to_term(ref_arg)
+                else
+                    all_targets_tracked = false
+                    break
+                end
+            end
+            if !all_targets_tracked
+                post_heap = _havoc_all_heap!(enc, idx, reach)
+            elseif isempty(mod_arrs) && isempty(mod_mems)
+                post_heap = pre_heap
+            else
+                nam = fresh_arr_int!(enc, "mam_c$idx")
+                nao = fresh_arr_int!(enc, "mao_c$idx")
+                nal = fresh_arr_int!(enc, "mal_c$idx")
+                nad = fresh_arr_arr_int!(enc, "mad_c$idx")
+                ndt = fresh_arr_arr_int!(enc, "mdata_c$idx")
+                post_heap = HeapState(nam, nao, nal, nad, ndt)
+                mod_mem_exprs = String[]
+                for ma in mod_arrs
+                    push!(enc.resized_arrs, (ma.expr, reach))
+                    push!(enc.written_mems, ("(select $(pre_heap.arr_mem) $(ma.expr))", reach, pre_heap.arr_mem))
+                    push!(mod_mem_exprs, "(select $(pre_heap.arr_mem) $(ma.expr))")
+                end
+                for mm in mod_mems
+                    push!(enc.written_mems, (mm.expr, reach, pre_heap.arr_mem))
+                    push!(mod_mem_exprs, mm.expr)
+                end
+                for (a, _) in enc.arrays
+                    _assert_arr_invariants!(enc, reach, post_heap, a)
+                    neq_arr = isempty(mod_arrs) ? "true" : _and_expr(["(not (= $(a.expr) $(ma.expr)))" for ma in mod_arrs])
+                    assume!(enc, "(and $reach $neq_arr)",
+                            "(and (= (select $nam $(a.expr)) (select $(pre_heap.arr_mem) $(a.expr))) (= (select $nao $(a.expr)) (select $(pre_heap.arr_off) $(a.expr))) (= (select $nal $(a.expr)) (select $(pre_heap.arr_len) $(a.expr))) (= (select $nad $(a.expr)) (select $(pre_heap.arr_dim) $(a.expr))))")
+                    a_mem = "(select $(pre_heap.arr_mem) $(a.expr))"
+                    neq_mem = _and_expr(["(not (= $a_mem $mm))" for mm in mod_mem_exprs])
+                    assume!(enc, "(and $reach $neq_mem)",
+                            "(= (select $ndt $a_mem) (select $(pre_heap.data) $a_mem))")
+                    # Re-establish TBAA on post_heap
+                    a_post_mem = "(select $nam $(a.expr))"
+                    for (pa, _) in enc.arrays
+                        pa.expr == a.expr && continue
+                        _assert_mem_tbaa!(enc, reach, a_post_mem, a.eltype, "(select $nam $(pa.expr))", pa.eltype)
                     end
                 end
-                push!(written_targets, (owner, elT))
+                for (m, _) in enc.memories
+                    neq_mem = _and_expr(["(not (= $(m.expr) $mm))" for mm in mod_mem_exprs])
+                    assume!(enc, "(and $reach $neq_mem)",
+                            "(= (select $ndt $(m.expr)) (select $(pre_heap.data) $(m.expr)))")
+                end
+            end
+        else
+            post_heap = _havoc_all_heap!(enc, idx, reach)
+        end
+    end
+
+    if established && !isempty(cmeta.ensures)
+        ens_arg_ts = (res_t, pred_arg_ts...)
+        ens_svs = SymVal[ret_sv, pred_svs...]
+        for cl in cmeta.ensures
+            p_expr, _ = _encode_predicate_clause(enc, cl.pred_fn, ens_arg_ts, ens_svs, pre_heap, post_heap)
+            if p_expr !== nothing
+                assume!(enc, reach, p_expr)
             end
         end
     end
-    return (written_targets=written_targets, has_havoc=has_havoc, havoc_reason=havoc_reason)
+
+    return post_heap
 end
 
-struct _InductiveCand
-    kind::Symbol         # :var_lb | :var_ub | :phi_diff | :sum_lb | :sum_ub
-    phi1_id::Int         # primary header phi SSA id
-    phi2_id::Int         # secondary header phi SSA id (0 for :var_lb / :var_ub)
-    bound1::AbstractTerm # bound for :var_lb/:var_ub, e1 for :sum_lb, upper u for :sum_ub, ConstTerm(0) for :phi_diff
-    bound2::AbstractTerm # e2 for :sum_lb, ConstTerm(0) otherwise
-    offset::Int64        # c for :phi_diff (phi1 - phi2 <= c) or :sum_ub (phi1 + phi2 <= bound1 + c)
-end
+# ============================================================================
+# 8. Houdini Inductive Loop Invariant Synthesis & Loop Encoding
+# ============================================================================
 
-function _phi_back_term(ir::IRCode, phi::PhiNode, bp::Int)
-    for k in 1:length(phi.edges)
-        if Int(phi.edges[k]) == bp && isassigned(phi.values, k)
-            v = _unwrap_trivial_phi(ir, phi.values[k])
-            return _val_to_term(v)
+function _trace_memref_owner_arr(enc::SMTEncoder, val)
+    seen = Set{Int}()
+    cur = val
+    for _ in 1:8
+        if cur isa Argument
+            sv = _resolve_val(enc, cur, enc.entry_heap)
+            return (sv.kind === :arr || sv.kind === :mem) ? sv : nothing
+        elseif cur isa SSAValue
+            cur.id in seen && return nothing
+            push!(seen, cur.id)
+            sv = enc.ssa_vals[cur.id]
+            (sv.kind === :arr || sv.kind === :mem) && return sv
+            st = enc.ir.stmts.stmt[cur.id]
+            if Meta.isexpr(st, :call)
+                callee = _resolve_callee(st, enc.ir)
+                args = _call_args(st)
+                if (callee === Core.memoryrefnew || callee === Core.getfield) && !isempty(args)
+                    cur = args[1]
+                    continue
+                end
+            elseif st isa PiNode
+                cur = st.val
+                continue
+            end
+            return nothing
+        else
+            return nothing
         end
     end
     return nothing
 end
 
-function _check_cand(st::FactState, c::_InductiveCand, val1::AbstractTerm, val2::Union{AbstractTerm, Nothing}=nothing)
-    if c.kind === :var_lb
-        return _proves_le(st, c.bound1, val1)
-    elseif c.kind === :var_ub
-        return _proves_le(st, val1, c.bound1)
-    elseif c.kind === :phi_diff
-        val2 === nothing && return false
-        return _proves_diff(st, val1, val2, c.offset)
-    elseif c.kind === :sum_lb
-        val2 === nothing && return false
-        # Prove `val1 + val2 >= phi1 + phi2` (which by IH >= bound1 + bound2):
-        # `(phi1 - val1) + (phi2 - val2) <= 0`
-        d1 = _best_diff(st, SSATerm(c.phi1_id), val1)
-        d2 = _best_diff(st, SSATerm(c.phi2_id), val2)
-        if d1 !== nothing && d2 !== nothing
-            s = _safe_add_diff(d1, d2)
-            s !== nothing && s <= 0 && return true
-        end
-        return false
-    elseif c.kind === :sum_ub
-        val2 === nothing && return false
-        return _proves_sum_upper(st, val1, val2, c.bound1, c.offset)
-    end
-    return false
-end
-
-function _apply_cand!(st::FactState, c::_InductiveCand)
-    pt1 = SSATerm(c.phi1_id)
-    if c.kind === :var_lb
-        _add_diff!(st, c.bound1, pt1, Int64(0))
-    elseif c.kind === :var_ub
-        _add_diff!(st, pt1, c.bound1, Int64(0))
-    elseif c.kind === :phi_diff
-        _add_diff!(st, pt1, SSATerm(c.phi2_id), c.offset)
-    elseif c.kind === :sum_lb
-        push!(st.sum_lower, (pt1, SSATerm(c.phi2_id), c.bound1, c.bound2))
-    elseif c.kind === :sum_ub
-        _add_sum_upper!(st, pt1, SSATerm(c.phi2_id), c.bound1, c.offset)
-    end
-    return st
-end
-
-function _apply_all_cands!(st::FactState, cands::Vector{_InductiveCand})
-    for c in cands
-        c.kind === :sum_lb || _apply_cand!(st, c)
-    end
-    for c in cands
-        c.kind === :sum_lb && _apply_cand!(st, c)
-    end
-    _propagate_sum_lower!(st)
-    return st
-end
-
-function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int},
-                                  entry_st::FactState, in_edges::Dict{Tuple{Int, Int}, FactState},
-                                  dead_edges::Set{Tuple{Int, Int}})
-    hblock = ir.cfg.blocks[header_bb]
-    cands = _InductiveCand[]
-
-    sorted_bbs = sort!(collect(body_bbs))
-    cmp_targets = Dict{Int, Vector{AbstractTerm}}()
-    for bb_idx in sorted_bbs
-        for i in ir.cfg.blocks[bb_idx].stmts
-            st = ir.stmts.stmt[i]
-            callee = _resolve_callee(st, ir)
-            args = _call_args(st)
-            length(args) == 2 || continue
-            if callee === Core.:(===) || callee === Base.Intrinsics.eq_int ||
-               callee === Base.Intrinsics.sle_int || callee === Base.Intrinsics.slt_int
-                a1 = _unwrap_trivial_phi(ir, args[1])
-                a2 = _unwrap_trivial_phi(ir, args[2])
-                if a1 isa SSAValue
-                    t2 = _val_to_term(a2)
-                    t2 !== nothing && push!(get!(cmp_targets, a1.id, AbstractTerm[]), _canon(entry_st, t2))
+function _loop_mutations(enc::SMTEncoder, loop::NaturalLoop)
+    resized_arrs = Set{String}()
+    written_objs = SymVal[]
+    resized_any = false
+    written_any = false
+    for bb_idx in loop.blocks
+        haskey(enc.region_of_bb, bb_idx) && continue
+        bb = enc.ir.cfg.blocks[bb_idx]
+        for idx in bb.stmts
+            st = enc.ir.stmts.stmt[idx]
+            if Meta.isexpr(st, :call)
+                callee = _resolve_callee(st, enc.ir)
+                args = _call_args(st)
+                if callee === Core.setfield! && length(args) >= 2
+                    fld = args[2] isa QuoteNode ? args[2].value : args[2]
+                    sv = _resolve_val(enc, args[1], enc.entry_heap)
+                    if (fld === :size || fld === :ref) && sv.kind === :arr
+                        push!(resized_arrs, sv.expr)
+                    else
+                        resized_any = true; written_any = true
+                    end
+                elseif callee === Core.memoryrefset! || callee === Core.memoryrefunset!
+                    owner = _trace_memref_owner_arr(enc, args[1])
+                    if owner !== nothing
+                        push!(written_objs, owner)
+                    else
+                        written_any = true
+                    end
+                elseif callee === Core.memorynew
+                    # allocates fresh memory only
+                elseif _is_known_pure_builtin(callee) || has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+                    # pure
+                else
+                    # Default-to-havoc for any unmodeled builtin/intrinsic/dynamic call!
+                    resized_any = true; written_any = true
                 end
-                if a2 isa SSAValue
-                    t1 = _val_to_term(a1)
-                    t1 !== nothing && push!(get!(cmp_targets, a2.id, AbstractTerm[]), _canon(entry_st, t1))
+            elseif Meta.isexpr(st, :invoke)
+                res_t = try widenconst(enc.ir.stmts.type[idx]) catch; Any end
+                res_t === Union{} && continue
+                is_ef = has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+                if !is_ef && st.args[1] isa Core.CodeInstance
+                    is_ef = (decode_effects((st.args[1]::Core.CodeInstance).ipo_purity_bits).effect_free === ALWAYS_TRUE)
                 end
-            end
-        end
-    end
-
-    # Collect known structural `LenTerm`s at `entry_st.h_size` as candidate upper bounds
-    known_lens = AbstractTerm[]
-    for t in keys(entry_st.intervals)
-        if t isa LenTerm && t.h_size == entry_st.h_size && !(t in known_lens)
-            push!(known_lens, t)
-        end
-    end
-    for ((a, b), _) in entry_st.diffs
-        if a isa LenTerm && a.h_size == entry_st.h_size && !(a in known_lens)
-            push!(known_lens, a)
-        end
-        if b isa LenTerm && b.h_size == entry_st.h_size && !(b in known_lens)
-            push!(known_lens, b)
-        end
-    end
-    for (_, (arr_t, is_vec, hs)) in entry_st.size_tuple_info
-        if is_vec && hs == entry_st.h_size
-            lt = LenTerm(arr_t, hs)
-            lt in known_lens || push!(known_lens, lt)
-        end
-    end
-
-    header_phis = Int[]
-    int_header_phis = Int[]
-    phi_entry_terms = Dict{Int, Vector{Tuple{Int, AbstractTerm}}}()
-    phi_entry_map = Dict{Int, Dict{Int, AbstractTerm}}()
-    phi_sig = Dict{Int, Tuple{Any, Any}}()
-    for idx in hblock.stmts
-        phi = ir.stmts.stmt[idx]
-        phi isa PhiNode || break
-        push!(header_phis, idx)
-        _is_int64(ir, SSAValue(idx)) && push!(int_header_phis, idx)
-        ent = Tuple{Int, AbstractTerm}[]
-        emap = Dict{Int, AbstractTerm}()
-        e_raw = Any[]
-        b_raw = Any[]
-        for k in 1:length(phi.edges)
-            isassigned(phi.values, k) || continue
-            pred = Int(phi.edges[k])
-            v = _unwrap_trivial_phi(ir, phi.values[k])
-            if pred in body_bbs
-                push!(b_raw, (pred, v))
-            else
-                push!(e_raw, (pred, v))
-                vt = _val_to_term(v)
-                if vt !== nothing
-                    push!(ent, (pred, vt))
-                    emap[pred] = vt
-                end
-            end
-        end
-        # SOUNDNESS: Only propose invariants for a header PHI if EVERY live non-body
-        # entry predecessor has a valid entry term (never drop `nothing` / `#undef` edges!).
-        complete = !(0 in hblock.preds) && all(hblock.preds) do p
-            (p in body_bbs) || ((p, header_bb) in dead_edges) || haskey(emap, p)
-        end
-        if !complete
-            empty!(ent)
-            empty!(emap)
-        end
-        phi_entry_terms[idx] = ent
-        phi_entry_map[idx] = emap
-        phi_sig[idx] = (e_raw, b_raw)
-    end
-
-    # 1. Single-variable lower/upper bound candidates
-    c0 = ConstTerm(0)
-    c1 = ConstTerm(1)
-    for idx in header_phis
-        ent = phi_entry_terms[idx]
-        isempty(ent) && continue
-
-        bound_terms = AbstractTerm[]
-        for (_, et) in ent
-            cet = _canon(entry_st, et)
-            cet in bound_terms || push!(bound_terms, cet)
-        end
-        for oid in header_phis
-            if oid == idx || phi_sig[oid] == phi_sig[idx]
-                for bt in get(cmp_targets, oid, AbstractTerm[])
-                    bt in bound_terms || push!(bound_terms, bt)
-                end
-            end
-        end
-        for lt in known_lens
-            lt in bound_terms || push!(bound_terms, lt)
-        end
-        c0 in bound_terms || push!(bound_terms, c0)
-        c1 in bound_terms || push!(bound_terms, c1)
-
-        for bt in bound_terms
-            lb_ok = true
-            for (pred, et) in ent
-                pst = get(in_edges, (pred, header_bb), entry_st)
-                if !_proves_le(pst, bt, et)
-                    lb_ok = false
-                    break
-                end
-            end
-            lb_ok && push!(cands, _InductiveCand(:var_lb, idx, 0, bt, c0, Int64(0)))
-
-            ub_ok = true
-            for (pred, et) in ent
-                pst = get(in_edges, (pred, header_bb), entry_st)
-                if !_proves_le(pst, et, bt)
-                    ub_ok = false
-                    break
-                end
-            end
-            ub_ok && push!(cands, _InductiveCand(:var_ub, idx, 0, bt, c0, Int64(0)))
-        end
-    end
-
-    # 2. 2-variable relational candidates across Int64 header PHIs (capped at 8 PHIs for O(1) cost)
-    n_int = min(length(int_header_phis), 8)
-    for i in 1:n_int
-        p1 = int_header_phis[i]
-        ent1 = phi_entry_terms[p1]
-        emap1 = phi_entry_map[p1]
-        isempty(ent1) && continue
-        for j in 1:n_int
-            i == j && continue
-            p2 = int_header_phis[j]
-            emap2 = phi_entry_map[p2]
-            length(emap1) == length(emap2) || continue
-
-            # 2a. Ordered difference invariants: `p1 < p2` (offset -1) and `p1 <= p2` (offset 0)
-            lt_ok = true
-            le_ok = true
-            all_shared = true
-            for (pred, e1) in ent1
-                if !haskey(emap2, pred)
-                    all_shared = false
-                    break
-                end
-                e2 = emap2[pred]
-                pst = get(in_edges, (pred, header_bb), entry_st)
-                _proves_diff(pst, e1, e2, Int64(-1)) || (lt_ok = false)
-                _proves_le(pst, e1, e2) || (le_ok = false)
-                (!lt_ok && !le_ok) && break
-            end
-            if all_shared
-                lt_ok && push!(cands, _InductiveCand(:phi_diff, p1, p2, c0, c0, Int64(-1)))
-                le_ok && push!(cands, _InductiveCand(:phi_diff, p1, p2, c0, c0, Int64(0)))
-            end
-
-            # Unordered pair invariants (`i < j` only): `:sum_lb` and `:sum_ub`
-            i < j || continue
-            all_shared || continue
-
-            # 2b. `:sum_lb` (`p1 + p2 >= e1 + e2`) when all entry edges agree on `(e1, e2)`
-            if length(ent1) == 1 && phi_sig[p1] != phi_sig[p2]
-                pred, e1 = ent1[1]
-                e2 = emap2[pred]
-                pst = get(in_edges, (pred, header_bb), entry_st)
-                ce1, ce2 = _canon(pst, e1), _canon(pst, e2)
-                push!(cands, _InductiveCand(:sum_lb, p1, p2, ce1, ce2, Int64(0)))
-            end
-
-            # 2c. `:sum_ub` (`p1 + p2 <= u + c`) from entry `sum_upper` bounds
-            first_pred, first_e1 = ent1[1]
-            first_pst = get(in_edges, (first_pred, header_bb), entry_st)
-            seen_su = Set{Tuple{AbstractTerm, Int64}}()
-            for ((sx, sy), (su, sc)) in first_pst.sum_upper
-                (su, sc) in seen_su && continue
-                all_su_ok = true
-                for (pred, e1) in ent1
-                    e2 = emap2[pred]
-                    pst = get(in_edges, (pred, header_bb), entry_st)
-                    if !_proves_sum_upper(pst, e1, e2, su, sc)
-                        all_su_ok = false
-                        break
+                if !is_ef
+                    mi = _invoke_mi(st)
+                    cmeta = (mi !== nothing && mi.def isa Method) ? _contract_of(mi.def::Method; world=enc.ctx.world) : nothing
+                    if cmeta !== nothing && cmeta.modifies !== nothing && cmeta.is_axiom
+                        raw_args = _call_args(st)
+                        for midx in cmeta.modifies
+                            ai = cmeta.has_self_param ? midx - 2 : midx - 1
+                            if 1 <= ai <= length(raw_args)
+                                sv = _resolve_val(enc, raw_args[ai], enc.entry_heap)
+                                if sv.kind === :arr
+                                    push!(resized_arrs, sv.expr); push!(written_objs, sv)
+                                elseif sv.kind === :mem
+                                    push!(written_objs, sv)
+                                else
+                                    resized_any = true; written_any = true
+                                end
+                            else
+                                resized_any = true; written_any = true
+                            end
+                        end
+                    else
+                        resized_any = true; written_any = true
                     end
                 end
-                if all_su_ok
-                    push!(seen_su, (su, sc))
-                    push!(cands, _InductiveCand(:sum_ub, p1, p2, su, c0, sc))
+            elseif Meta.isexpr(st, :foreigncall) || Meta.isexpr(st, :invoke_modify)
+                if !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+                    resized_any = true; written_any = true
+                end
+            elseif st isa Expr && !(st.head === :boundscheck || st.head === :new || st.head === :meta)
+                if !has_flag(enc.ir.stmts.flag[idx], IR_FLAG_EFFECT_FREE)
+                    resized_any = true; written_any = true
+                end
+            end
+        end
+    end
+    return resized_arrs, written_objs, resized_any, written_any
+end
+
+function _collect_houdini_candidates(enc::SMTEncoder, loop::NaturalLoop,
+                                     phi_ids::Vector{Int},
+                                     pre_heap::HeapState, loop_heap::HeapState,
+                                     resized_arrs::Set{String}, resized_any::Bool)
+    cands = String[]
+    cand_set = Set{String}()
+    add_cand!(s::String) = (s in cand_set || (push!(cand_set, s); push!(cands, s)))
+
+    int64_phis = Int[]
+    bool_phis = Int[]
+    for pid in phi_ids
+        sv = enc.ssa_vals[pid]
+        if sv.kind === :int && sv.bits == 64
+            push!(int64_phis, pid)
+        elseif sv.kind === :bool
+            push!(bool_phis, pid)
+        end
+    end
+
+    anchors = String["0", "1", "2"]
+    anchor_set = Set{String}(anchors)
+    add_anchor!(e::String) = (e in anchor_set || (push!(anchor_set, e); push!(anchors, e)))
+
+    for av in enc.arg_vals
+        if av.kind === :int && av.bits == 64
+            add_anchor!(av.expr)
+            add_anchor!("(+ $(av.expr) 1)")
+        end
+    end
+    if !resized_any
+        for (a, _) in enc.arrays
+            if !(a.expr in resized_arrs)
+                le = "(select $(loop_heap.arr_len) $(a.expr))"
+                add_anchor!(le)
+                add_anchor!("(+ $le 1)")
+            end
+        end
+    end
+    for (m, _) in enc.memories
+        le = "(mem_len $(m.expr))"
+        add_anchor!(le)
+        add_anchor!("(+ $le 1)")
+    end
+
+    init_of = Dict{Int, String}()
+    for pid in int64_phis
+        st = enc.ir.stmts.stmt[pid]::PhiNode
+        e_vals = String[]
+        for ep in loop.entry_preds
+            pos = findfirst(==(ep), st.edges)
+            if pos !== nothing && isassigned(st.values, pos)
+                sv = _resolve_val(enc, st.values[pos], enc.bb_exit_heap[ep])
+                if sv.kind === :int && sv.bits == 64
+                    push!(e_vals, sv.expr)
+                end
+            end
+        end
+        if length(e_vals) == 1 && length(loop.entry_preds) == 1
+            init_of[pid] = e_vals[1]
+            add_anchor!(e_vals[1])
+            add_anchor!("(+ $(e_vals[1]) 1)")
+        end
+    end
+
+    for bb_idx in loop.blocks
+        for idx in enc.ir.cfg.blocks[bb_idx].stmts
+            st = enc.ir.stmts.stmt[idx]
+            Meta.isexpr(st, :call) || continue
+            callee = _resolve_callee(st, enc.ir)
+            if callee === Core.Intrinsics.slt_int || callee === Core.Intrinsics.sle_int ||
+               callee === Core.Intrinsics.ult_int || callee === Core.Intrinsics.ule_int ||
+               callee === Core.:(===)
+                for a in _call_args(st)
+                    if a isa SSAValue && !(block_for_inst(enc.ir.cfg, a.id) in loop.blocks)
+                        sv = _resolve_val(enc, a, loop_heap)
+                        if sv.kind === :int && sv.bits == 64
+                            add_anchor!(sv.expr)
+                            add_anchor!("(+ $(sv.expr) 1)")
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    # 1. Unary bounds: `phi >= a`, `phi <= a`
+    for pid in int64_phis
+        pe = enc.ssa_vals[pid].expr
+        for a in anchors
+            add_cand!("(>= $pe $a)")
+            add_cand!("(<= $pe $a)")
+        end
+    end
+
+    # 2. Relational pair invariants between Int64 phis
+    nphi = length(int64_phis)
+    for i in 1:nphi
+        p1 = int64_phis[i]
+        e1 = enc.ssa_vals[p1].expr
+        for j in (i + 1):nphi
+            p2 = int64_phis[j]
+            e2 = enc.ssa_vals[p2].expr
+            add_cand!("(= $e1 $e2)")
+            add_cand!("(= $e1 (+ $e2 1))")
+            add_cand!("(= $e2 (+ $e1 1))")
+            add_cand!("(<= $e1 $e2)")
+            add_cand!("(<= $e2 $e1)")
+            add_cand!("(< $e1 $e2)")
+            add_cand!("(< $e2 $e1)")
+            add_cand!("(<= $e1 (+ $e2 1))")
+            add_cand!("(<= $e2 (+ $e1 1))")
+            if haskey(init_of, p1) && haskey(init_of, p2)
+                s_init = "(+ $(init_of[p1]) $(init_of[p2]))"
+                s_cur = "(+ $e1 $e2)"
+                add_cand!("(= $s_cur $s_init)")
+                add_cand!("(<= $s_cur $s_init)")
+                add_cand!("(>= $s_cur $s_init)")
+            end
+        end
+    end
+
+    # 3. Array-iterator element & quantified prefix-accumulator candidates (`checkbounds(Bool, x, perm)`!)
+    read_arrs = SymVal[]
+    read_seen = Set{String}()
+    has_ult = false
+    for bb_idx in loop.blocks
+        for idx in enc.ir.cfg.blocks[bb_idx].stmts
+            st = enc.ir.stmts.stmt[idx]
+            Meta.isexpr(st, :call) || continue
+            callee = _resolve_callee(st, enc.ir)
+            args = _call_args(st)
+            if callee === Core.memoryrefget && !isempty(args)
+                ow = _trace_memref_owner_arr(enc, args[1])
+                if ow !== nothing && ow.kind === :arr && !(ow.expr in read_seen)
+                    push!(read_seen, ow.expr)
+                    push!(read_arrs, ow)
+                end
+            elseif callee === Core.Intrinsics.ult_int
+                has_ult = true
+            end
+        end
+    end
+
+    if !isempty(read_arrs) && !isempty(bool_phis)
+        for ra in read_arrs
+            rmem = "(select $(loop_heap.arr_mem) $(ra.expr))"
+            roff = "(select $(loop_heap.arr_off) $(ra.expr))"
+            for pid in int64_phis
+                pe = enc.ssa_vals[pid].expr
+                for jid in int64_phis
+                    jid == pid && continue
+                    je = enc.ssa_vals[jid].expr
+                    # Element at logical index `je - 1` sits at absolute offset `roff + (je - 2)`
+                    add_cand!("(= $pe (select (select $(loop_heap.data) $rmem) (+ $roff (- $je 2))))")
+                end
+            end
+            if has_ult
+                for bpid in bool_phis
+                    bpe = enc.ssa_vals[bpid].expr
+                    st = enc.ir.stmts.stmt[bpid]::PhiNode
+                    all_true = !isempty(loop.entry_preds)
+                    for ep in loop.entry_preds
+                        pos = findfirst(==(ep), st.edges)
+                        if pos === nothing || !isassigned(st.values, pos) || st.values[pos] !== true
+                            all_true = false
+                            break
+                        end
+                    end
+                    all_true || continue
+                    for jid in int64_phis
+                        je = enc.ssa_vals[jid].expr
+                        for (oa, _) in enc.arrays
+                            oa.expr == ra.expr && continue
+                            len_o = "(select $(loop_heap.arr_len) $(oa.expr))"
+                            q = "(=> $bpe (forall ((_k Int)) (=> (and (<= 1 _k) (< _k (- $je 1))) (< (u64 (wrap64 (- (select (select $(loop_heap.data) $rmem) (+ $roff (- _k 1))) 1))) (u64 $len_o)))))"
+                            add_cand!(q)
+                        end
+                    end
                 end
             end
         end
@@ -2446,2072 +2421,839 @@ function _propose_loop_candidates(ir::IRCode, header_bb::Int, body_bbs::Set{Int}
     return cands
 end
 
-# ============================================================================
-# 7. Task-Local Verify Stack, Callee Cleanliness & Statement Transfer (`_step_stmt!`)
-# ============================================================================
-
-const _VERIFY_STACK_KEY = :_ContractsVerifier_verify_stack
-const _VERIFY_CYCLE_KEY = :_ContractsVerifier_cycle_hit
-# Key includes full `tt_full` (`Tuple{Core.Typeof(f), argtypes...}`) so callable structs with
-# different type parameters (`Act{Int}` vs `Act{String}`) NEVER collide in the memo cache!
-const _VERIFY_MEMO = Dict{Tuple{Any, UInt, Any}, VerificationReport}()
-
-function _get_verify_stack()
-    tls = task_local_storage()
-    st = get(tls, _VERIFY_STACK_KEY, nothing)
-    if st isa Vector{Method}
-        return st
+function _subst_smt_tokens(expr::String, mapping::Dict{String, String})
+    isempty(mapping) && return expr
+    buf = IOBuffer()
+    i = firstindex(expr)
+    last_i = lastindex(expr)
+    while i <= last_i
+        c = expr[i]
+        if c == '(' || c == ')' || isspace(c)
+            write(buf, c)
+            i = nextind(expr, i)
+        else
+            j = i
+            while j <= last_i && !(expr[j] == '(' || expr[j] == ')' || isspace(expr[j]))
+                j = nextind(expr, j)
+            end
+            tok = expr[i:prevind(expr, j)]
+            write(buf, get(mapping, tok, tok))
+            i = j
+        end
     end
-    v = Method[]
-    tls[_VERIFY_STACK_KEY] = v
-    return v
+    return String(take!(buf))
 end
 
-function _mark_verify_cycle_hit!()
-    tls = task_local_storage()
-    flags = get(tls, _VERIFY_CYCLE_KEY, nothing)
-    if flags isa Vector{Bool}
-        for i in 1:length(flags)
-            flags[i] = true
+function _phi_edge_mapping(enc::SMTEncoder, phi_ids::Vector{Int}, pred_bb::Int,
+                           loop_heap::HeapState, edge_heap::HeapState)
+    mapping = Dict{String, String}()
+    loop_heap.arr_mem != edge_heap.arr_mem && (mapping[loop_heap.arr_mem] = edge_heap.arr_mem)
+    loop_heap.arr_off != edge_heap.arr_off && (mapping[loop_heap.arr_off] = edge_heap.arr_off)
+    loop_heap.arr_len != edge_heap.arr_len && (mapping[loop_heap.arr_len] = edge_heap.arr_len)
+    loop_heap.arr_dim != edge_heap.arr_dim && (mapping[loop_heap.arr_dim] = edge_heap.arr_dim)
+    loop_heap.data    != edge_heap.data    && (mapping[loop_heap.data]    = edge_heap.data)
+    for pid in phi_ids
+        psv = enc.ssa_vals[pid]
+        (psv.kind === :int || psv.kind === :bool || psv.kind === :arr || psv.kind === :mem) || continue
+        st = enc.ir.stmts.stmt[pid]::PhiNode
+        pos = findfirst(==(pred_bb), st.edges)
+        if pos !== nothing && isassigned(st.values, pos)
+            vsv = _resolve_val(enc, st.values[pos], edge_heap)
+            if vsv.kind === psv.kind && vsv.bits == psv.bits
+                mapping[psv.expr] = vsv.expr
+                continue
+            end
         end
+        if psv.kind === :int
+            mapping[psv.expr] = fresh_int!(enc, "undef_phi$pid", psv.bits)
+        elseif psv.kind === :bool
+            mapping[psv.expr] = fresh_bool!(enc, "undef_phi$pid")
+        else
+            mapping[psv.expr] = fresh_obj_id!(enc, "undef_phi$pid")
+        end
+    end
+    return mapping
+end
+
+function _encode_natural_loop!(enc::SMTEncoder, loop::NaturalLoop, encoded::BitVector)
+    h = loop.header
+    if h == 1
+        entry_reach = "true"
+        pre_heap = enc.entry_heap
+    else
+        entry_edges = String[get(enc.edge_cond, (ep, h), "false") for ep in loop.entry_preds]
+        entry_reach = _or_expr(entry_edges)
+        pre_heap = _merge_heaps!(enc, loop.entry_preds, h)
+    end
+    enc.bb_reach[h] = entry_reach
+
+    resized_arrs, written_objs, resized_any, written_any = _loop_mutations(enc, loop)
+    am = pre_heap.arr_mem
+    ao = pre_heap.arr_off
+    al = pre_heap.arr_len
+    ad = pre_heap.arr_dim
+    if resized_any || !isempty(resized_arrs)
+        am = fresh_arr_int!(enc, "lam_h$h")
+        ao = fresh_arr_int!(enc, "lao_h$h")
+        al = fresh_arr_int!(enc, "lal_h$h")
+        ad = fresh_arr_arr_int!(enc, "lad_h$h")
+    end
+    dt = pre_heap.data
+    if written_any || !isempty(written_objs)
+        dt = fresh_arr_arr_int!(enc, "ldata_h$h")
+    end
+    loop_heap = HeapState(am, ao, al, ad, dt)
+
+    if resized_any || !isempty(resized_arrs)
+        for (a, _) in enc.arrays
+            _assert_arr_invariants!(enc, entry_reach, loop_heap, a)
+            if !resized_any && !isempty(resized_arrs)
+                neq = _and_expr(["(not (= $(a.expr) $r))" for r in resized_arrs])
+                assume!(enc, "(and $entry_reach $neq)",
+                        "(and (= (select $am $(a.expr)) (select $(pre_heap.arr_mem) $(a.expr))) (= (select $ao $(a.expr)) (select $(pre_heap.arr_off) $(a.expr))) (= (select $al $(a.expr)) (select $(pre_heap.arr_len) $(a.expr))) (= (select $ad $(a.expr)) (select $(pre_heap.arr_dim) $(a.expr))))")
+            end
+            me = "(select $am $(a.expr))"
+            for (pa, _) in enc.arrays
+                pa.expr == a.expr && continue
+                _assert_mem_tbaa!(enc, entry_reach, me, a.eltype, "(select $am $(pa.expr))", pa.eltype)
+            end
+            for (pm, _) in enc.memories
+                _assert_mem_tbaa!(enc, entry_reach, me, a.eltype, pm.expr, pm.eltype)
+            end
+        end
+    end
+    if !written_any && !isempty(written_objs)
+        w_mems = String[wo.kind === :arr ? "(select $(pre_heap.arr_mem) $(wo.expr))" : wo.expr for wo in written_objs]
+        for (a, _) in enc.arrays
+            a_mem = "(select $am $(a.expr))"
+            neq = _and_expr(["(not (= $a_mem $wm))" for wm in w_mems])
+            assume!(enc, "(and $entry_reach $neq)",
+                    "(= (select $dt $a_mem) (select $(pre_heap.data) $a_mem))")
+        end
+        for (m, _) in enc.memories
+            neq = _and_expr(["(not (= $(m.expr) $wm))" for wm in w_mems])
+            assume!(enc, "(and $entry_reach $neq)",
+                    "(= (select $dt $(m.expr)) (select $(pre_heap.data) $(m.expr)))")
+        end
+    end
+
+    phi_ids = Int[]
+    for idx in enc.ir.cfg.blocks[h].stmts
+        st = enc.ir.stmts.stmt[idx]
+        st isa PhiNode || continue
+        res_t = try widenconst(enc.ir.stmts.type[idx]) catch; Any end
+        enc.ssa_vals[idx] = _fresh_for_stmt!(enc, res_t, "lphi$idx")
+        push!(phi_ids, idx)
+    end
+
+    _encode_block_stmts!(enc, h, entry_reach, loop_heap)
+    encoded[h] = true
+
+    # Encode remaining blocks in `loop.blocks` in TRUE topological order (DAG with back-edges removed)!
+    inner_order, ok = _topo_sort_blocks(enc.ir.cfg, loop.blocks, enc.back_edges, h)
+    if !ok
+        enc.cfg_unsupported = true
+        return nothing
+    end
+    for b in inner_order
+        encoded[b] && continue
+        if haskey(enc.loop_by_header, b)
+            _encode_natural_loop!(enc, enc.loop_by_header[b], encoded)
+        else
+            _encode_single_block!(enc, b, encoded)
+        end
+    end
+
+    # Houdini fixed-point over candidate loop invariants (runs to a REAL fixpoint; drops all if cap hit!)
+    if !isempty(phi_ids) && (!isempty(loop.entry_preds) || h == 1)
+        cands = _collect_houdini_candidates(enc, loop, phi_ids, pre_heap, loop_heap, resized_arrs, resized_any)
+        houdini_timeout = min(enc.ctx.timeout_ms, 300)
+        z3_send!(enc.z3, "(set-option :timeout $houdini_timeout)")
+
+        active = String[]
+        entry_maps = Tuple{String, Dict{String, String}}[]
+        for ep in loop.entry_preds
+            ec = get(enc.edge_cond, (ep, h), "false")
+            ec == "false" && continue
+            push!(entry_maps, (ec, _phi_edge_mapping(enc, phi_ids, ep, loop_heap, enc.bb_exit_heap[ep])))
+        end
+        if h == 1 && isempty(entry_maps)
+            # Block 1 header has no incoming PhiNode edges from block 0 (no loop-carried phis from entry)
+            empty!(cands)
+        end
+        for c in cands
+            base_ok = true
+            for (ec, mp) in entry_maps
+                c_init = _subst_smt_tokens(c, mp)
+                st, _ = z3_check_sat!(enc.z3, "(and $ec (not $c_init))")
+                if st !== :unsat
+                    base_ok = false
+                    break
+                end
+            end
+            base_ok && push!(active, c)
+        end
+
+        back_maps = Tuple{String, Dict{String, String}}[]
+        for bp in loop.back_preds
+            ec = get(enc.edge_cond, (bp, h), "false")
+            ec == "false" && continue
+            push!(back_maps, (ec, _phi_edge_mapping(enc, phi_ids, bp, loop_heap, enc.bb_exit_heap[bp])))
+        end
+
+        reached_fixpoint = true
+        max_rounds = length(active) + 1
+        for round in 1:max_rounds
+            isempty(active) && break
+            inv_conj = _and_expr(active)
+            next_active = String[]
+            changed = false
+            for c in active
+                step_ok = true
+                for (ec, mp) in back_maps
+                    c_next = _subst_smt_tokens(c, mp)
+                    st, _ = z3_check_sat!(enc.z3, "(and $inv_conj $ec (not $c_next))")
+                    if st !== :unsat
+                        step_ok = false
+                        break
+                    end
+                end
+                if step_ok
+                    push!(next_active, c)
+                else
+                    changed = true
+                end
+            end
+            active = next_active
+            if !changed
+                break
+            elseif round == max_rounds
+                reached_fixpoint = false
+            end
+        end
+
+        z3_send!(enc.z3, "(set-option :timeout $(enc.ctx.timeout_ms))")
+        if reached_fixpoint
+            for c in active
+                assume!(enc, entry_reach, c)
+            end
+        end
+    end
+
+    return nothing
+end
+
+function _encode_single_block!(enc::SMTEncoder, bb_idx::Int, encoded::BitVector)
+    encoded[bb_idx] && return nothing
+    all_preds = enc.ir.cfg.blocks[bb_idx].preds
+    active_preds = Int[]
+    for p in all_preds
+        p <= 0 && (enc.cfg_unsupported = true; return nothing)
+        (p, bb_idx) in enc.back_edges && continue
+        if !encoded[p]
+            # Unencoded non-back-edge predecessor -> fail-closed!
+            enc.cfg_unsupported = true
+            return nothing
+        end
+        if haskey(enc.region_of_bb, p) && !haskey(enc.region_of_bb, bb_idx)
+            continue
+        end
+        push!(active_preds, p)
+    end
+    reach = _or_expr(String[get(enc.edge_cond, (p, bb_idx), "false") for p in active_preds])
+    enc.bb_reach[bb_idx] = reach
+    heap = _merge_heaps!(enc, active_preds, bb_idx)
+    _merge_phis!(enc, bb_idx, active_preds, heap)
+    _encode_block_stmts!(enc, bb_idx, reach, heap)
+    encoded[bb_idx] = true
+    return nothing
+end
+
+function _encode_cfg!(enc::SMTEncoder)
+    nbb = length(enc.ir.cfg.blocks)
+    all_bbs = Set{Int}(1:nbb)
+    order, ok = _topo_sort_blocks(enc.ir.cfg, all_bbs, enc.back_edges, 1)
+    if !ok
+        enc.cfg_unsupported = true
+        return nothing
+    end
+    encoded = falses(nbb)
+    for bb_idx in order
+        encoded[bb_idx] && continue
+        if haskey(enc.loop_by_header, bb_idx)
+            _encode_natural_loop!(enc, enc.loop_by_header[bb_idx], encoded)
+        elseif bb_idx == 1
+            enc.bb_reach[1] = "true"
+            _encode_block_stmts!(enc, 1, "true", enc.entry_heap)
+            encoded[1] = true
+        else
+            _encode_single_block!(enc, bb_idx, encoded)
+        end
+        enc.cfg_unsupported && return nothing
     end
     return nothing
 end
 
-function _push_cycle_tracker!()
-    tls = task_local_storage()
-    flags = get(tls, _VERIFY_CYCLE_KEY, nothing)
-    if !(flags isa Vector{Bool})
-        flags = Bool[]
-        tls[_VERIFY_CYCLE_KEY] = flags
-    end
-    push!(flags, false)
-    return flags
-end
-
-# Shared call-site contract resolution used by `_step_stmt!`, `_verify_modifies`, and `ContractsPass`.
-function _resolve_contract_call(stmt, ir::IRCode, st::FactState, world::UInt)
-    (Meta.isexpr(stmt, :invoke) && !isempty(stmt.args) && stmt.args[1] isa Core.CodeInstance) || return nothing
-    ci = stmt.args[1]::Core.CodeInstance
-    mi = get_ci_mi(ci)
-    mi.def isa Method || return nothing
-    cm = mi.def::Method
-    cmeta = _contract_of(cm; world=world)
-    cmeta === nothing && return nothing
-    raw_params = Base.unwrap_unionall(mi.specTypes).parameters
-    callee_argtypes = Tuple(raw_params[2:end])
-    args = _call_args(stmt)
-    arg_map = Dict{Int, AbstractTerm}()
-    if cmeta.has_self_param
-        pred_argtypes = Tuple(raw_params[1:end])
-        st_self = _val_to_term(stmt.args[2])
-        st_self !== nothing && (arg_map[2] = _canon(st, st_self))
-        for (ai, av) in enumerate(args)
-            at = _val_to_term(av)
-            at !== nothing && (arg_map[ai + 2] = _canon(st, at))
-        end
-    else
-        pred_argtypes = callee_argtypes
-        for (ai, av) in enumerate(args)
-            at = _val_to_term(av)
-            at !== nothing && (arg_map[ai + 1] = _canon(st, at))
-        end
-    end
-    return (ci=ci, mi=mi, method=cm, meta=cmeta,
-            callee_argtypes=callee_argtypes, pred_argtypes=pred_argtypes, arg_map=arg_map)
-end
-
-function _is_report_clean_for_callee(rep::VerificationReport)
-    rep.rcjulia_ok || return false
-    for o in rep.obligations
-        if o.status === :failed || o.status === :needs_precondition
-            return false
-        end
-        if o.status === :skipped &&
-           (o.kind === :boundscheck || o.kind === :inbounds_call || o.kind === :callee_requires || o.kind === :modifies)
-            return false
-        end
-    end
-    return true
-end
-
-# Evaluate all `@requires` clauses of callee `cmeta` against pre-call state `st_pre`.
-# Returns `(all_proved::Bool, obligations::Vector{VerificationObligation})`.
-function _check_callee_requires_at(st_pre::FactState, cmeta, callee_argtypes::Tuple,
-                                   arg_map::Dict{Int, AbstractTerm},
-                                   stmt_idx::Int, f_sym::Symbol, ln::Int;
-                                   world::UInt=Base.get_world_counter())
-    cmod = _contracts_mod()
-    obs = VerificationObligation[]
-    all_proved = true
-    for req_cl in cmeta.requires
-        pf = cmod.predicate_function(cmeta, req_cl)
-        if pf === nothing
-            all_proved = false
-            push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
-                                              "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (predicate unavailable)", "", String[]))
-            continue
-        end
-        pres = _get_pred_summary(pf, callee_argtypes, world, false, st_pre.arg_names, ln, req_cl.expr_str)
-        if pres === nothing
-            all_proved = false
-            push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
-                                              "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (predicate IR unavailable)", "", String[]))
-            continue
-        end
-        if pres.sufficient === nothing
-            all_proved = false
-            push!(obs, VerificationObligation(:callee_requires, :skipped, stmt_idx, f_sym, ln,
-                                              "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)` (outside Stage 1)", "", String[]))
-        else
-            ok = true
-            for cf in pres.sufficient
-                if !_proves_constraint(st_pre, cf, nothing, arg_map)
-                    ok = false
-                    break
-                end
-            end
-            ok || (all_proved = false)
-            push!(obs, VerificationObligation(:callee_requires, ok ? :proved : :failed, stmt_idx, f_sym, ln,
-                                              "callee `$(cmeta.func_name)` `@requires $(req_cl.expr_str)`", "", String[]))
-        end
-    end
-    return (all_proved=all_proved, obligations=obs)
-end
-
-function _step_stmt!(st::FactState, ir::IRCode, idx::Int, fallback_file::Symbol, fallback_line::Int,
-                     warnings::Vector{String}, arg_terms::Vector{ArgTerm},
-                     callee_obs::Union{Dict{Int, Vector{VerificationObligation}}, Nothing};
-                     world::UInt=Base.get_world_counter())
-    stmt = ir.stmts.stmt[idx]
-    lhs = SSATerm(idx)
-    f_sym, ln = _stmt_line_info(ir, idx, fallback_file, fallback_line)
-
-    if stmt isa PiNode
-        vt = _val_to_term(stmt.val)
-        vt !== nothing && (st.aliases[lhs] = _canon(st, vt))
-        return st
-    elseif stmt isa EnterNode
-        return st
-    end
-
-    # Track `Expr(:new, Vector{T}, ref, size_tuple)`:
-    # Sets `LenTerm(lhs, h_size) == tuple1[size_tuple]`.
-    # SOUNDNESS: `%new(Vector, ref, ...)` wraps `ref` (e.g. `vec`/`reshape`), so it is NOT
-    # fresh memory! Only copy non-aliasing pairs from `owner(ref)` (created by `memorynew`).
-    if Meta.isexpr(stmt, :new) && length(stmt.args) >= 3
-        lt = try widenconst(argextype(SSAValue(idx), ir)) catch; Any end
-        if lt <: Vector
-            sz_t = _val_to_term(stmt.args[3])
-            if sz_t !== nothing
-                csz = _canon(st, sz_t)
-                if haskey(st.tuple1_elem, csz)
-                    n_term = st.tuple1_elem[csz]
-                    lterm = LenTerm(lhs, st.h_size)
-                    _add_eq!(st, lterm, n_term)
-                    _tighten_interval!(st, lterm, Int64(0), _MAX_ARRAY_LEN)
-                end
-            end
-            ref_t = _val_to_term(stmt.args[2])
-            if ref_t !== nothing
-                rinfo = get(st.memref_owner, _canon(st, ref_t), nothing)
-                owner = rinfo !== nothing ? _canon(st, rinfo[1]) : _canon(st, ref_t)
-                st.memref_owner[lhs] = (owner, st.h_size, ConstTerm(Int64(1)))
-                for (a, b) in collect(st.non_aliasing)
-                    if a == owner
-                        push!(st.non_aliasing, (lhs, b))
-                    elseif b == owner
-                        push!(st.non_aliasing, (a, lhs))
-                    end
-                end
-            end
-            return st
-        end
-    end
-
-    callee = _resolve_callee(stmt, ir)
-    args = _call_args(stmt)
-
-    # Track `Core.tuple(n)` (1-element Int tuple for Vector `:size` field)
-    if callee === Core.tuple && length(args) == 1
-        nt = _val_to_term(args[1])
-        nt !== nothing && (st.tuple1_elem[lhs] = _canon(st, nt))
-        return st
-    end
-
-    # Track `Core.memorynew(Memory{T}, n)` -> freshly allocated Memory of length `n`!
-    if callee === Core.memorynew && length(args) >= 2
-        nt = _val_to_term(args[2])
-        if nt !== nothing
-            lterm = LenTerm(lhs, st.h_size)
-            _add_eq!(st, lterm, _canon(st, nt))
-            _tighten_interval!(st, lterm, Int64(0), _MAX_ARRAY_LEN)
-        end
-        for at in arg_terms
-            push!(st.non_aliasing, (lhs, at))
-        end
-        return st
-    end
-
-    # Track `Core.getfield` (SOUNDNESS: `LenTerm` strictly for `Vector` / `GenericMemory`,
-    # with `h_size` captured at `:size` load time!)
-    if callee === Core.getfield && length(args) >= 2
-        obj = _val_to_term(args[1])
-        fld = args[2] isa QuoteNode ? args[2].value : args[2]
-        if obj !== nothing
-            cobj = _canon(st, obj)
-            if fld === :size && _is_array_or_memory_type(ir, args[1])
-                st.size_tuple_info[lhs] = (cobj, _is_vector_type(ir, args[1]), st.h_size)
-            elseif fld === :length && _is_memory_type(ir, args[1])
-                lt = LenTerm(cobj, st.h_size)
-                st.aliases[lhs] = lt
-                _tighten_interval!(st, lt, Int64(0), _MAX_ARRAY_LEN)
-            elseif fld isa Integer && haskey(st.size_tuple_info, cobj)
-                arr_t, is_vec, loaded_hsize = st.size_tuple_info[cobj]
-                if is_vec && fld == 1
-                    lt = LenTerm(arr_t, loaded_hsize)
-                    st.aliases[lhs] = lt
-                    _tighten_interval!(st, lt, Int64(0), _MAX_ARRAY_LEN)
-                else
-                    dt = DimTerm(arr_t, Int(fld), loaded_hsize)
-                    st.aliases[lhs] = dt
-                    _tighten_interval!(st, dt, Int64(0), _MAX_DIM)
-                end
-            elseif fld === :ref && _is_array_or_memory_type(ir, args[1])
-                st.memref_owner[lhs] = (cobj, st.h_size, ConstTerm(Int64(1)))
-            end
-        end
-        return st
-    end
-
-    if callee === Core.memoryrefnew && length(args) >= 1
-        rt = _val_to_term(args[1])
-        if rt !== nothing
-            cr = _canon(st, rt)
-            base_info = get(st.memref_owner, cr, nothing)
-            if base_info === nothing && _is_memory_type(ir, args[1])
-                base_info = (cr, st.h_size, ConstTerm(Int64(1)))
-            end
-            if base_info !== nothing
-                owner_b, hsize_b, idx_b = base_info
-                if length(args) == 1
-                    st.memref_owner[lhs] = (owner_b, hsize_b, idx_b)
-                else
-                    new_idx = nothing
-                    if idx_b isa ConstTerm && idx_b.val == Int64(1) && _is_int64(ir, args[2])
-                        it = _val_to_term(args[2])
-                        it !== nothing && (new_idx = _canon(st, it))
-                    end
-                    st.memref_owner[lhs] = (owner_b, hsize_b, new_idx)
-                end
-            end
-        end
-        return st
-    end
-
-    if callee === Core.memoryrefget && length(args) >= 1
-        rt = _val_to_term(args[1])
-        if rt !== nothing
-            cr = _canon(st, rt)
-            rinfo = get(st.memref_owner, cr, nothing)
-            if rinfo !== nothing
-                owner_raw, ref_hsize, idx_term = rinfo
-                owner = _canon(st, owner_raw)
-                # SOUNDNESS: require ref is current (`ref_hsize == st.h_size`) AND slot is
-                # provably inbounds (`1 <= idx_term <= length(owner)`) before applying `elem_bounds`!
-                if ref_hsize == st.h_size && idx_term !== nothing &&
-                   haskey(st.elem_bounds, owner) &&
-                   _proves_inbounds(st, idx_term, LenTerm(owner, st.h_size))
-                    eb = st.elem_bounds[owner]
-                    if eb.h_size == st.h_size && eb.h_data == _data_ver(st, eb.elem_type)
-                        _add_diff!(st, eb.lo, lhs, Int64(0))
-                        _add_diff!(st, lhs, eb.hi, Int64(0))
-                        st.established_notes[lhs] = "loaded from $(_term_name(st, owner)) ($(eb.desc))"
-                    end
-                end
-            end
-        end
-        return st
-    end
-
-    # Arithmetic & bitwise intrinsics (overflow-safe `Int64`)
-    if callee === Base.Intrinsics.bitcast && length(args) == 2
-        vt = _val_to_term(args[2])
-        vt !== nothing && (st.bool_exprs[idx] = (:bitcast_uint, _canon(st, vt)))
-        return st
-    elseif callee === Base.Intrinsics.sub_int && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing
-            t1, t2 = _canon(st, t1), _canon(st, t2)
-            if t2 isa ConstTerm
-                base1, off1 = (t1 isa SSATerm && haskey(st.raw_affine, t1.id)) ? st.raw_affine[t1.id] : (t1, Int64(0))
-                noff, ovf_a = Base.Checked.sub_with_overflow(off1, t2.val)
-                !ovf_a && (st.raw_affine[idx] = (base1, noff))
-            end
-            t2 isa ConstTerm && t2.val == 1 && (st.bool_exprs[idx] = (:sub1, t1))
-            t2_le_t1 = _proves_le(st, t2, t1)
-            if t2_le_t1
-                st.unsigned_diff[lhs] = (t1, t2)
-            end
-            lo1, hi1 = _get_interval(st, t1)
-            lo2, hi2 = _get_interval(st, t2)
-            rlo, o1 = Base.Checked.sub_with_overflow(lo1, hi2)
-            rhi, o2 = Base.Checked.sub_with_overflow(hi1, lo2)
-            exact_sub = false
-            exact_lo = typemin(Int64)
-            exact_hi = typemax(Int64)
-            if t2_le_t1 && _proves_le(st, t1, t2)
-                exact_sub = true
-                exact_lo = Int64(0)
-                exact_hi = Int64(0)
-            elseif !o1 && !o2
-                exact_sub = true
-                exact_lo = t2_le_t1 ? max(rlo, Int64(0)) : rlo
-                exact_hi = rhi
-            elseif t2_le_t1 && lo1 >= 0 && lo2 >= 0
-                # `0 <= t2 <= t1 <= hi1 <= typemax(Int64)` => `0 <= t1 - t2 <= hi1 - lo2 <= hi1` (no overflow!)
-                exact_sub = true
-                exact_lo = Int64(0)
-                exact_hi = !o2 ? rhi : hi1
-            end
-            if exact_sub
-                _tighten_interval!(st, lhs, exact_lo, exact_hi)
-                if t2 isa ConstTerm
-                    t2.val != typemin(Int64) && _add_diff!(st, lhs, t1, -t2.val)
-                    _add_diff!(st, t1, lhs, t2.val)
-                else
-                    lo2 >= 0 && _add_diff!(st, lhs, t1, -lo2)
-                    _add_sum_upper!(st, lhs, t2, t1, Int64(0))
-                    # Sum-upper cancellation: if `t1 + other <= su + sc` and `z == other + w + aoff`
-                    # with `w - t2 <= dw`, then `lhs + z == (t1 - t2) + (other + w + aoff) <= su + sc + dw + aoff`!
-                    if !isempty(st.sum_upper) && !isempty(st.add_decomp)
-                        for ((sx, sy), (su, sc)) in collect(st.sum_upper)
-                            if sx == t1 || sy == t1
-                                other = sx == t1 ? sy : sx
-                                for (z, (ax, ay, aoff)) in st.add_decomp
-                                    w = ax == other ? ay : (ay == other ? ax : nothing)
-                                    w === nothing && continue
-                                    dw = _best_diff(st, w, t2)
-                                    dw === nothing && continue
-                                    d1 = _safe_add_diff(dw, aoff)
-                                    d2 = d1 === nothing ? nothing : _safe_add_diff(sc, d1)
-                                    if d2 !== nothing && d2 <= Int64(1024)
-                                        _add_sum_upper!(st, lhs, z, su, d2)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-        end
-        return st
-    elseif callee === Base.Intrinsics.add_int && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing
-            t1, t2 = _canon(st, t1), _canon(st, t2)
-            if t2 isa ConstTerm
-                base1, off1 = (t1 isa SSATerm && haskey(st.raw_affine, t1.id)) ? st.raw_affine[t1.id] : (t1, Int64(0))
-                noff, ovf_a = Base.Checked.add_with_overflow(off1, t2.val)
-                !ovf_a && (st.raw_affine[idx] = (base1, noff))
-            elseif t1 isa ConstTerm
-                base2, off2 = (t2 isa SSATerm && haskey(st.raw_affine, t2.id)) ? st.raw_affine[t2.id] : (t2, Int64(0))
-                noff, ovf_a = Base.Checked.add_with_overflow(off2, t1.val)
-                !ovf_a && (st.raw_affine[idx] = (base2, noff))
-            end
-            lo1, hi1 = _get_interval(st, t1)
-            lo2, hi2 = _get_interval(st, t2)
-            if lo1 >= 0 && lo2 >= 0
-                st.nonneg_sum[lhs] = (t1, t2)
-            end
-
-            # Midpoint pattern: `lo + ((hi - lo) >>> 1)` when `lo <= hi` (never overflows Int64!)
-            hd_pair = nothing
-            if haskey(st.half_diff, t2) && st.half_diff[t2][2] == t1
-                hd_pair = st.half_diff[t2]
-            elseif haskey(st.half_diff, t1) && st.half_diff[t1][2] == t2
-                hd_pair = st.half_diff[t1]
-            end
-            if hd_pair !== nothing
-                hi_m, lo_m = hd_pair
-                _add_diff!(st, lo_m, lhs, Int64(0))
-                _add_diff!(st, lhs, hi_m, Int64(0))
-                _proves_lt(st, lo_m, hi_m) && _add_diff!(st, lhs, hi_m, Int64(-1))
-                _proves_diff(st, lo_m, hi_m, Int64(-2)) && _add_diff!(st, lo_m, lhs, Int64(-1))
-                _tighten_interval!(st, lhs, _get_interval(st, lo_m)[1], _get_interval(st, hi_m)[2])
-                st.midpoint_upper[lhs] = (lo_m, hi_m)
-            end
-
-            # Sum-upper overflow-free addition: if `t1 + t2 <= su + rhs_off` and `lo1 + lo2` / `hi(su) + rhs_off` don't overflow
-            if !isempty(st.sum_upper) && !(t1 isa ConstTerm) && !(t2 isa ConstTerm)
-                rlo_s, o_lo_s = Base.Checked.add_with_overflow(lo1, lo2)
-                if !o_lo_s
-                    for ((sx, sy), (su, sc)) in collect(st.sum_upper)
-                        d_tot = nothing
-                        d1 = _best_diff(st, t1, sx)
-                        d2 = _best_diff(st, t2, sy)
-                        if d1 !== nothing && d2 !== nothing
-                            d12 = _safe_add_diff(d1, d2)
-                            s = d12 === nothing ? nothing : _safe_add_diff(sc, d12)
-                            s !== nothing && (d_tot = s)
-                        end
-                        e1 = _best_diff(st, t1, sy)
-                        e2 = _best_diff(st, t2, sx)
-                        if e1 !== nothing && e2 !== nothing
-                            e12 = _safe_add_diff(e1, e2)
-                            s = e12 === nothing ? nothing : _safe_add_diff(sc, e12)
-                            if s !== nothing && (d_tot === nothing || s < d_tot)
-                                d_tot = s
-                            end
-                        end
-                        d_tot === nothing && continue
-                        d_tot <= Int64(1024) || continue
-                        hi_u = _get_interval(st, su)[2]
-                        rhi_s, o_hi_s = Base.Checked.add_with_overflow(hi_u, d_tot)
-                        if !o_hi_s
-                            _tighten_interval!(st, lhs, rlo_s, rhi_s)
-                            _add_diff!(st, lhs, su, d_tot)
-                            lo2 >= 0 && _add_diff!(st, t1, lhs, -lo2)
-                            lo1 >= 0 && _add_diff!(st, t2, lhs, -lo1)
-                            st.add_decomp[lhs] = (t1, t2, Int64(0))
-                        end
-                    end
-                end
-            end
-
-            rlo, o1 = Base.Checked.add_with_overflow(lo1, lo2)
-            rhi, o2 = Base.Checked.add_with_overflow(hi1, hi2)
-            if !o1 && !o2
-                _tighten_interval!(st, lhs, rlo, rhi)
-                if t2 isa ConstTerm
-                    _add_diff!(st, lhs, t1, t2.val)
-                    t2.val != typemin(Int64) && _add_diff!(st, t1, lhs, -t2.val)
-                    if haskey(st.add_decomp, t1)
-                        ax, ay, aoff = st.add_decomp[t1]
-                        noff = _safe_add_diff(aoff, t2.val)
-                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
-                    end
-                elseif t1 isa ConstTerm
-                    _add_diff!(st, lhs, t2, t1.val)
-                    t1.val != typemin(Int64) && _add_diff!(st, t2, lhs, -t1.val)
-                    if haskey(st.add_decomp, t2)
-                        ax, ay, aoff = st.add_decomp[t2]
-                        noff = _safe_add_diff(aoff, t1.val)
-                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
-                    end
-                else
-                    st.add_decomp[lhs] = (t1, t2, Int64(0))
-                end
-            elseif t2 isa ConstTerm && t2.val == 1
-                can_no_ovf = hi1 < typemax(Int64)
-                if !can_no_ovf
-                    for ((x, _), c) in st.diffs
-                        if x == t1 && c <= -1
-                            can_no_ovf = true
-                            break
-                        end
-                    end
-                end
-                if can_no_ovf
-                    _add_diff!(st, lhs, t1, Int64(1))
-                    _add_diff!(st, t1, lhs, Int64(-1))
-                    lo1 > typemin(Int64) && _tighten_interval!(st, lhs, lo1 + 1, typemax(Int64))
-                    if haskey(st.add_decomp, t1)
-                        ax, ay, aoff = st.add_decomp[t1]
-                        noff = _safe_add_diff(aoff, Int64(1))
-                        noff !== nothing && (st.add_decomp[lhs] = (ax, ay, noff))
-                    end
-                end
-            end
-        end
-        return st
-    elseif (callee === Base.Intrinsics.lshr_int || callee === Base.Intrinsics.ashr_int) && length(args) == 2 &&
-           _is_int64(ir, args[1])
-        t1 = _val_to_term(args[1])
-        if t1 !== nothing && args[2] isa Integer && args[2] >= 0 && args[2] < 64
-            t1 = _canon(st, t1)
-            sh = Int(args[2])
-            if callee === Base.Intrinsics.lshr_int && sh == 1
-                if haskey(st.unsigned_diff, t1)
-                    hi_d, lo_d = st.unsigned_diff[t1]
-                    _tighten_interval!(st, lhs, Int64(0), typemax(Int64))
-                    st.half_diff[lhs] = (hi_d, lo_d)
-                end
-                if haskey(st.nonneg_sum, t1)
-                    a, b = st.nonneg_sum[t1]
-                    _tighten_interval!(st, lhs, Int64(0), typemax(Int64))
-                    if _proves_le(st, a, b)
-                        _add_diff!(st, a, lhs, Int64(0))
-                        _add_diff!(st, lhs, b, Int64(0))
-                        _proves_lt(st, a, b) && _add_diff!(st, lhs, b, Int64(-1))
-                        _proves_diff(st, a, b, Int64(-2)) && _add_diff!(st, a, lhs, Int64(-1))
-                        st.midpoint_upper[lhs] = (a, b)
-                    elseif _proves_le(st, b, a)
-                        _add_diff!(st, b, lhs, Int64(0))
-                        _add_diff!(st, lhs, a, Int64(0))
-                        _proves_lt(st, b, a) && _add_diff!(st, lhs, a, Int64(-1))
-                        _proves_diff(st, b, a, Int64(-2)) && _add_diff!(st, b, lhs, Int64(-1))
-                        st.midpoint_upper[lhs] = (b, a)
-                    end
-                end
-            end
-            lo1, hi1 = _get_interval(st, t1)
-            if lo1 >= 0
-                _tighten_interval!(st, lhs, lo1 >>> sh, hi1 >>> sh)
-                sh >= 1 && lo1 >= 1 && _add_diff!(st, lhs, t1, Int64(-1))
-                sh >= 1 && lo1 == 0 && _add_diff!(st, lhs, t1, Int64(0))
-            end
-        end
-        return st
-    elseif (callee === Base.Intrinsics.sdiv_int || callee === Base.Intrinsics.checked_sdiv_int ||
-            callee === Base.div) && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing
-            t1, t2 = _canon(st, t1), _canon(st, t2)
-            if t2 isa ConstTerm && t2.val >= 2
-                lo1, hi1 = _get_interval(st, t1)
-                if lo1 >= 0
-                    d = t2.val
-                    _tighten_interval!(st, lhs, div(lo1, d), div(hi1, d))
-                    lo1 >= 1 && _add_diff!(st, lhs, t1, Int64(-1))
-                    lo1 == 0 && _add_diff!(st, lhs, t1, Int64(0))
-                end
-            end
-        end
-        return st
-    elseif callee === Base.midpoint && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing
-            t1, t2 = _canon(st, t1), _canon(st, t2)
-            if _proves_le(st, t1, t2)
-                _add_diff!(st, t1, lhs, Int64(0))
-                _add_diff!(st, lhs, t2, Int64(0))
-                _proves_lt(st, t1, t2) && _add_diff!(st, lhs, t2, Int64(-1))
-                _proves_diff(st, t1, t2, Int64(-2)) && _add_diff!(st, t1, lhs, Int64(-1))
-                _tighten_interval!(st, lhs, _get_interval(st, t1)[1], _get_interval(st, t2)[2])
-                st.midpoint_upper[lhs] = (t1, t2)
-            end
-        end
-        return st
-    elseif callee === Base.Intrinsics.and_int && length(args) == 2
-        t1_typ = try widenconst(argextype(args[1], ir)) catch; Any end
-        if t1_typ === Bool
-            if args[1] isa SSAValue && args[2] isa SSAValue &&
-               haskey(st.bool_exprs, args[1].id) && haskey(st.bool_exprs, args[2].id)
-                st.bool_exprs[idx] = (:and, st.bool_exprs[args[1].id], st.bool_exprs[args[2].id])
-            end
-        elseif _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-            t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-            if t1 !== nothing && t2 !== nothing
-                lo2, hi2 = _get_interval(st, t2)
-                if lo2 >= 0
-                    _tighten_interval!(st, lhs, Int64(0), hi2)
-                    _add_diff!(st, lhs, t2, Int64(0))
-                end
-            end
-        end
-        return st
-    elseif callee === Core.ifelse && length(args) == 3
-        t2, t3 = _val_to_term(args[2]), _val_to_term(args[3])
-        c_fact = args[1] isa SSAValue ? get(st.bool_exprs, args[1].id, nothing) : nothing
-        resolved = false
-        if c_fact !== nothing && c_fact[1] === :le
-            if _proves_le(st, c_fact[2], c_fact[3]) && t2 !== nothing
-                st.aliases[lhs] = _canon(st, t2)
-                resolved = true
-            elseif _proves_lt(st, c_fact[3], c_fact[2]) && t3 !== nothing
-                st.aliases[lhs] = _canon(st, t3)
-                resolved = true
-            end
-        elseif c_fact !== nothing && c_fact[1] === :lt
-            if _proves_lt(st, c_fact[2], c_fact[3]) && t2 !== nothing
-                st.aliases[lhs] = _canon(st, t2)
-                resolved = true
-            elseif _proves_le(st, c_fact[3], c_fact[2]) && t3 !== nothing
-                st.aliases[lhs] = _canon(st, t3)
-                resolved = true
-            end
-        end
-        if !resolved && t2 !== nothing && t3 !== nothing
-            c2, c3 = _canon(st, t2), _canon(st, t3)
-            lo2, hi2 = _get_interval(st, c2)
-            lo3, hi3 = _get_interval(st, c3)
-            _tighten_interval!(st, lhs, min(lo2, lo3), max(hi2, hi3))
-            # Propagate common relational bounds across both branches of `ifelse(cond, c2, c3)`
-            if _is_int64(ir, SSAValue(idx))
-                cand_tgts = Set{AbstractTerm}()
-                push!(cand_tgts, c2)
-                push!(cand_tgts, c3)
-                for ((a, b), _) in st.diffs
-                    (a == c2 || a == c3) && push!(cand_tgts, b)
-                    (b == c2 || b == c3) && push!(cand_tgts, a)
-                end
-                for tgt in cand_tgts
-                    tgt isa ConstTerm && continue
-                    d2 = _best_diff(st, c2, tgt)
-                    d3 = _best_diff(st, c3, tgt)
-                    if d2 !== nothing && d3 !== nothing
-                        dm = max(d2, d3)
-                        dm <= Int64(1024) && _add_diff!(st, lhs, tgt, dm)
-                    end
-                    e2 = _best_diff(st, tgt, c2)
-                    e3 = _best_diff(st, tgt, c3)
-                    if e2 !== nothing && e3 !== nothing
-                        em = max(e2, e3)
-                        em <= Int64(1024) && _add_diff!(st, tgt, lhs, em)
-                    end
-                end
-            end
-            if c_fact !== nothing && c_fact[1] === :le && c2 == _canon(st, c_fact[3]) &&
-               _proves_diff(st, c3, _canon(st, c_fact[2]), Int64(-1)) &&
-               _proves_ge(st, _canon(st, c_fact[2]), typemin(Int64) + 1)
-                st.bool_exprs[idx] = (:unitrange_stop, _canon(st, c_fact[2]), c2)
-            end
-        end
-        return st
-    end
-
-    cmod = _contracts_mod()
-    if callee === cmod._old && length(args) == 1
-        at = _val_to_term(args[1])
-        if at !== nothing
-            cat = _canon(st, at)
-            if cat isa LenTerm || cat isa DimTerm
-                et = EntryTerm(cat)
-                st.aliases[lhs] = et
-                _tighten_interval!(st, et, Int64(0), _MAX_DIM)
-            elseif cat isa ConstTerm
-                st.aliases[lhs] = cat
-            end
-        end
-        return st
-    end
-
-    # Boolean comparisons tracked for path-sensitivity at `GotoIfNot`
-    if callee === Base.Intrinsics.ult_int && length(args) == 2
-        a1 = args[1] isa SSAValue ? get(st.bool_exprs, args[1].id, nothing) : nothing
-        a2 = args[2] isa SSAValue ? get(st.bool_exprs, args[2].id, nothing) : nothing
-        if a1 !== nothing && a1[1] === :bitcast_uint && a2 !== nothing && a2[1] === :bitcast_uint
-            inner1 = a1[2]
-            len_t = _canon(st, a2[2])
-            if inner1 isa SSATerm && haskey(st.bool_exprs, inner1.id) && st.bool_exprs[inner1.id][1] === :sub1
-                idx_t = _canon(st, st.bool_exprs[inner1.id][2])
-                st.bool_exprs[idx] = (:ult_bounds, idx_t, len_t)
-            end
-        end
-        return st
-    elseif callee === Base.Intrinsics.slt_int && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:lt, _canon(st, t1), _canon(st, t2)))
-        return st
-    elseif callee === Base.Intrinsics.sle_int && length(args) == 2 &&
-           _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:le, _canon(st, t1), _canon(st, t2)))
-        return st
-    elseif (callee === Core.:(===) || callee === Base.Intrinsics.eq_int) && length(args) == 2
-        if args[1] isa SSAValue && args[2] isa Bool
-            if haskey(st.bool_exprs, args[1].id)
-                st.bool_exprs[idx] = args[2] ? st.bool_exprs[args[1].id] : (:not, st.bool_exprs[args[1].id])
-            elseif haskey(st.bool_phi_branches, args[1].id)
-                st.bool_phi_branches[idx] = args[2] ? st.bool_phi_branches[args[1].id] :
-                    Tuple{Bool, FactState}[(!b, bs) for (b, bs) in st.bool_phi_branches[args[1].id]]
-            end
-        elseif args[2] isa SSAValue && args[1] isa Bool
-            if haskey(st.bool_exprs, args[2].id)
-                st.bool_exprs[idx] = args[1] ? st.bool_exprs[args[2].id] : (:not, st.bool_exprs[args[2].id])
-            elseif haskey(st.bool_phi_branches, args[2].id)
-                st.bool_phi_branches[idx] = args[1] ? st.bool_phi_branches[args[2].id] :
-                    Tuple{Bool, FactState}[(!b, bs) for (b, bs) in st.bool_phi_branches[args[2].id]]
-            end
-        elseif _is_int64(ir, args[1]) && _is_int64(ir, args[2])
-            t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-            t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:eq, _canon(st, t1), _canon(st, t2)))
-        elseif callee === Core.:(===) && _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
-            t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-            t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:egal_arr, _canon(st, t1), _canon(st, t2)))
-        end
-        return st
-    elseif callee === Base.:(!==) && length(args) == 2 &&
-           _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        t1 !== nothing && t2 !== nothing && (st.bool_exprs[idx] = (:not, (:egal_arr, _canon(st, t1), _canon(st, t2))))
-        return st
-    elseif callee === Base.Intrinsics.not_int && length(args) == 1 && args[1] isa SSAValue
-        if haskey(st.bool_exprs, args[1].id)
-            st.bool_exprs[idx] = (:not, st.bool_exprs[args[1].id])
-        elseif haskey(st.bool_phi_branches, args[1].id)
-            st.bool_phi_branches[idx] = Tuple{Bool, FactState}[(!b, bs) for (b, bs) in st.bool_phi_branches[args[1].id]]
-        end
-        return st
-    elseif callee === Base.mightalias && length(args) == 2
-        t1, t2 = _val_to_term(args[1]), _val_to_term(args[2])
-        if t1 !== nothing && t2 !== nothing &&
-           _is_array_or_memory_type(ir, args[1]) && _is_array_or_memory_type(ir, args[2])
-            st.bool_exprs[idx] = (:mightalias, _canon(st, t1), _canon(st, t2), st.h_size)
-        end
-        return st
-    elseif callee === Base.checkbounds && length(args) == 3
-        a1t = try singleton_type(argextype(args[1], ir)) catch; nothing end
-        if a1t === Bool && _is_array_or_memory_type(ir, args[2])
-            tgt, idx_a = _val_to_term(args[2]), _val_to_term(args[3])
-            if tgt !== nothing && idx_a !== nothing
-                elT = _array_eltype(ir, args[3])
-                if elT <: Integer && elT !== Bool && _is_array_or_memory_type(ir, args[3])
-                    st.bool_exprs[idx] = (:checkbounds_arr, _canon(st, tgt), _canon(st, idx_a),
-                                          elT, st.h_size, _data_ver(st, elT))
-                elseif (try widenconst(argextype(args[3], ir)) catch; Any end) <: Integer
-                    st.bool_exprs[idx] = (:checkbounds_scalar, _canon(st, tgt), _canon(st, idx_a), st.h_size)
-                end
-            end
-        end
-        return st
-    end
-
-    # SOUNDNESS: For `:invoke` calls to contracted callees, check ALL callee `@requires`
-    # against the PRE-CALL state BEFORE any heap havoc! Never ingest callee `@ensures`
-    # unless EVERY callee `@requires` clause is statically proved here!
-    invoke_cm = nothing
-    invoke_cmeta = nothing
-    invoke_callee_argtypes = ()
-    invoke_pred_argtypes = ()
-    invoke_arg_map = Dict{Int, AbstractTerm}()
-    all_callee_req_proved = true
-
-    rc = _resolve_contract_call(stmt, ir, st, world)
-    if rc !== nothing
-        invoke_cm = rc.method
-        invoke_cmeta = rc.meta
-        invoke_callee_argtypes = rc.callee_argtypes
-        invoke_pred_argtypes = rc.pred_argtypes
-        invoke_arg_map = rc.arg_map
-        _record_consulted_contract!(invoke_cm, invoke_cmeta, invoke_pred_argtypes, widenconst(ir.stmts.type[idx]))
-        if !isempty(invoke_cmeta.requires)
-            req_res = _check_callee_requires_at(st, invoke_cmeta, invoke_pred_argtypes, invoke_arg_map, idx, f_sym, ln; world=world)
-            all_callee_req_proved = req_res.all_proved
-            if callee_obs !== nothing
-                callee_obs[idx] = req_res.obligations
-            end
-        end
-    end
-
-    # Capture inlined `Core.setfield!(v::Vector, :size, tuple(n))` with `0 <= n <= _MAX_DIM`.
-    # SOUNDNESS: Only mutates `v.size` (cannot change `v.ref` or any non-aliasing array),
-    # so framed havoc `_havoc_with_modifies!(st, [setfield_vec_term], ...)` preserves lengths
-    # and element bounds of provably non-aliasing arrays while updating `v`'s length cleanly.
-    setfield_vec_term = nothing
-    setfield_new_len = nothing
-    if callee === Core.setfield! && length(args) >= 3 && _is_vector_type(ir, args[1])
-        fld_sf = args[2] isa QuoteNode ? args[2].value : args[2]
-        if fld_sf === :size
-            vt_sf = _val_to_term(args[1])
-            szt_sf = _val_to_term(args[3])
-            if vt_sf !== nothing && szt_sf !== nothing
-                csz_sf = _canon(st, szt_sf)
-                if haskey(st.tuple1_elem, csz_sf)
-                    nt_sf = _canon(st, st.tuple1_elem[csz_sf])
-                    if _proves_ge(st, nt_sf, Int64(0)) && _proves_le(st, nt_sf, ConstTerm(_MAX_DIM))
-                        setfield_vec_term = _canon(st, vt_sf)
-                        setfield_new_len = nt_sf
-                    end
-                end
-            end
-        end
-    end
-
-    # Lazy recursive callee verification (shared between `@modifies` framing and `@ensures` ingestion)
-    cached_sub_rep = nothing
-    sub_rep_computed = false
-    vstack = _get_verify_stack()
-
-    # Check whether callee has an established `@modifies` frame at this call site
-    callee_mod_terms = nothing
-    callee_mod_all_arr_mem = true
-    if all_callee_req_proved && invoke_cmeta !== nothing && invoke_cmeta.modifies !== nothing
-        mod_est = invoke_cmeta.is_axiom
-        if !mod_est
-            if !sub_rep_computed
-                sub_rep_computed = true
-                if callee !== nothing && invoke_cm !== nothing
-                    if invoke_cm in vstack
-                        _mark_verify_cycle_hit!()
-                    else
-                        cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world)
-                    end
-                end
-            end
-            if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
-               _is_report_clean_for_callee(cached_sub_rep)
-                for o in cached_sub_rep.obligations
-                    if o.kind === :modifies && o.status === :proved
-                        mod_est = true
-                        break
-                    end
-                end
-            end
-        end
-        if mod_est
-            mterms = AbstractTerm[]
-            all_mapped = true
-            all_arr_mem = true
-            for k in invoke_cmeta.modifies
-                mt = get(invoke_arg_map, k, nothing)
-                if mt === nothing
-                    all_mapped = false
-                    break
-                end
-                if 1 <= k - 1 <= length(invoke_pred_argtypes)
-                    pT = invoke_pred_argtypes[k - 1]
-                    if !(pT isa Type && (pT <: Array || pT <: GenericMemory))
-                        all_arr_mem = false
-                    end
-                else
-                    all_arr_mem = false
-                end
-                push!(mterms, mt)
-            end
-            if all_mapped
-                callee_mod_terms = mterms
-                callee_mod_all_arr_mem = all_arr_mem
-            end
-        end
-    end
-
-    # Apply the shared sound effect classifier for ALL remaining statements!
-    old_h_size = st.h_size
-    eff_kind, info, elT = _classify_stmt_effect(ir, idx)
-    if eff_kind === :element_write
-        owner = info === nothing ? nothing : _canon(st, info)
-        # SOUNDNESS: for direct `memoryrefset!`/`memoryrefunset!`, verify the ref wasn't loaded
-        # before an intervening resize/havoc; stale refs must conservatively invalidate all `elT` bounds.
-        if (callee === Core.memoryrefset! || callee === Core.memoryrefunset!) && !isempty(args)
-            rt_w = _val_to_term(args[1])
-            rinfo_w = rt_w === nothing ? nothing : get(st.memref_owner, _canon(st, rt_w), nothing)
-            if rinfo_w === nothing || rinfo_w[2] != st.h_size
-                owner = nothing
-            else
-                owner = _canon(st, rinfo_w[1])
-            end
-        end
-        _record_element_write!(st, owner, elT, ln, "element store to Memory{$elT} at line $ln")
-    elseif eff_kind === :havoc
-        if setfield_vec_term !== nothing
-            _havoc_with_modifies!(st, AbstractTerm[setfield_vec_term], ln,
-                                  "setfield!(:size) at line $ln modifies $(_term_name(st, setfield_vec_term))";
-                                  all_mods_arr_mem=true, size_only=true)
-        elseif callee_mod_terms !== nothing
-            _havoc_with_modifies!(st, callee_mod_terms, ln,
-                                  "$info at line $ln modifies declared `@modifies` target(s)";
-                                  all_mods_arr_mem=callee_mod_all_arr_mem, size_only=false)
-        else
-            _havoc_all_heap!(st, ln, "$info at line $ln is not effect_free and may mutate memory")
-            if callee !== nothing && string(callee) == "threading_run"
-                push!(warnings, "line $ln: closure boundary (`Threads.@threads`) prevents propagating outer facts; consider extracting a `@contract` kernel function")
-            end
-        end
-    end
-
-    # Record post-havoc length effect for inlined `setfield!(:size, ...)` ONLY if `h_size` advanced!
-    if st.h_size > old_h_size && setfield_vec_term !== nothing && setfield_new_len !== nothing
-        new_len = LenTerm(setfield_vec_term, st.h_size)
-        _add_eq!(st, new_len, setfield_new_len)
-        _tighten_interval!(st, new_len, Int64(0), min(_get_interval(st, setfield_new_len)[2], _MAX_DIM))
-    end
-
-    # Modular cross-call contract ingestion: ONLY if ALL callee `@requires` were proved
-    # at this exact call site AND the callee's `@ensures` is established (axiom OR
-    # recursively verified with a completely clean `sub_rep`!), ingest its postcondition
-    # (including `@old(...)` snapshots resolved against `old_h_size`) strictly AFTER heap havoc!
-    if all_callee_req_proved && invoke_cmeta !== nothing && !isempty(invoke_cmeta.ensures)
-        ret_t = try widenconst(argextype(SSAValue(idx), ir)) catch; Any end
-
-        for cl in invoke_cmeta.ensures
-            # Trust rules:
-            # - `@axiom` (`is_axiom == true`): trusted once callee `@requires` are proved
-            # - `@contract` (`is_axiom == false`): untrusted; established ONLY when proved by `verify`
-            is_est = invoke_cmeta.is_axiom
-            if !is_est
-                if !sub_rep_computed
-                    sub_rep_computed = true
-                    if callee !== nothing && invoke_cm !== nothing
-                        if invoke_cm in vstack
-                            _mark_verify_cycle_hit!()
-                        else
-                            cached_sub_rep = verify(callee, invoke_callee_argtypes; world=world)
-                        end
-                    end
-                end
-                if cached_sub_rep !== nothing && cached_sub_rep.method === invoke_cm &&
-                   _is_report_clean_for_callee(cached_sub_rep)
-                    cl_desc = "`@ensures $(cl.expr_str)`"
-                    for o in cached_sub_rep.obligations
-                        if o.kind === :ensures && o.status === :proved && o.line == cl.line && o.need_desc == cl_desc
-                            is_est = true
-                            break
-                        end
-                    end
-                end
-            end
-            is_est || continue
-            pf = cmod.predicate_function(invoke_cmeta, cl)
-            pf === nothing && continue
-            pres = _get_pred_summary(pf, (ret_t, invoke_pred_argtypes...), world, true,
-                                     st.arg_names, ln,
-                                     "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)")
-            pres === nothing && continue
-            pres.necessary !== nothing && _export_state_facts!(st, pres.necessary, lhs, invoke_arg_map, ln,
-                                                               "@ensures $(cl.expr_str) of $(invoke_cmeta.func_name)";
-                                                               old_h_size=old_h_size)
-        end
-    end
-
-    return st
-end
-
-# Helper to propagate a single BB's statements and update `in_edges` + `stmt_states`
-function _run_block!(bb_idx::Int, st::FactState, ir::IRCode, in_edges::Dict{Tuple{Int, Int}, FactState},
-                     dead_edges::Set{Tuple{Int, Int}},
-                     stmt_states::Dict{Int, FactState}, fallback_file::Symbol, fallback_line::Int,
-                     warnings::Vector{String}, arg_terms::Vector{ArgTerm},
-                     callee_obs::Union{Dict{Int, Vector{VerificationObligation}}, Nothing};
-                     world::UInt=Base.get_world_counter())
-    bb = ir.cfg.blocks[bb_idx]
-    nbb = length(ir.cfg.blocks)
-
-    for idx in bb.stmts
-        stmt = ir.stmts.stmt[idx]
-        stmt isa PhiNode && continue
-
-        if Meta.isexpr(stmt, :boundscheck) || stmt isa GotoIfNot || stmt isa ReturnNode ||
-           Meta.isexpr(stmt, :invoke) || has_flag(ir.stmts.flag[idx], IR_FLAG_INBOUNDS) ||
-           _classify_stmt_effect(ir, idx)[1] !== :pure
-            stmt_states[idx] = _copy_state(st)
-        end
-
-        if stmt isa GotoIfNot
-            cond_fact = stmt.cond isa SSAValue ? get(st.bool_exprs, stmt.cond.id, nothing) : nothing
-            phi_branches = stmt.cond isa SSAValue ? get(st.bool_phi_branches, stmt.cond.id, nothing) : nothing
-            _, ln = _stmt_line_info(ir, idx, fallback_file, fallback_line)
-
-            # Check if `cond_fact` is already statically decided (dead-branch pruning!)
-            cond_known = nothing
-            if cond_fact !== nothing
-                ck = cond_fact[1]
-                if ck === :le
-                    if _proves_le(st, cond_fact[2], cond_fact[3])
-                        cond_known = true
-                    elseif _proves_lt(st, cond_fact[3], cond_fact[2])
-                        cond_known = false
-                    end
-                elseif ck === :lt
-                    if _proves_lt(st, cond_fact[2], cond_fact[3])
-                        cond_known = true
-                    elseif _proves_le(st, cond_fact[3], cond_fact[2])
-                        cond_known = false
-                    end
-                end
-            end
-
-            # Fallthrough edge (bb_idx + 1): condition is TRUE
-            if bb_idx + 1 <= nbb && (bb_idx + 1) in bb.succs
-                if cond_known === false
-                    push!(dead_edges, (bb_idx, bb_idx + 1))
-                else
-                    st_true = _copy_state(st)
-                    cond_fact !== nothing && _apply_bool_fact!(st_true, cond_fact, true, ln, "branch at line $ln")
-                    if phi_branches !== nothing
-                        t_states = FactState[bs for (b, bs) in phi_branches if b === true]
-                        if !isempty(t_states)
-                            j = _copy_state(t_states[1])
-                            for k in 2:length(t_states); j = _join_states(j, t_states[k]); end
-                            _import_pure_facts!(st_true, j)
-                        end
-                    end
-                    in_edges[(bb_idx, bb_idx + 1)] = st_true
-                end
-            end
-
-            # Taken edge (stmt.dest): condition is FALSE
-            if stmt.dest in bb.succs
-                if cond_known === true
-                    push!(dead_edges, (bb_idx, stmt.dest))
-                else
-                    st_false = _copy_state(st)
-                    cond_fact !== nothing && _apply_bool_fact!(st_false, cond_fact, false, ln, "branch at line $ln")
-                    if cond_fact !== nothing && cond_fact[1] === :eq
-                        a, b = cond_fact[2], cond_fact[3]
-                        if _proves_le(st_false, a, b)
-                            _add_diff!(st_false, a, b, Int64(-1))
-                        elseif _proves_le(st_false, b, a)
-                            _add_diff!(st_false, b, a, Int64(-1))
-                        end
-                    end
-                    if phi_branches !== nothing
-                        f_states = FactState[bs for (b, bs) in phi_branches if b === false]
-                        if !isempty(f_states)
-                            j = _copy_state(f_states[1])
-                            for k in 2:length(f_states); j = _join_states(j, f_states[k]); end
-                            _import_pure_facts!(st_false, j)
-                        end
-                    end
-                    in_edges[(bb_idx, stmt.dest)] = st_false
-                end
-            end
-        elseif stmt isa GotoNode
-            if stmt.label in bb.succs
-                in_edges[(bb_idx, stmt.label)] = _copy_state(st)
-            end
-        elseif stmt isa ReturnNode
-            # Terminal
-        else
-            _step_stmt!(st, ir, idx, fallback_file, fallback_line, warnings, arg_terms, callee_obs;
-                        world=world)
-        end
-    end
-
-    last_st = ir.stmts.stmt[bb.stmts.stop]
-    if !(last_st isa GotoNode || last_st isa GotoIfNot || last_st isa ReturnNode)
-        if bb_idx + 1 <= nbb && (bb_idx + 1) in bb.succs
-            in_edges[(bb_idx, bb_idx + 1)] = _copy_state(st)
-        end
-    end
-    return st
-end
-
-# Populate non-loop merge PhiNodes (edge-sensitive `Bool` phis, 1-entry alias phis, integer hulls + `int_phi_branches`)
-# SOUNDNESS: pass `dead_edges`; if ANY predecessor is neither in `in_edges` nor in `dead_edges`
-# (e.g., an irreducible CFG back-edge), leave the phi completely unconstrained!
-function _handle_nonloop_phis!(bb_idx::Int, st::FactState, ir::IRCode,
-                               in_edges::Dict{Tuple{Int, Int}, FactState},
-                               dead_edges::Set{Tuple{Int, Int}})
-    bb = ir.cfg.blocks[bb_idx]
-    has_catch_pred = 0 in bb.preds
-    live_preds = Int[p for p in bb.preds if p != 0 && !((p, bb_idx) in dead_edges)]
-    int_phi_edge_info = Tuple{Int, Vector{Tuple{Int, AbstractTerm, FactState}}}[]
-    for idx in bb.stmts
-        phi = ir.stmts.stmt[idx]
-        phi isa PhiNode || break
-
-        assigned = Tuple{Int, Any}[]
-        for k in 1:length(phi.edges)
-            isassigned(phi.values, k) || continue
-            push!(assigned, (Int(phi.edges[k]), phi.values[k]))
-        end
-        isempty(assigned) && continue
-
-        # Check for any unvisited non-dead predecessor (irreducible CFG guard!)
-        has_unvisited_live = false
-        for (pred, _) in assigned
-            if !haskey(in_edges, (pred, bb_idx)) && !((pred, bb_idx) in dead_edges)
-                has_unvisited_live = true
-                break
-            end
-        end
-        has_unvisited_live && continue
-
-        # 1. Single-entry alias PhiNode (Union-split / `iterate`)
-        if length(assigned) == 1
-            pred, val = assigned[1]
-            (pred, bb_idx) in dead_edges && continue
-            vt = _val_to_term(val)
-            if vt !== nothing
-                pst = in_edges[(pred, bb_idx)]
-                st.aliases[SSATerm(idx)] = _canon(pst, vt)
-            end
-            continue
-        end
-
-        # 2. Edge-sensitive `Bool` merge `PhiNode` (handles both `φ(#5 => false, #6 => true)`
-        #    and short-circuit `&&`/`||` merges like `φ(#3 => %8, #4 => false)`)!
-        phi_typ = try widenconst(argextype(SSAValue(idx), ir)) catch; Any end
-        if phi_typ === Bool
-            # SOUNDNESS: require all live predecessors to be assigned (no partial `#undef` merge!)
-            bool_covers_all = !has_catch_pred && all(p -> any(av -> av[1] == p, assigned), live_preds)
-            bool_covers_all || continue
-            branches = Tuple{Bool, FactState}[]
-            _, pln = _stmt_line_info(ir, idx, :unknown, 0)
-            for (pred, val) in assigned
-                (pred, bb_idx) in dead_edges && continue
-                pst = in_edges[(pred, bb_idx)]
-                if val isa Bool
-                    push!(branches, (val::Bool, pst))
-                elseif val isa SSAValue
-                    cf = get(pst.bool_exprs, val.id, nothing)
-                    pb = get(pst.bool_phi_branches, val.id, nothing)
-                    if cf !== nothing
-                        st_t = _copy_state(pst)
-                        _apply_bool_fact!(st_t, cf, true, pln, "phi merge")
-                        push!(branches, (true, st_t))
-                        st_f = _copy_state(pst)
-                        _apply_bool_fact!(st_f, cf, false, pln, "phi merge")
-                        push!(branches, (false, st_f))
-                    elseif pb !== nothing
-                        for (b, bs) in pb
-                            st_b = _copy_state(pst)
-                            _import_pure_facts!(st_b, bs)
-                            push!(branches, (b, st_b))
-                        end
-                    else
-                        push!(branches, (true, pst))
-                        push!(branches, (false, pst))
-                    end
-                else
-                    push!(branches, (true, pst))
-                    push!(branches, (false, pst))
-                end
-            end
-            !isempty(branches) && (st.bool_phi_branches[idx] = branches)
-            continue
-        end
-
-        # 3. Integer merge PhiNode (Int64 only!): edge-sensitive interval hull + relational diffs + branch tracking
-        _is_int64(ir, SSAValue(idx)) || continue
-        feasible = Tuple{Int, Any, FactState}[]
-        for (pred, val) in assigned
-            (pred, bb_idx) in dead_edges && continue
-            haskey(in_edges, (pred, bb_idx)) && push!(feasible, (pred, val, in_edges[(pred, bb_idx)]))
-        end
-        isempty(feasible) && continue
-
-        if length(feasible) == 1
-            _, val, pst = feasible[1]
-            vt = _val_to_term(val)
-            vt !== nothing && (st.aliases[SSATerm(idx)] = _canon(pst, vt))
-            continue
-        end
-
-        # SOUNDNESS: Only emit relational diffs / coupled `sum_upper` / `int_phi_branches`
-        # if EVERY live predecessor in `bb.preds` is covered by `feasible`! Otherwise a
-        # partial `#undef` merge PHI would bridge `1 <= x <= n` onto paths where `x` is `#undef`!
-        covers_all_live = !has_catch_pred && all(p -> any(e -> e[1] == p, feasible), live_preds)
-        if !covers_all_live
-            continue
-        end
-
-        lo_hull = typemax(Int64)
-        hi_hull = typemin(Int64)
-        any_valid = true
-        int_branches = Tuple{AbstractTerm, FactState}[]
-        edge_terms = Tuple{Int, AbstractTerm, FactState}[]
-        for (pred, val, pst) in feasible
-            vt = _val_to_term(val)
-            if vt === nothing
-                any_valid = false
-                break
-            end
-            cvt = _canon(pst, vt)
-            push!(int_branches, (cvt, pst))
-            push!(edge_terms, (pred, cvt, pst))
-            vlo, vhi = _get_interval(pst, cvt)
-            lo_hull = min(lo_hull, vlo)
-            hi_hull = max(hi_hull, vhi)
-        end
-        if any_valid && lo_hull <= hi_hull
-            _tighten_interval!(st, SSATerm(idx), lo_hull, hi_hull)
-        end
-        if any_valid && 2 <= length(int_branches) <= 4
-            st.int_phi_branches[idx] = int_branches
-            push!(int_phi_edge_info, (idx, edge_terms))
-        end
-
-        if any_valid
-            cand_targets = Set{AbstractTerm}()
-            for (cvt, pst) in int_branches
-                push!(cand_targets, cvt)
-                for ((a, b), _) in pst.diffs
-                    a == cvt && push!(cand_targets, b)
-                    b == cvt && push!(cand_targets, a)
-                end
-            end
-            for tgt in cand_targets
-                tgt isa ConstTerm && continue
-                all_le = true
-                all_ge = true
-                for (cvt, pst) in int_branches
-                    _proves_le(pst, cvt, tgt) || (all_le = false)
-                    _proves_le(pst, tgt, cvt) || (all_ge = false)
-                    (!all_le && !all_ge) && break
-                end
-                all_le && _add_diff!(st, SSATerm(idx), tgt, Int64(0))
-                all_ge && _add_diff!(st, tgt, SSATerm(idx), Int64(0))
-            end
-        end
-    end
-
-    # 4. Coupled 2-variable `sum_upper` preservation across parallel Int64 merge PHIs in the same BB
-    n_ip = min(length(int_phi_edge_info), 8)
-    for i in 1:n_ip
-        p1, et1 = int_phi_edge_info[i]
-        for j in (i + 1):n_ip
-            p2, et2 = int_phi_edge_info[j]
-            length(et1) == length(et2) || continue
-            # Build map pred -> v2 for et2
-            m2 = Dict{Int, AbstractTerm}(pred => v2 for (pred, v2, _) in et2)
-            all(e -> haskey(m2, e[1]), et1) || continue
-            # Candidate `(u, c)` bounds from the first branch's `sum_upper`
-            _, _, first_pst = et1[1]
-            seen_su = Set{Tuple{AbstractTerm, Int64}}()
-            for (_, (su, sc)) in first_pst.sum_upper
-                (su, sc) in seen_su && continue
-                all_ok = true
-                for (pred, v1, pst) in et1
-                    v2 = m2[pred]
-                    if !_proves_sum_upper(pst, v1, v2, su, sc)
-                        all_ok = false
-                        break
-                    end
-                end
-                if all_ok
-                    push!(seen_su, (su, sc))
-                    _add_sum_upper!(st, SSATerm(p1), SSATerm(p2), su, sc)
-                end
-            end
-        end
-    end
-
-    return st
-end
-
-function _join_predecessors(bb_idx::Int, ir::IRCode, in_edges::Dict{Tuple{Int, Int}, FactState},
-                            dead_edges::Set{Tuple{Int, Int}},
-                            skip_preds::Union{Set{Int}, Nothing}, arg_names::Dict{Int, Symbol},
-                            catch_bbs::Set{Int}, warnings::Vector{String})
-    bb = ir.cfg.blocks[bb_idx]
-    incoming = FactState[]
-    missing_forward_pred = false
-    for p in bb.preds
-        p == 0 && continue
-        if skip_preds !== nothing && (p in skip_preds)
-            continue
-        end
-        if (p, bb_idx) in dead_edges
-            continue
-        end
-        if haskey(in_edges, (p, bb_idx))
-            push!(incoming, in_edges[(p, bb_idx)])
-        else
-            # SOUNDNESS: never silently skip an unvisited feasible forward predecessor!
-            missing_forward_pred = true
-        end
-    end
-    if isempty(incoming) || missing_forward_pred
-        st = FactState(arg_names)
-        max_h = 0
-        for s in incoming
-            max_h = max(max_h, s.h_size)
-        end
-        # SOUNDNESS: NEVER reset to entry heap version `0` (which aliases `@old` snapshots)!
-        st.h_size = bb_idx in catch_bbs ? max(999, max_h + 1) : max(1, max_h + 1)
-        if bb_idx in catch_bbs
-            push!(warnings, "BB #$bb_idx is an exception catch block; heap facts forgotten conservatively at catch entry")
-        end
-        return st
-    end
-    st = _copy_state(incoming[1])
-    for k in 2:length(incoming)
-        st = _join_states(st, incoming[k])
-    end
-    return st
-end
-
-function _apply_loop_header_havoc!(st::FactState, ir::IRCode, header_bb::Int, body_bbs::Set{Int},
-                                   fallback_file::Symbol, fallback_line::Int)
-    hblock = ir.cfg.blocks[header_bb]
-    effs = _loop_written_effects(ir, body_bbs, st)
-    _, hln = _stmt_line_info(ir, hblock.stmts.start, fallback_file, fallback_line)
-    if effs.has_havoc
-        _havoc_all_heap!(st, hln, "loop at line $hln contains $(effs.havoc_reason) which may mutate memory")
-    else
-        for (owner_t, elT) in effs.written_targets
-            _record_element_write!(st, owner_t, elT, hln, "loop at line $hln writes to Memory{$elT}")
-        end
-    end
-    return st
-end
-
-# Main sound forward RPO abstract interpreter with inductive loop invariant verification.
-# Shared by both `ContractsVerifier` and `ContractsPass`.
-function _analyze_ircode(ir::IRCode, m::Union{Method, Nothing}, argtypes::Tuple,
-                         fallback_file::Symbol, fallback_line::Int;
-                         world::UInt=Base.get_world_counter(),
-                         allow_own_requires::Bool=true,
-                         own_meta_override=nothing)
-    cmod = _contracts_mod()
-    arg_names = _arg_names_for_method(m)
-    arg_terms = ArgTerm[ArgTerm(i) for i in 2:length(ir.argtypes)]
-    warnings = String[]
-
-    cstack, consulted = _push_consulted_tracker!()
-    try
-    # 1. Initialize entry FactState + seed type-disjoint `a !== b` pairs + ingest own `@requires`
-    entry_state = FactState(arg_names)
-    for i in 2:length(ir.argtypes)
-        ti = widenconst(ir.argtypes[i])
-        (ti isa Type && (ti <: Array || ti <: GenericMemory)) || continue
-        for j in (i + 1):length(ir.argtypes)
-            tj = widenconst(ir.argtypes[j])
-            (tj isa Type && (tj <: Array || tj <: GenericMemory)) || continue
-            if !CC.hasintersect(ti, tj)
-                push!(entry_state.not_egal, (ArgTerm(i), ArgTerm(j)))
-            end
-        end
-    end
-    own_meta = own_meta_override !== nothing ? own_meta_override :
-               (m !== nothing ? _contract_of(m; world=world) : nothing)
-    ingested_own_requires = false
-    if allow_own_requires && own_meta !== nothing
-        req_argtypes = own_meta.has_self_param ? (widenconst(ir.argtypes[1]), argtypes...) : argtypes
-        ingested_own_requires = _ingest_own_requires!(entry_state, own_meta, req_argtypes; world=world)
-    end
-
-    # 2. Compute true RPO and natural loops
-    rpo = _compute_rpo(ir.cfg)
-    loop_bodies = _find_natural_loops(ir)
-    nbb = length(ir.cfg.blocks)
-
-    catch_bbs = Set{Int}()
-    for bb_idx in 2:nbb
-        0 in ir.cfg.blocks[bb_idx].preds && push!(catch_bbs, bb_idx)
-    end
-
-    in_edges = Dict{Tuple{Int, Int}, FactState}()
-    dead_edges = Set{Tuple{Int, Int}}()
-    stmt_states = Dict{Int, FactState}()
-    callee_obs = Dict{Int, Vector{VerificationObligation}}()
-
-    verified_loop_cands = Dict{Int, Vector{_InductiveCand}}()
-    processed_headers = Set{Int}()
-
-    for bb_idx in rpo
-        if bb_idx == 1
-            st = _copy_state(entry_state)
-        else
-            body_set = get(loop_bodies, bb_idx, nothing)
-            bb_cur = ir.cfg.blocks[bb_idx]
-            all_preds_dead = !isempty(bb_cur.preds) && !(0 in bb_cur.preds)
-            if all_preds_dead
-                for p in bb_cur.preds
-                    if !((body_set !== nothing && p in body_set) || ((p, bb_idx) in dead_edges))
-                        all_preds_dead = false
-                        break
-                    end
-                end
-            end
-            if all_preds_dead
-                for s in bb_cur.succs
-                    push!(dead_edges, (bb_idx, s))
-                end
-                continue
-            end
-            st = _join_predecessors(bb_idx, ir, in_edges, dead_edges, body_set, arg_names, catch_bbs, warnings)
-        end
-
-        if haskey(loop_bodies, bb_idx) && !(bb_idx in processed_headers)
-            push!(processed_headers, bb_idx)
-            body_bbs = loop_bodies[bb_idx]
-            hblock = ir.cfg.blocks[bb_idx]
-
-            cands = _propose_loop_candidates(ir, bb_idx, body_bbs, st, in_edges, dead_edges)
-            base_header_st = _copy_state(st)
-            _apply_loop_header_havoc!(base_header_st, ir, bb_idx, body_bbs, fallback_file, fallback_line)
-
-            loop_rpo = Int[b for b in rpo if b in body_bbs]
-            back_preds = Int[p for p in hblock.preds if p in body_bbs]
-
-            for _iter in 1:8
-                trial_edges = copy(in_edges)
-                trial_dead = copy(dead_edges)
-                trial_stmts = Dict{Int, FactState}()
-                trial_warns = String[]
-
-                hst = _copy_state(base_header_st)
-                _apply_all_cands!(hst, cands)
-
-                _run_block!(bb_idx, hst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world)
-
-                for b in loop_rpo
-                    b == bb_idx && continue
-                    inner_body = get(loop_bodies, b, nothing)
-                    bst = _join_predecessors(b, ir, trial_edges, trial_dead, inner_body, arg_names, catch_bbs, trial_warns)
-                    if inner_body !== nothing
-                        _apply_loop_header_havoc!(bst, ir, b, inner_body, fallback_file, fallback_line)
-                    else
-                        _handle_nonloop_phis!(b, bst, ir, trial_edges, trial_dead)
-                    end
-                    _run_block!(b, bst, ir, trial_edges, trial_dead, trial_stmts, fallback_file, fallback_line, trial_warns, arg_terms, nothing; world=world)
-                end
-
-                surviving = _InductiveCand[]
-                for c in cands
-                    phi1 = ir.stmts.stmt[c.phi1_id]
-                    phi1 isa PhiNode || continue
-                    phi2 = c.phi2_id != 0 ? ir.stmts.stmt[c.phi2_id] : nothing
-                    (c.phi2_id != 0 && !(phi2 isa PhiNode)) && continue
-                    all_ok = true
-                    for bp in back_preds
-                        if !haskey(trial_edges, (bp, bb_idx))
-                            all_ok = false
-                            break
-                        end
-                        bp_st = trial_edges[(bp, bb_idx)]
-                        bt1 = _phi_back_term(ir, phi1, bp)
-                        bt2 = phi2 isa PhiNode ? _phi_back_term(ir, phi2, bp) : nothing
-                        if bt1 === nothing || (c.phi2_id != 0 && bt2 === nothing) ||
-                           !_check_cand(bp_st, c, bt1, bt2)
-                            all_ok = false
-                            break
-                        end
-                    end
-                    all_ok && push!(surviving, c)
-                end
-
-                if length(surviving) == length(cands)
-                    verified_loop_cands[bb_idx] = surviving
-                    break
-                end
-                cands = surviving
-                isempty(cands) && (verified_loop_cands[bb_idx] = cands; break)
-            end
-
-            final_hst = _copy_state(base_header_st)
-            _apply_all_cands!(final_hst, get(verified_loop_cands, bb_idx, _InductiveCand[]))
-            _run_block!(bb_idx, final_hst, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world)
-        else
-            if !haskey(loop_bodies, bb_idx)
-                _handle_nonloop_phis!(bb_idx, st, ir, in_edges, dead_edges)
-            end
-            _run_block!(bb_idx, st, ir, in_edges, dead_edges, stmt_states, fallback_file, fallback_line, warnings, arg_terms, callee_obs; world=world)
-        end
-    end
-
-    return (stmt_states=stmt_states, in_edges=in_edges, dead_edges=dead_edges,
-            warnings=warnings, own_meta=own_meta,
-            callee_obs=callee_obs, ingested_own_requires=ingested_own_requires,
-            consulted_contracts=consulted)
-    finally
-        pop!(cstack)
-        _merge_consulted_contracts!(consulted)
-    end
-end
-
 # ============================================================================
-# 8. Phase 0 Read-Only `@inbounds` Auditor & Single-Pass Analysis
+# 9. Counterexample Formatting, Aliasing Suggestions & Obligation Checking
 # ============================================================================
 
-# Compute all SSA use counts in a single O(N) pass over `ir.stmts`.
-function _compute_ssa_use_counts(ir::IRCode)
-    n = length(ir.stmts)
-    counts = zeros(Int, n)
-    for i in 1:n
-        stmt = ir.stmts.stmt[i]
-        stmt === nothing && continue
-        for ur in userefs(stmt)
-            v = ur[]
-            if v isa SSAValue && 1 <= v.id <= n
-                counts[v.id] += 1
-            end
+function _format_counterexample(enc::SMTEncoder, model::Dict{String, Any})
+    isempty(model) && return ""
+    parts = String[]
+    seen_mems = Dict{Any, Vector{String}}()
+    for (lbl, _, _) in enc.model_vars
+        haskey(model, lbl) || continue
+        v = model[lbl]
+        if startswith(lbl, "mem(") && endswith(lbl, ")")
+            aname = lbl[5:end-1]
+            push!(get!(seen_mems, v, String[]), aname)
+        elseif !startswith(lbl, "id(")
+            push!(parts, "$lbl = $v")
         end
     end
-    return counts
+    for (_, anames) in seen_mems
+        if length(anames) >= 2
+            push!(parts, join(anames, " & ") * " alias same Memory")
+        end
+    end
+    isempty(parts) && return ""
+    return "counterexample: " * join(parts, ", ")
 end
 
-function _phi_val_from_pred(phi::PhiNode, pred_bb::Int)
-    for k in 1:length(phi.edges)
-        if Int(phi.edges[k]) == pred_bb
-            return isassigned(phi.values, k) ? (true, phi.values[k]) : (false, nothing)
-        end
+function _suggest_noalias(enc::SMTEncoder, query::String, model::Dict{String, Any})
+    mem_groups = Dict{Any, Vector{Tuple{String, String}}}()
+    for (a, lbl) in enc.arrays
+        isempty(lbl) && continue
+        mkey = "mem($lbl)"
+        haskey(model, mkey) || continue
+        push!(get!(mem_groups, model[mkey], Tuple{String, String}[]),
+              (lbl, "(select $(enc.entry_heap.arr_mem) $(a.expr))"))
     end
-    return (false, nothing)
-end
-
-function _find_all_bounds_checks_in_region(ir::IRCode, bc_idx::Int, st_map::Dict{Int, FactState};
-                                           use_counts::Union{Vector{Int}, Nothing}=nothing,
-                                           domtree=nothing)
-    bc_bb_idx = block_for_inst(ir, bc_idx)
-    bc_bb = ir.cfg.blocks[bc_bb_idx]
-    term = ir.stmts.stmt[bc_bb.stmts.stop]
-    if !(term isa GotoIfNot && term.cond isa SSAValue && term.cond.id == bc_idx)
-        return (Any[], true)
-    end
-    # Soundness guard: `%bc` must ONLY feed this `GotoIfNot` (never an unverified
-    # `memoryrefnew` / `getfield` or return value!).
-    n_uses = use_counts !== nothing ? use_counts[bc_idx] : _compute_ssa_use_counts(ir)[bc_idx]
-    n_uses == 1 || return (Any[], true)
-    skip_bb = term.dest
-    check_bb_idx = bc_bb_idx + 1
-    check_bb_idx <= length(ir.cfg.blocks) || return (Any[], true)
-
-    dt = domtree !== nothing ? domtree : construct_domtree(ir)
-    visited = Set{Int}()
-    work = Int[check_bb_idx]
-    checks = Any[]
-    has_unrecognized_throw = false
-    throw_bbs = Set{Int}()
-
-    while !isempty(work)
-        b = pop!(work)
-        (b == skip_bb || b in visited || b in throw_bbs) && continue
-        if !dominates(dt, check_bb_idx, b)
-            # Control flow escaped outside the check region to a block other than `skip_bb`!
-            has_unrecognized_throw = true
-            continue
-        end
-        push!(visited, b)
-        bb = ir.cfg.blocks[b]
-        for i in bb.stmts
-            st = ir.stmts.stmt[i]
-            if st isa GotoIfNot
-                dest_bb = ir.cfg.blocks[st.dest]
-                dest_last = ir.stmts.stmt[dest_bb.stmts.stop]
-                dest_is_throw = dest_last isa ReturnNode && !isdefined(dest_last, :val)
-                st_at = get(st_map, i, nothing)
-                fact = (st_at !== nothing && st.cond isa SSAValue) ? get(st_at.bool_exprs, st.cond.id, nothing) : nothing
-                if dest_is_throw && fact !== nothing && fact[1] === :ult_bounds
-                    push!(checks, (check_idx=i, idx_term=fact[2], len_term=fact[3], state=st_at))
-                    push!(throw_bbs, st.dest)
-                else
-                    has_unrecognized_throw = true
-                end
-            elseif st isa ReturnNode
-                # ANY return (early value return OR unreachable/throw) inside the check region is observable!
-                has_unrecognized_throw = true
-            elseif st isa EnterNode || Meta.isexpr(st, :foreigncall) || Meta.isexpr(st, :cfunction) ||
-                   Meta.isexpr(st, :invoke_modify)
-                has_unrecognized_throw = true
-            elseif Meta.isexpr(st, :invoke) && !isempty(st.args) && st.args[1] isa Core.CodeInstance
-                eff = decode_effects((st.args[1]::Core.CodeInstance).ipo_purity_bits)
-                (eff.nothrow && eff.effect_free === ALWAYS_TRUE) || (has_unrecognized_throw = true)
-            elseif st isa Expr || st isa GlobalRef
-                # SOUNDNESS: Every non-branch expression inside `@boundscheck` must be BOTH
-                # effect-free AND provably nothrow (rejects `typeassert`, undef `getfield`, writes, etc.)!
-                is_ef = _classify_stmt_effect(ir, i)[1] === :pure
-                is_nt = has_flag(ir.stmts.flag[i], IR_FLAG_NOTHROW) ||
-                        stmt_effect_flags(CC.fallback_lattice, st, ir.stmts.type[i], ir)[3]
-                (is_ef && is_nt) || (has_unrecognized_throw = true)
-            end
-        end
-        for succ in bb.succs
-            if succ != skip_bb && !(succ in visited) && !(succ in throw_bbs)
-                push!(work, succ)
+    for (_, grp) in mem_groups
+        length(grp) < 2 && continue
+        for i in 1:length(grp), j in (i + 1):length(grp)
+            l1, m1 = grp[i]
+            l2, m2 = grp[j]
+            st, _ = z3_check_sat!(enc.z3, "(and $query (not (= $m1 $m2)))")
+            if st === :unsat
+                return "@requires !Base.mightalias($l1, $l2)"
             end
         end
     end
-
-    # SOUNDNESS: Ensure no SSA value defined inside `visited` escapes outside `visited`,
-    # and no `PhiNode` in `skip_bb` observes a different incoming value from `visited` vs `bc_bb_idx`!
-    if !has_unrecognized_throw && !isempty(visited)
-        region_defs = Set{Int}()
-        for b in visited
-            for i in ir.cfg.blocks[b].stmts
-                push!(region_defs, i)
-            end
-        end
-        for b_out in 1:length(ir.cfg.blocks)
-            (b_out in visited || b_out in throw_bbs) && continue
-            for i in ir.cfg.blocks[b_out].stmts
-                st_out = ir.stmts.stmt[i]
-                st_out === nothing && continue
-                for ur in userefs(st_out)
-                    v = ur[]
-                    if v isa SSAValue && (v.id in region_defs)
-                        has_unrecognized_throw = true
-                        break
-                    end
-                end
-                has_unrecognized_throw && break
-            end
-            has_unrecognized_throw && break
-        end
-        if !has_unrecognized_throw && 1 <= skip_bb <= length(ir.cfg.blocks)
-            skip_block = ir.cfg.blocks[skip_bb]
-            for i in skip_block.stmts
-                phi = ir.stmts.stmt[i]
-                phi isa PhiNode || break
-                has_bc, val_bc = _phi_val_from_pred(phi, bc_bb_idx)
-                for b in visited
-                    if skip_bb in ir.cfg.blocks[b].succs
-                        has_b, val_b = _phi_val_from_pred(phi, b)
-                        if has_bc != has_b || (has_bc && val_bc !== val_b)
-                            has_unrecognized_throw = true
-                            break
-                        end
-                    end
-                end
-                has_unrecognized_throw && break
-            end
-        end
-    end
-
-    return (checks, has_unrecognized_throw)
-end
-
-function _suggest_precondition(st::FactState, idx_t::AbstractTerm, len_t::AbstractTerm, ir::IRCode)
-    idx_c = _canon(st, idx_t)
-    len_c = _canon(st, len_t)
-    idx_nm = _term_name(st, idx_c)
-    len_nm = _term_name(st, len_c)
-
-    if idx_c isa SSATerm && idx_c.id <= length(ir.stmts)
-        src_stmt = ir.stmts.stmt[idx_c.id]
-        if _resolve_callee(src_stmt, ir) === Core.memoryrefget
-            args = _call_args(src_stmt)
-            rt = !isempty(args) ? _val_to_term(args[1]) : nothing
-            if rt !== nothing
-                rinfo = get(st.memref_owner, _canon(st, rt), nothing)
-                owner = rinfo !== nothing ? _canon(st, rinfo[1]) : _canon(st, rt)
-                if owner isa ArgTerm && len_c isa LenTerm && len_c.arr isa ArgTerm
-                    arr_nm = _term_name(st, len_c.arr)
-                    perm_nm = _term_name(st, owner)
-                    was_lost_alias = any(lf -> occursin("checkbounds", lf.fact_desc) && occursin("writes to Memory{", lf.reason), st.lost_facts)
-                    if was_lost_alias
-                        return "@requires !Base.mightalias(dest, $perm_nm)  # prevent aliasing with written array"
-                    end
-                    return "@requires checkbounds(Bool, $arr_nm, $perm_nm)"
-                end
-            end
-        end
-    end
-
-    if len_c isa LenTerm && len_c.arr isa ArgTerm
-        for ((a, b), c) in st.diffs
-            if a == idx_c && b isa LenTerm && b.arr isa ArgTerm && b.arr != len_c.arr && c <= 0
-                a_nm = _term_name(st, b.arr)
-                b_nm = _term_name(st, len_c.arr)
-                return "@requires length($a_nm) <= length($b_nm)"
-            end
-        end
-    end
-
-    if idx_c isa ArgTerm && len_c isa LenTerm
-        return "@requires 1 <= $idx_nm <= $len_nm"
-    end
-
     return ""
 end
 
-# Shared single-pass IR retrieval + analysis used by BOTH `audit_inbounds` and `verify`
-# so `verify` never runs `code_ircode` or `_analyze_ircode` twice!
-function _audit_and_analyze(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                            world::UInt=Base.get_world_counter())
-    fname = f isa Function ? nameof(f) : Symbol(string(f))
-    tt_full = Tuple{Core.Typeof(f), argtypes...}
-    matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
-    m = (matches !== nothing && length(matches) == 1) ? matches[1].method : (try which(f, argtypes) catch; nothing end)
-
-    irs = try
-        _get_ircode(f, argtypes; world=world)
-    catch e
-        warns = ["failed to obtain IRCode: $(typeof(e))"]
-        obs = [VerificationObligation(:inference, :failed, 0, :unknown, 0,
-                                      "inference must produce typed IRCode", "", warns)]
-        return (audit=VerificationReport(fname, m, argtypes, obs, warns, true), analyses=Any[])
+function _check_boundscheck_obligations!(enc::SMTEncoder)
+    checked_bc_ids = Set{Int}()
+    for idx in sort!(collect(keys(enc.bc_sites)))
+        push!(checked_bc_ids, idx)
+        site = enc.bc_sites[idx]
+        site.is_checked && continue
+        file, line = _stmt_location(enc.ir, idx)
+        throw_reach = _or_expr(String[enc.bb_reach[tb] for tb in site.throw_blocks])
+        status, model = z3_check_sat!(enc.z3, throw_reach; model_exprs=enc.model_vars)
+        if status === :unsat
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :proved, idx, file, line,
+                "in-bounds access", "", String[]))
+        elseif status === :sat
+            ce = _format_counterexample(enc, model)
+            sugg = _suggest_noalias(enc, throw_reach, model)
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :needs_precondition, idx, file, line,
+                "in-bounds access", sugg,
+                isempty(ce) ? String[] : String[ce]))
+        else
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :skipped, idx, file, line,
+                "in-bounds access", "", String["Z3 returned unknown/timeout"]))
+        end
     end
-    if isempty(irs)
-        warns = ["inference produced no IRCode"]
-        obs = [VerificationObligation(:inference, :failed, 0, :unknown, 0,
-                                      "inference must produce typed IRCode", "", warns)]
-        return (audit=VerificationReport(fname, m, argtypes, obs, warns, true), analyses=Any[])
+
+    for (bc_idx, reach, mem_expr, abs_off_expr) in enc.direct_memref_checks
+        push!(checked_bc_ids, bc_idx)
+        file, line = _stmt_location(enc.ir, bc_idx)
+        query = "(and $reach (not (< (u64 (wrap64 (- $abs_off_expr 1))) (u64 (mem_len $mem_expr)))))"
+        status, model = z3_check_sat!(enc.z3, query; model_exprs=enc.model_vars)
+        if status === :unsat
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :proved, bc_idx, file, line,
+                "in-bounds memoryref access", "", String[]))
+        elseif status === :sat
+            ce = _format_counterexample(enc, model)
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :needs_precondition, bc_idx, file, line,
+                "in-bounds memoryref access", "",
+                isempty(ce) ? String[] : String[ce]))
+        else
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :skipped, bc_idx, file, line,
+                "in-bounds memoryref access", "", String["Z3 returned unknown/timeout"]))
+        end
     end
 
-    obs = VerificationObligation[]
-    all_warnings = String[]
-    inference_ok = true
-    analyses = Any[]
+    for idx in 1:length(enc.ir.stmts)
+        idx in checked_bc_ids && continue
+        st = enc.ir.stmts.stmt[idx]
+        if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
+            file, line = _stmt_location(enc.ir, idx)
+            push!(enc.obligations, VerificationObligation(
+                :boundscheck, :skipped, idx, file, line,
+                "unstructured `@inbounds` boundscheck", "",
+                String["unrecognized or impure Expr(:boundscheck, false) region"]))
+        end
+    end
+end
 
-    for (match_idx, entry) in enumerate(irs)
-        ir = entry.first
-        ret_t = entry.second
-        if !(ir isa IRCode)
-            inference_ok = false
-            push!(all_warnings, "inference did not produce IRCode for matching method $(ir)")
+function _check_ensures_obligations!(enc::SMTEncoder, cmeta, argtypes::Tuple,
+                                     @nospecialize(ret_t), @nospecialize(f))
+    isempty(cmeta.ensures) && return nothing
+    pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+    pred_base_svs = cmeta.has_self_param ? enc.arg_vals : enc.arg_vals[2:end]
+    ens_arg_ts = (ret_t, pred_arg_ts...)
+
+    for cl in cmeta.ensures
+        if isempty(enc.returns)
+            push!(enc.obligations, VerificationObligation(
+                :ensures, :proved, 0, cl.file, cl.line,
+                "`@ensures $(cl.expr_str)`", "", String["no reachable normal return"]))
             continue
         end
-        cur_m = (matches !== nothing && match_idx <= length(matches)) ? matches[match_idx].method :
-                (length(irs) == 1 ? m : nothing)
-        fb_file = cur_m === nothing ? :unknown : cur_m.file
-        fb_line = cur_m === nothing ? 0 : Int(cur_m.line)
-        res = _analyze_ircode(ir, cur_m, argtypes, fb_file, fb_line; world=world)
-        append!(all_warnings, res.warnings)
-        push!(analyses, (ir=ir, ret_t=ret_t, method=cur_m, res=res))
-        stmt_states = res.stmt_states
-        use_counts = _compute_ssa_use_counts(ir)
-        dt = construct_domtree(ir)
-
-        for idx in 1:length(ir.stmts)
-            stmt = ir.stmts.stmt[idx]
-            if Meta.isexpr(stmt, :boundscheck)
-                is_false = length(stmt.args) == 1 && stmt.args[1] === false
-                is_prop  = isempty(stmt.args)
-                (is_false || is_prop) || continue
-
-                f_sym, ln = _stmt_line_info(ir, idx, fb_file, fb_line)
-                checks, has_unrec = _find_all_bounds_checks_in_region(ir, idx, stmt_states;
-                                                                      use_counts=use_counts, domtree=dt)
-                if isempty(checks) || has_unrec
-                    push!(obs, VerificationObligation(:boundscheck, :skipped, idx, f_sym, ln,
-                                                      has_unrec ? "compound or custom @boundscheck with unmodeled check" :
-                                                                  "non-vector or custom @boundscheck block",
-                                                      "", String[]))
-                    continue
-                end
-
-                st_bc = get(stmt_states, idx, checks[1].state)
-                all_proved = true
-                first_unproved = nothing
-                need_parts = String[]
-                prov = String[]
-
-                for ch in checks
-                    st_use = get(stmt_states, ch.check_idx, st_bc)
-                    nd = "1 <= $(_term_name(st_use, ch.idx_term)) <= $(_term_name(st_use, ch.len_term))"
-                    push!(need_parts, nd)
-                    if _proves_inbounds(st_use, ch.idx_term, ch.len_term)
-                        ic = _canon(st_use, ch.idx_term)
-                        haskey(st_use.established_notes, ic) && push!(prov, st_use.established_notes[ic])
-                    else
-                        all_proved = false
-                        first_unproved === nothing && (first_unproved = (ch, st_use))
-                    end
-                end
-
-                need_desc = join(need_parts, " && ")
-                if all_proved
-                    push!(obs, VerificationObligation(:boundscheck, :proved, idx, f_sym, ln, need_desc, "", unique(prov)))
+        overall = :proved
+        ce_lines = String[]
+        for (_, rcond, rval, rheap) in enc.returns
+            ens_svs = SymVal[rval, pred_base_svs...]
+            p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, ens_arg_ts, ens_svs, enc.entry_heap, rheap)
+            if p_expr === nothing
+                overall = :skipped
+                push!(ce_lines, err)
+                break
+            end
+            status, model = z3_check_sat!(enc.z3, "(and $rcond (not $p_expr))"; model_exprs=enc.model_vars)
+            if status === :unsat
+                continue
+            elseif status === :sat
+                if enc.has_unmodeled
+                    overall = :skipped
+                    append!(ce_lines, enc.unmodeled_reasons)
                 else
-                    ch, st_use = first_unproved
-                    uprov = String[]
-                    for lf in st_use.lost_facts
-                        push!(uprov, "known at line $(lf.established_line): $(lf.fact_desc)")
-                        push!(uprov, "lost at line $(lf.lost_line): $(lf.reason)")
-                    end
-                    sug = _suggest_precondition(st_use, ch.idx_term, ch.len_term, ir)
-                    status = isempty(sug) ? :failed : :needs_precondition
-                    push!(obs, VerificationObligation(:boundscheck, status, idx, f_sym, ln, need_desc, sug, uprov))
+                    overall = :failed
+                    ce = _format_counterexample(enc, model)
+                    !isempty(ce) && push!(ce_lines, ce)
                 end
-            elseif has_flag(ir.stmts.flag[idx], IR_FLAG_INBOUNDS) && (Meta.isexpr(stmt, :invoke) || Meta.isexpr(stmt, :call))
-                callee = _resolve_callee(stmt, ir)
-                (callee isa Core.Builtin || callee isa Core.IntrinsicFunction) && continue
-                f_sym, ln = _stmt_line_info(ir, idx, fb_file, fb_line)
-                cname = callee === nothing ? "dynamic call" : string(callee)
-                push!(obs, VerificationObligation(:inbounds_call, :skipped, idx, f_sym, ln,
-                                                  "uninlined `@inbounds` call to `$cname`", "", String[]))
+                break
+            else
+                overall = :skipped
+                push!(ce_lines, "Z3 returned unknown/timeout")
+                break
+            end
+        end
+        push!(enc.obligations, VerificationObligation(
+            :ensures, overall, 0, cl.file, cl.line,
+            "`@ensures $(cl.expr_str)`", "", ce_lines))
+    end
+end
+
+function _check_modifies_obligations!(enc::SMTEncoder, cmeta)
+    cmeta.modifies === nothing && return nothing
+    allowed_arrs = String[]
+    allowed_mems = String[]
+    for midx in cmeta.modifies
+        ai = cmeta.has_self_param ? midx - 1 : midx
+        if 1 <= ai <= length(enc.arg_vals)
+            sv = enc.arg_vals[ai]
+            if sv.kind === :arr
+                push!(allowed_arrs, sv.expr)
+                push!(allowed_mems, "(select $(enc.entry_heap.arr_mem) $(sv.expr))")
+            elseif sv.kind === :mem
+                push!(allowed_mems, sv.expr)
+            end
+        end
+    end
+    unlisted_arrs = Tuple{SymVal, String}[]
+    for (a, lbl) in enc.arrays
+        isempty(lbl) && continue
+        any(==(a.expr), allowed_arrs) && continue
+        push!(unlisted_arrs, (a, lbl))
+    end
+    unlisted_mems = Tuple{SymVal, String}[]
+    for (m, lbl) in enc.memories
+        isempty(lbl) && continue
+        any(==(m.expr), allowed_mems) && continue
+        push!(unlisted_mems, (m, lbl))
+    end
+
+    if enc.unknown_mutation
+        st, _ = z3_check_sat!(enc.z3, enc.unknown_mutation_cond; model_exprs=enc.model_vars)
+        if st !== :unsat
+            push!(enc.obligations, VerificationObligation(
+                :modifies, :failed, 0, cmeta.file, cmeta.line,
+                "`@modifies` frame condition", "",
+                String["unmodeled mutation may modify unlisted state"]))
+            return nothing
+        end
+    end
+
+    # Every resize must target an allowed array (catches writes to unregistered objects like `b.a` too!)
+    for (rarr, rcond) in enc.resized_arrs
+        not_allowed = isempty(allowed_arrs) ? "true" : _and_expr(["(not (= $rarr $aa))" for aa in allowed_arrs])
+        st, model = z3_check_sat!(enc.z3, "(and $rcond $not_allowed)"; model_exprs=enc.model_vars)
+        if st !== :unsat
+            ce = _format_counterexample(enc, model)
+            push!(enc.obligations, VerificationObligation(
+                :modifies, :failed, 0, cmeta.file, cmeta.line,
+                "`@modifies` frame condition (resizes unlisted array)", "",
+                isempty(ce) ? String[] : String[ce]))
+            return nothing
+        end
+    end
+
+    # Every element write must target an allowed memory (at entry OR current heap after allowed resize)
+    # AND must not alias any unlisted argument's memory!
+    for (wmem, wcond, am_heap) in enc.written_mems
+        cur_allowed_mems = copy(allowed_mems)
+        for aa in allowed_arrs
+            push!(cur_allowed_mems, "(select $am_heap $aa)")
+        end
+        not_allowed = isempty(cur_allowed_mems) ? "true" : _and_expr(["(not (= $wmem $am))" for am in cur_allowed_mems])
+        st, model = z3_check_sat!(enc.z3, "(and $wcond $not_allowed)"; model_exprs=enc.model_vars)
+        if st !== :unsat
+            ce = _format_counterexample(enc, model)
+            push!(enc.obligations, VerificationObligation(
+                :modifies, :failed, 0, cmeta.file, cmeta.line,
+                "`@modifies` frame condition (writes unlisted memory)", "",
+                isempty(ce) ? String[] : String[ce]))
+            return nothing
+        end
+        for (ua, ulbl) in unlisted_arrs
+            st2, model2 = z3_check_sat!(enc.z3, "(and $wcond (= $wmem (select $(enc.entry_heap.arr_mem) $(ua.expr))))"; model_exprs=enc.model_vars)
+            if st2 !== :unsat
+                ce = _format_counterexample(enc, model2)
+                push!(enc.obligations, VerificationObligation(
+                    :modifies, :failed, 0, cmeta.file, cmeta.line,
+                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", "",
+                    isempty(ce) ? String[] : String[ce]))
+                return nothing
+            end
+        end
+        for (um, ulbl) in unlisted_mems
+            st2, model2 = z3_check_sat!(enc.z3, "(and $wcond (= $wmem $(um.expr)))"; model_exprs=enc.model_vars)
+            if st2 !== :unsat
+                ce = _format_counterexample(enc, model2)
+                push!(enc.obligations, VerificationObligation(
+                    :modifies, :failed, 0, cmeta.file, cmeta.line,
+                    "`@modifies` frame condition (unlisted `$ulbl` may alias modified Memory)", "",
+                    isempty(ce) ? String[] : String[ce]))
+                return nothing
             end
         end
     end
 
-    if !inference_ok
-        pushfirst!(obs, VerificationObligation(:inference, :failed, 0, :unknown, 0,
-                                               "inference must produce typed IRCode", "", copy(all_warnings)))
-    end
-
-    return (audit=VerificationReport(fname, m, argtypes, obs, all_warnings, true), analyses=analyses)
-end
-
-"""
-    audit_inbounds(f, argtypes::Tuple) -> VerificationReport
-
-Read-only Phase 0 auditor for existing `@inbounds` sites in `(f, argtypes)`.
-Audits ALL matching specializations returned by `code_ircode(f, argtypes)`.
-"""
-function audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                        world::UInt=Base.get_world_counter())
-    return _audit_and_analyze(f, argtypes; world=world).audit
+    push!(enc.obligations, VerificationObligation(
+        :modifies, :proved, 0, cmeta.file, cmeta.line,
+        "`@modifies` frame condition", "", String[]))
+    return nothing
 end
 
 # ============================================================================
-# 9. Modular Verifier (`verify`)
+# 10. Top-Level Entry Points: `verify` and `audit_inbounds`
 # ============================================================================
 
-"""
-    verify(f, argtypes::Tuple) -> VerificationReport
-
-Run the Stage 1 native verifier on specialization `(f, argtypes)`.
-Fails closed: inference failure produces an explicit `:failed` obligation.
-Checks:
-1. All `@inbounds`-elided / propagated `@boundscheck` sites,
-2. Direct callees' own `@requires` obligations at `:invoke` call sites,
-3. Own `@ensures` postconditions (including `@old(length(v))`) across every reachable `ReturnNode`,
-4. RCJulia conformance of statically consumed `@requires` predicates,
-5. Inherited-contract obligations.
-"""
-function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                world::UInt=Base.get_world_counter())
-    tt_full = Tuple{Core.Typeof(f), argtypes...}
-    matches = try Base._methods_by_ftype(tt_full, -1, world) catch; nothing end
-    m_top = (matches !== nothing && length(matches) == 1) ? matches[1].method : nothing
-    own_meta = m_top !== nothing ? _contract_of(m_top; world=world) : nothing
-    memo_key = m_top !== nothing ? (tt_full, world, own_meta) : nothing
-    if memo_key !== nothing
-        cached = Base.@lock _CACHE_LOCK get(_VERIFY_MEMO, memo_key, nothing)
-        if cached !== nothing
-            _merge_consulted_contracts!(cached.consulted_contracts)
-            return cached
-        end
-    end
-
-    vstack = _get_verify_stack()
-    pushed = false
-    if m_top !== nothing && !(m_top in vstack)
-        push!(vstack, m_top)
-        pushed = true
-    end
-    cycle_flags = _push_cycle_tracker!()
-    cstack, consulted = _push_consulted_tracker!()
-    try
-        rep = _verify_impl(f, argtypes; world=world)
-        rep = VerificationReport(rep.func_name, rep.method, rep.argtypes, rep.obligations,
-                                 rep.warnings, rep.rcjulia_ok, copy(consulted))
-        hit_cycle = cycle_flags[end]
-        if memo_key !== nothing && !hit_cycle
-            Base.@lock _CACHE_LOCK begin
-                length(_VERIFY_MEMO) > 2048 && empty!(_VERIFY_MEMO)
-                _VERIFY_MEMO[memo_key] = rep
-            end
-        end
-        return rep
-    finally
-        pop!(cstack)
-        _merge_consulted_contracts!(consulted)
-        pop!(cycle_flags)
-        pushed && pop!(vstack)
-    end
-end
-
-function _is_allowed_modifies_target(st::FactState, t, allowed_args::Set{AbstractTerm}, fresh_allocs::Set{Int})
-    t === nothing && return false
-    ct = _canon(st, t)
-    (ct in allowed_args) && return true
-    (ct isa SSATerm && ct.id in fresh_allocs) && return true
-    return false
-end
-
-# Verify that every reachable mutating statement in `ir` modifies ONLY arguments listed
-# in `own_meta.modifies` (or freshly allocated local arrays), and never assigns an unknown
-# external `:ref` into any modified array (preserving caller `!mightalias` invariants).
-function _verify_modifies(ir::IRCode, own_meta, stmt_states::Dict{Int, FactState}, world::UInt)
-    own_meta.modifies === nothing && return true
-    cmod = _contracts_mod()
-    allowed_args = Set{AbstractTerm}(ArgTerm(own_meta.has_self_param ? k - 1 : k) for k in own_meta.modifies)
-
-    # Identify strictly fresh local allocations (`Core.memorynew` and `Vector`s constructed from them)
-    fresh_allocs = Set{Int}()
-    for idx in 1:length(ir.stmts)
-        stmt = ir.stmts.stmt[idx]
-        callee = _resolve_callee(stmt, ir)
-        args = _call_args(stmt)
-        if callee === Core.memorynew
-            push!(fresh_allocs, idx)
-        elseif callee === Core.memoryrefnew && !isempty(args) && args[1] isa SSAValue && (args[1].id in fresh_allocs)
-            push!(fresh_allocs, idx)
-        elseif Meta.isexpr(stmt, :new) && length(stmt.args) >= 2 &&
-               _is_array_or_memory_type(ir, SSAValue(idx)) &&
-               stmt.args[2] isa SSAValue && (stmt.args[2].id in fresh_allocs)
-            push!(fresh_allocs, idx)
-        end
-    end
-
-    vstack = _get_verify_stack()
-    for idx in 1:length(ir.stmts)
-        haskey(stmt_states, idx) || continue
-        st = stmt_states[idx]
-        eff_kind, info, _ = _classify_stmt_effect(ir, idx)
-        eff_kind === :pure && continue
-
-        if eff_kind === :element_write
-            target = info
-            stmt_w = ir.stmts.stmt[idx]
-            callee_w = _resolve_callee(stmt_w, ir)
-            args_w = _call_args(stmt_w)
-            if (callee_w === Core.memoryrefset! || callee_w === Core.memoryrefunset!) && !isempty(args_w)
-                rt_w = _val_to_term(args_w[1])
-                rinfo_w = rt_w === nothing ? nothing : get(st.memref_owner, _canon(st, rt_w), nothing)
-                target = (rinfo_w !== nothing && rinfo_w[2] == st.h_size) ? rinfo_w[1] : nothing
-            end
-            _is_allowed_modifies_target(st, target, allowed_args, fresh_allocs) || return false
-            continue
-        end
-
-        # `eff_kind === :havoc`: check allowlisted target-scoped mutations and `@modifies`-bounded callees
-        stmt = ir.stmts.stmt[idx]
-        callee = _resolve_callee(stmt, ir)
-        args = _call_args(stmt)
-
-        if callee === Core.setfield! && length(args) >= 3 && _is_vector_type(ir, args[1])
-            fld = args[2] isa QuoteNode ? args[2].value : args[2]
-            obj_t = _val_to_term(args[1])
-            if fld === :size && _is_allowed_modifies_target(st, obj_t, allowed_args, fresh_allocs)
-                continue
-            elseif fld === :ref && _is_allowed_modifies_target(st, obj_t, allowed_args, fresh_allocs) &&
-                   args[3] isa SSAValue && (args[3].id in fresh_allocs)
-                continue
-            end
+function _is_report_clean(rep::VerificationReport)
+    rep.rcjulia_ok || return false
+    for o in rep.obligations
+        if o.status === :failed || o.status === :needs_precondition ||
+           (o.status === :skipped && (o.kind === :boundscheck || o.kind === :inbounds_call ||
+            o.kind === :callee_requires || o.kind === :ensures || o.kind === :modifies ||
+            o.kind === :inference))
             return false
         end
-
-        rc_m = _resolve_contract_call(stmt, ir, st, world)
-        if rc_m !== nothing
-            cm = rc_m.method
-            cmeta = rc_m.meta
-            cmeta.modifies === nothing && return false
-            c_callee_argtypes = rc_m.callee_argtypes
-            c_pred_argtypes = rc_m.pred_argtypes
-            c_arg_map = rc_m.arg_map
-
-            if !isempty(cmeta.requires)
-                req_res = _check_callee_requires_at(st, cmeta, c_pred_argtypes, c_arg_map, idx, :unknown, 0; world=world)
-                req_res.all_proved || return false
-            end
-
-            mod_est = cmeta.is_axiom
-            if !mod_est && callee !== nothing
-                if cm in vstack
-                    _mark_verify_cycle_hit!()
-                else
-                    srep = verify(callee, c_callee_argtypes; world=world)
-                    if srep.method === cm && _is_report_clean_for_callee(srep)
-                        for o in srep.obligations
-                            if o.kind === :modifies && o.status === :proved
-                                mod_est = true
-                                break
-                            end
-                        end
-                    end
-                end
-            end
-            mod_est || return false
-
-            for k in cmeta.modifies
-                mt = get(c_arg_map, k, nothing)
-                _is_allowed_modifies_target(st, mt, allowed_args, fresh_allocs) || return false
-            end
-            continue
-        end
-
-        return false
     end
     return true
 end
 
-function _verify_impl(@nospecialize(f), @nospecialize(argtypes::Tuple);
-                      world::UInt=Base.get_world_counter())
-    cmod = _contracts_mod()
-    aa = _audit_and_analyze(f, argtypes; world=world)
-    audit = aa.audit
-    analyses = aa.analyses
-    obs = copy(audit.obligations)
+function _verify_mi(ctx::VerifyContext, mi::Core.MethodInstance, @nospecialize(f_opt);
+                    audit_only::Bool=false)
+    m = mi.def isa Method ? mi.def::Method : nothing
+    sig_u = Base.unwrap_unionall(mi.specTypes)
+    argtypes = (sig_u isa DataType && length(sig_u.parameters) >= 2) ?
+               Tuple(sig_u.parameters[2:end]) : ()
+    fname = f_opt !== nothing ? _callable_name(f_opt) : (m !== nothing ? m.name : :anonymous)
 
-    rc_ok = true
-    warnings = copy(audit.warnings)
+    if m !== nothing && !audit_only
+        key = (m, argtypes)
+        if haskey(ctx.memo, key)
+            return ctx.memo[key]
+        end
+        if key in ctx.verify_stack
+            ctx.hit_cycle[] = true
+            return VerificationReport(fname, m, argtypes,
+                VerificationObligation[VerificationObligation(
+                    :inference, :skipped, 0, m.file, Int(m.line),
+                    "recursive contract cycle", "", String["active cycle on verify stack"])],
+                String[], true)
+        end
+        push!(ctx.verify_stack, key)
+    end
 
-    # Reuse the SINGLE analysis pass from `_audit_and_analyze` for callee `@requires`
-    # and own `@ensures` postconditions!
-    for entry in analyses
-        ir = entry.ir::IRCode
-        ret_t = entry.ret_t
-        cur_m = entry.method
-        res = entry.res
-        stmt_states = res.stmt_states
-        own_meta = res.own_meta
+    prev_cycle = ctx.hit_cycle[]
+    ctx.hit_cycle[] = false
+    try
+        pair = try _get_ircode_for_mi(mi; world=ctx.world) catch; nothing end
+        if pair === nothing || !(pair[1] isa IRCode)
+            return VerificationReport(fname, m, argtypes,
+                VerificationObligation[VerificationObligation(
+                    :inference, :failed, 0, m === nothing ? :unknown : m.file, m === nothing ? 0 : Int(m.line),
+                    "IRCode inference for MethodInstance", "", String["typeinf_ircode failed"])],
+                String[], true)
+        end
+        rep = _verify_single_ir(ctx, f_opt, argtypes, m, pair[1]::IRCode, pair[2], audit_only)
+        if m !== nothing && !audit_only && !ctx.hit_cycle[]
+            ctx.memo[(m, argtypes)] = rep
+        end
+        ctx.hit_cycle[] = ctx.hit_cycle[] || prev_cycle
+        return rep
+    finally
+        if m !== nothing && !audit_only
+            delete!(ctx.verify_stack, (m, argtypes))
+        end
+    end
+end
 
-        # 1. Emit callee `@requires` obligations recorded during the single analysis pass
-        for idx in sort!(collect(keys(res.callee_obs)))
-            append!(obs, res.callee_obs[idx])
+function _verify_single_ir(ctx::VerifyContext, @nospecialize(f), @nospecialize(argtypes::Tuple),
+                           m::Union{Method, Nothing}, ir::IRCode, @nospecialize(ret_t),
+                           audit_only::Bool)
+    fname = f !== nothing ? _callable_name(f) : (m !== nothing ? m.name : :anonymous)
+    obligations = VerificationObligation[]
+    warnings = String[]
+    rcjulia_ok = true
+
+    cmeta = m !== nothing ? _contract_of(m; world=ctx.world) : nothing
+
+    if m !== nothing && !audit_only && isdefined(Base.Experimental, :Contracts)
+        inh = _contracts_mod().inherited_contracts(m)
+        if !isempty(inh) && (cmeta === nothing || cmeta.inherit)
+            for (om, _) in inh
+                push!(warnings, "inherits contract from $om (advisory)")
+            end
+        end
+    end
+
+    if cmeta !== nothing && cmeta.is_axiom && !audit_only
+        for cl in cmeta.ensures
+            push!(obligations, VerificationObligation(
+                :ensures, :trusted, 0, cl.file, cl.line,
+                "`@ensures $(cl.expr_str)`", "", String["trusted `@axiom`"]))
+        end
+        if cmeta.modifies !== nothing
+            push!(obligations, VerificationObligation(
+                :modifies, :trusted, 0, cmeta.file, cmeta.line,
+                "`@modifies`", "", String["trusted `@axiom`"]))
+        end
+        return VerificationReport(fname, m, argtypes, obligations, warnings, true)
+    end
+
+    if cmeta !== nothing && !isempty(cmeta.requires) && !audit_only && f !== nothing
+        pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+        for cl in cmeta.requires
+            rc = check_rcjulia(cl.pred_fn, pred_arg_ts; world=ctx.world)
+            if !rc.ok
+                rcjulia_ok = false
+                push!(obligations, VerificationObligation(
+                    :rcjulia, :failed, 0, cl.file, cl.line,
+                    "RCJulia conformance for `@requires $(cl.expr_str)`", "", rc.reasons))
+            end
+        end
+    end
+
+    nbb = length(ir.cfg.blocks)
+    loops, irred, has_catch, back_edges = _analyze_cfg(ir)
+    bc_sites, region_of_bb = _find_boundscheck_sites(ir)
+
+    # Fail-closed immediately on try/catch or irreducible CFGs!
+    if has_catch || !isempty(irred)
+        reason = has_catch ? "try/catch CFG not modeled (fail-closed)" : "irreducible CFG not modeled (fail-closed)"
+        for idx in 1:length(ir.stmts)
+            st = ir.stmts.stmt[idx]
+            if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
+                file, line = _stmt_location(ir, idx)
+                push!(obligations, VerificationObligation(
+                    :boundscheck, :skipped, idx, file, line, "in-bounds access", "", String[reason]))
+            end
+        end
+        if cmeta !== nothing && !audit_only
+            for cl in cmeta.ensures
+                push!(obligations, VerificationObligation(
+                    :ensures, :skipped, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
+            end
+            if cmeta.modifies !== nothing
+                push!(obligations, VerificationObligation(
+                    :modifies, :skipped, 0, cmeta.file, cmeta.line, "`@modifies`", "", String[reason]))
+            end
+        end
+        return VerificationReport(fname, m, argtypes, obligations, warnings, rcjulia_ok)
+    end
+
+    z3 = Z3Session(ctx.z3_path, ctx.timeout_ms)
+    try
+        am0 = "am_0"; ao0 = "ao_0"; al0 = "al_0"; ad0 = "ad_0"; data0 = "data_0"
+        z3_send!(z3, "(declare-const $am0 (Array Int Int))")
+        z3_send!(z3, "(declare-const $ao0 (Array Int Int))")
+        z3_send!(z3, "(declare-const $al0 (Array Int Int))")
+        z3_send!(z3, "(declare-const $ad0 (Array Int (Array Int Int)))")
+        z3_send!(z3, "(declare-const $data0 (Array Int (Array Int Int)))")
+        entry_heap = HeapState(am0, ao0, al0, ad0, data0)
+
+        enc = SMTEncoder(
+            z3, ctx, ir, "m", 0,
+            Tuple{SymVal, String}[], Tuple{SymVal, String}[],
+            Tuple{String, String, Int}[],
+            SymVal[], SymVal[sym_unknown() for _ in 1:length(ir.stmts)],
+            fill("false", nbb), fill("false", nbb), fill(entry_heap, nbb),
+            Dict{Tuple{Int, Int}, String}(),
+            entry_heap, loops, Dict(l.header => l for l in loops), irred, back_edges,
+            bc_sites, region_of_bb, Tuple{Int, String, String, String}[],
+            obligations,
+            Tuple{String, String}[], Tuple{String, String, String}[], false, "false",
+            false, String[], false, Tuple{Int, String, SymVal, HeapState}[],
+            false, nothing, audit_only
+        )
+
+        arg_names = _make_arg_names(ir, m)
+        for i in 1:length(ir.argtypes)
+            if i == 1 && (cmeta === nothing || !cmeta.has_self_param)
+                push!(enc.arg_vals, sym_unknown())
+            else
+                push!(enc.arg_vals, _make_sym_for_type!(enc, ir.argtypes[i], arg_names[i], entry_heap))
+            end
         end
 
-        # 2. Verify own `@ensures` postconditions across every reachable `ReturnNode`!
-        if own_meta !== nothing && !isempty(own_meta.ensures)
-            ret_nodes = Tuple{Int, Any, FactState}[]
+        if cmeta !== nothing && !isempty(cmeta.requires) && rcjulia_ok && f !== nothing
+            pred_arg_ts = cmeta.has_self_param ? (typeof(f), argtypes...) : argtypes
+            pred_svs = cmeta.has_self_param ? enc.arg_vals : enc.arg_vals[2:end]
+            for cl in cmeta.requires
+                p_expr, err = _encode_predicate_clause(enc, cl.pred_fn, pred_arg_ts, pred_svs, entry_heap, entry_heap)
+                if p_expr !== nothing
+                    z3_send!(z3, "(assert $p_expr)")
+                else
+                    push!(warnings, "could not encode `@requires $(cl.expr_str)`: $err")
+                end
+            end
+        end
+
+        _encode_cfg!(enc)
+        if enc.cfg_unsupported
+            reason = "unsupported CFG structure (fail-closed)"
             for idx in 1:length(ir.stmts)
-                stmt = ir.stmts.stmt[idx]
-                if stmt isa ReturnNode && isdefined(stmt, :val) && haskey(stmt_states, idx)
-                    push!(ret_nodes, (idx, stmt.val, stmt_states[idx]))
+                st = ir.stmts.stmt[idx]
+                if Meta.isexpr(st, :boundscheck) && !isempty(st.args) && st.args[1] === false
+                    file, line = _stmt_location(ir, idx)
+                    push!(enc.obligations, VerificationObligation(
+                        :boundscheck, :skipped, idx, file, line, "in-bounds access", "", String[reason]))
                 end
             end
-            id_arg_map = Dict{Int, AbstractTerm}(i => ArgTerm(i) for i in 2:length(ir.argtypes))
-            pred_base_argtypes = own_meta.has_self_param ? (Core.Typeof(f), argtypes...) : argtypes
-            # When `has_self_param`, predicate `Argument(2)` is `ret`, `Argument(3)` is `self` (`ArgTerm(1)`),
-            # `Argument(k >= 4)` is user arg (`ArgTerm(k - 2)`), so shift arg_map appropriately.
-            ens_arg_map = own_meta.has_self_param ?
-                Dict{Int, AbstractTerm}(i + 1 => ArgTerm(i) for i in 1:length(ir.argtypes)) : id_arg_map
-            m_arg_names = _arg_names_for_method(cur_m)
-
-            for cl in own_meta.ensures
-                pf = cmod.predicate_function(own_meta, cl)
-                if pf === nothing
-                    push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                      "`@ensures $(cl.expr_str)` (predicate unavailable)", "", String[]))
-                    continue
+            if cmeta !== nothing && !audit_only
+                for cl in cmeta.ensures
+                    push!(enc.obligations, VerificationObligation(
+                        :ensures, :skipped, 0, cl.file, cl.line, "`@ensures $(cl.expr_str)`", "", String[reason]))
                 end
-
-                pres = _get_pred_summary(pf, (ret_t, pred_base_argtypes...), world, true,
-                                         m_arg_names, cl.line, cl.expr_str)
-                if pres === nothing
-                    push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                      "`@ensures $(cl.expr_str)` (predicate/snapshot IR unavailable)", "", String[]))
-                    continue
-                end
-                if pres.sufficient === nothing || isempty(ret_nodes)
-                    push!(obs, VerificationObligation(:ensures, :skipped, 0, cl.file, cl.line,
-                                                      "`@ensures $(cl.expr_str)` (outside Stage 1)", "", String[]))
-                    continue
-                end
-                all_ret_ok = true
-                for (_, rval, rst) in ret_nodes
-                    rt_term = _val_to_term(rval)
-                    crt = rt_term === nothing ? nothing : _canon(rst, rt_term)
-                    for cf in pres.sufficient
-                        if !_proves_constraint(rst, cf, crt, ens_arg_map)
-                            all_ret_ok = false
-                            break
-                        end
-                    end
-                    all_ret_ok || break
-                end
-                push!(obs, VerificationObligation(:ensures, all_ret_ok ? :proved : :failed, 0, cl.file, cl.line,
-                                                  "`@ensures $(cl.expr_str)`", "", String[]))
             end
+            return VerificationReport(fname, m, argtypes, enc.obligations, warnings, rcjulia_ok)
         end
 
-        # 3. Verify own `@modifies` framing clause (for untrusted `@contract`; `@axiom` is trusted)
-        if own_meta !== nothing && own_meta.modifies !== nothing
-            mod_ok = own_meta.is_axiom || _verify_modifies(ir, own_meta, stmt_states, world)
-            mod_desc = isempty(own_meta.modifies) ? "`@modifies ()`" :
-                "`@modifies " * join([_term_name(FactState(_arg_names_for_method(cur_m)),
-                                                 ArgTerm(own_meta.has_self_param ? k - 1 : k))
-                                      for k in own_meta.modifies], ", ") * "`"
-            push!(obs, VerificationObligation(:modifies, own_meta.is_axiom ? :trusted : (mod_ok ? :proved : :failed),
-                                              0, own_meta.file, own_meta.line, mod_desc, "", String[]))
+        _check_boundscheck_obligations!(enc)
+
+        if cmeta !== nothing && !audit_only && f !== nothing
+            _check_ensures_obligations!(enc, cmeta, argtypes, ret_t, f)
+            _check_modifies_obligations!(enc, cmeta)
         end
+
+        return VerificationReport(fname, m, argtypes, enc.obligations, warnings, rcjulia_ok)
+    finally
+        close(z3)
+    end
+end
+
+function _verify_top(ctx::VerifyContext, @nospecialize(f), @nospecialize(argtypes::Tuple);
+                     audit_only::Bool=false)
+    fname = _callable_name(f)
+    tt = Tuple{Core.Typeof(f), argtypes...}
+    matches = Base._methods_by_ftype(tt, -1, ctx.world)
+    irs = try
+        _get_ircode(f, argtypes; world=ctx.world)
+    catch e
+        m = try which(f, argtypes) catch; nothing end
+        return VerificationReport(fname, m, argtypes,
+            VerificationObligation[VerificationObligation(
+                :inference, :failed, 0, m === nothing ? :unknown : m.file, m === nothing ? 0 : Int(m.line),
+                "IRCode inference", "", String[sprint(showerror, e)])],
+            String[], true)
+    end
+    if isempty(irs)
+        m = try which(f, argtypes) catch; nothing end
+        return VerificationReport(fname, m, argtypes,
+            VerificationObligation[VerificationObligation(
+                :inference, :failed, 0, m === nothing ? :unknown : m.file, m === nothing ? 0 : Int(m.line),
+                "IRCode inference", "", String["no matching IRCode returned"])],
+            String[], true)
     end
 
-    if audit.method !== nothing
-        meta = cmod.contract_of(audit.method; world=world)
-        if meta !== nothing
-            req_argtypes = meta.has_self_param ? (Core.Typeof(f), argtypes...) : argtypes
-            for cl in meta.requires
-                pf = cmod.predicate_function(meta, cl)
-                pf === nothing && continue
-                rc = check_rcjulia(pf, req_argtypes)
-                if !rc.ok
-                    rc_ok = false
-                    push!(obs, VerificationObligation(:rcjulia, :failed, 0, cl.file, cl.line,
-                                                      "RCJulia conformance of `@requires $(cl.expr_str)`",
-                                                      "", rc.reasons))
-                end
-            end
-        end
-        inh = cmod.inherited_contracts(audit.method)
-        if !isempty(inh) && (meta === nothing || meta.inherit)
-            for (sm, smeta) in inh
-                push!(warnings, "method inherits contract from `$(sm)` ($(length(smeta.ensures)) ensures clause(s)); verify against parent contract or use `@contract inherit=false \"reason\"`")
-            end
-        end
+    # Verify ALL matching specializations returned by `code_ircode` (never silently verify only the first!)
+    if length(irs) == 1 && (matches === nothing || length(matches) <= 1)
+        m = (matches !== nothing && length(matches) == 1) ? matches[1].method : (try which(f, argtypes) catch; nothing end)
+        return _verify_single_ir(ctx, f, argtypes, m, irs[1].first::IRCode, irs[1].second, audit_only)
     end
 
-    return VerificationReport(audit.func_name, audit.method, argtypes, obs, warnings, rc_ok)
+    # Multi-method match (e.g. `verify(half, (Real,))`): verify every matching method and merge reports!
+    all_obls = VerificationObligation[]
+    all_warns = String[]
+    all_rc_ok = true
+    first_m = (matches !== nothing && !isempty(matches)) ? matches[1].method : nothing
+    for (k, pair) in enumerate(irs)
+        ir_k = pair.first
+        ir_k isa IRCode || continue
+        mk = try
+            li = ir_k.debuginfo
+            (isdefined(li, :def) && li.def isa Method) ? li.def::Method :
+            (matches !== nothing && k <= length(matches) ? matches[k].method : nothing)
+        catch
+            nothing
+        end
+        sub = _verify_single_ir(ctx, f, argtypes, mk, ir_k, pair.second, audit_only)
+        append!(all_obls, sub.obligations)
+        append!(all_warns, sub.warnings)
+        all_rc_ok &= sub.rcjulia_ok
+    end
+    return VerificationReport(fname, first_m, argtypes, all_obls, all_warns, all_rc_ok)
+end
+
+"""
+    verify(f, argtypes::Tuple; timeout_ms=2000) -> VerificationReport
+
+Statically verify `f(argtypes...)` against its `@contract` (if any), all callee
+`@requires` obligations, and all `@inbounds` bounds-check obligations by encoding
+Julia's typed SSA `IRCode` directly to SMT-LIB2 (`AUFLIA` with exact modular
+two's-complement wraparound) and discharging queries in Z3. Returns a
+`VerificationReport` with concrete Z3 counterexamples on failure.
+"""
+function verify(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                world::UInt=Base.get_world_counter(),
+                timeout_ms::Int=2000)
+    ctx = VerifyContext(; world=world, timeout_ms=timeout_ms)
+    return _verify_top(ctx, f, argtypes; audit_only=false)
+end
+
+"""
+    audit_inbounds(f, argtypes::Tuple; timeout_ms=2000) -> VerificationReport
+
+Read-only `@inbounds` auditor: verifies every `@inbounds`-elided bounds check in
+`f(argtypes...)` via Z3 without requiring `@contract` annotations, surfacing
+concrete counterexamples and aliasing suggestions for unproved sites.
+"""
+function audit_inbounds(@nospecialize(f), @nospecialize(argtypes::Tuple);
+                        world::UInt=Base.get_world_counter(),
+                        timeout_ms::Int=2000)
+    ctx = VerifyContext(; world=world, timeout_ms=timeout_ms)
+    return _verify_top(ctx, f, argtypes; audit_only=true)
 end

@@ -41,9 +41,10 @@ function Base.showerror(io::IO, e::ContractDefinitionError)
 end
 
 # Opaque marker for `@old(expr)` inside `@ensures` predicates.
-# `@noinline` + `compilerbarrier(:const, x)` preserves the call boundary in inlined IR
-# and prevents `x == _old(x)` from constant-folding to `true`.
-@noinline _old(x) = Core.compilerbarrier(:const, x)
+# Each `@old(expr)` is compiled to its own standalone pre-state helper function and
+# invoked via `@noinline _old_call(fn, args...)`, preserving the pre-state evaluation
+# boundary even across branches, calls, and CSE.
+@noinline _old_call(f, args...) = Core.compilerbarrier(:const, f(args...))
 
 # ============================================================================
 # 2. Method-Bound Contract Metadata (Precompile-Safe Out-of-Line Dispatch)
@@ -244,7 +245,21 @@ function _normalize_param(arg, idx::Int)
     return (param=nm, type_expr=:Any, user_names=Symbol[])
 end
 
-function _rewrite_old_exprs(ex, forbidden::Set{Symbol}, file::Symbol, line::Int)
+function _helper_call_arg(hp)
+    if hp isa Symbol
+        return hp
+    elseif Meta.isexpr(hp, :(::)) && length(hp.args) == 2
+        return hp.args[1]
+    elseif Meta.isexpr(hp, :(...))
+        return Expr(:(...), _helper_call_arg(hp.args[1]))
+    end
+    return hp
+end
+
+function _rewrite_old_exprs(ex, forbidden::Set{Symbol}, file::Symbol, line::Int,
+                            old_defs::Vector{Any}, helper_params::Vector{Any},
+                            helper_call_args::Vector{Any}, where_params::Vector{Any},
+                            pfx::String, func_name::Symbol, uid::String, ens_idx::Int)
     ex isa Expr || return ex
     (ex.head === :quote || ex.head === :inert || ex.head === :line) && return ex
     if ex.head === :macrocall && (ex.args[1] === Symbol("@old") ||
@@ -261,9 +276,15 @@ function _rewrite_old_exprs(ex, forbidden::Set{Symbol}, file::Symbol, line::Int)
                     mfile, mline))
             end
         end
-        return :($(_old)($inner))
+        oid = length(old_defs) + 1
+        osym = Symbol("#", pfx, "_old_", func_name, "_", uid, "_", ens_idx, "_", oid)
+        osig = _wrap_where(Expr(:call, osym, helper_params...), where_params)
+        push!(old_defs, esc(Expr(:function, osig, Expr(:block, LineNumberNode(mline, mfile), inner))))
+        return Expr(:call, _old_call, osym, helper_call_args...)
     end
-    return Expr(ex.head, Any[_rewrite_old_exprs(a, forbidden, file, line) for a in ex.args]...)
+    return Expr(ex.head, Any[_rewrite_old_exprs(a, forbidden, file, line, old_defs, helper_params,
+                                                helper_call_args, where_params, pfx, func_name, uid, ens_idx)
+                             for a in ex.args]...)
 end
 
 struct _ParsedClause
@@ -567,8 +588,14 @@ function _expand_contract_decl(mod::Module, src::LineNumberNode, raw_args::Tuple
             push!(helper_defs, esc(Expr(:function, psig, Expr(:block, LineNumberNode(cl.line, cl.file), Expr(:meta, :inline), cl.body_expr))))
             push!(req_meta_exprs, :($(ClauseMeta)(:requires, $(cl.expr_str), $(QuoteNode(cl.file)), $(cl.line), $(esc(psym)))))
         else
-            rewritten_body = _rewrite_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), cl.file, cl.line)
-            psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", length(ens_meta_exprs) + 1)
+            ens_idx = length(ens_meta_exprs) + 1
+            helper_call_args = Any[_helper_call_arg(hp) for hp in helper_params]
+            old_defs = Any[]
+            rewritten_body = _rewrite_old_exprs(cl.body_expr, Set{Symbol}(cl.binder_syms), cl.file, cl.line,
+                                                old_defs, helper_params, helper_call_args, where_params,
+                                                pfx, func_name, uid, ens_idx)
+            append!(helper_defs, old_defs)
+            psym = Symbol("#", pfx, "_ens_", func_name, "_", uid, "_", ens_idx)
             ret_arg_raw = gensym(:ret_val)
             psig = _wrap_where(Expr(:call, psym, ret_arg_raw, helper_params...), where_params)
             unpack = Any[LineNumberNode(cl.line, cl.file), Expr(:meta, :inline)]
@@ -692,6 +719,7 @@ end
 @axiom Base._growend_internal!(a::Vector, delta::Int, len::Int) begin
     @modifies a
     @ensures length(a) == @old(length(a))
+    @ensures delta >= 0 && len >= 0 ? (length(a.ref.mem) - (Core.memoryrefoffset(a.ref) - 1) >= len + delta && len + delta >= len) : true
 end
 
 @axiom Base._growbeg_internal!(a::Vector, delta::Int, len::Int) begin

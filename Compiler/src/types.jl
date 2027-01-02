@@ -483,8 +483,6 @@ struct OptimizationParams
     compilesig_invokes::Bool
     assume_fatal_throw::Bool
     preserve_local_sources::Bool
-    contracts_pass::Bool
-    preserve_contract_boundaries::Bool
 
     function OptimizationParams(
         inlining::Bool,
@@ -494,9 +492,7 @@ struct OptimizationParams
         max_tuple_splat::Int,
         compilesig_invokes::Bool,
         assume_fatal_throw::Bool,
-        preserve_local_sources::Bool,
-        contracts_pass::Bool = false,
-        preserve_contract_boundaries::Bool = false)
+        preserve_local_sources::Bool)
         return new(
             inlining,
             inline_cost_threshold,
@@ -505,9 +501,7 @@ struct OptimizationParams
             max_tuple_splat,
             compilesig_invokes,
             assume_fatal_throw,
-            preserve_local_sources,
-            contracts_pass,
-            preserve_contract_boundaries)
+            preserve_local_sources)
     end
 end
 function OptimizationParams(
@@ -519,9 +513,7 @@ function OptimizationParams(
         #=max_tuple_splat::Int=# 32,
         #=compilesig_invokes::Bool=# true,
         #=assume_fatal_throw::Bool=# false,
-        #=preserve_local_sources::Bool=# false,
-        #=contracts_pass::Bool=# false,
-        #=preserve_contract_boundaries::Bool=# false);
+        #=preserve_local_sources::Bool=# false);
     inlining::Bool = params.inlining,
     inline_cost_threshold::Int = params.inline_cost_threshold,
     inline_nonleaf_penalty::Int = params.inline_nonleaf_penalty,
@@ -529,9 +521,7 @@ function OptimizationParams(
     max_tuple_splat::Int = params.max_tuple_splat,
     compilesig_invokes::Bool = params.compilesig_invokes,
     assume_fatal_throw::Bool = params.assume_fatal_throw,
-    preserve_local_sources::Bool = params.preserve_local_sources,
-    contracts_pass::Bool = params.contracts_pass,
-    preserve_contract_boundaries::Bool = params.preserve_contract_boundaries)
+    preserve_local_sources::Bool = params.preserve_local_sources)
     return OptimizationParams(
         inlining,
         inline_cost_threshold,
@@ -540,9 +530,7 @@ function OptimizationParams(
         max_tuple_splat,
         compilesig_invokes,
         assume_fatal_throw,
-        preserve_local_sources,
-        contracts_pass,
-        preserve_contract_boundaries)
+        preserve_local_sources)
 end
 
 """

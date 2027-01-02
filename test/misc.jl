@@ -2486,8 +2486,8 @@ end
         @test all(s -> s.status !== :proved, audit_inbounds(s_while_true_empty, (Vector{Int},)).obligations)
         @test all(s -> s.status !== :proved, audit_inbounds(s_exit_leak, (Vector{Int},)).obligations)
         @test count(s -> s.status === :proved, audit_inbounds(s_disj_requires, (Bool, Vector{Float64}, Vector{Int})).obligations) <= 1
-        @test all(s -> s.status !== :proved, audit_inbounds(s_vec_alias, (Vector{Float64}, Matrix{Int})).obligations)
-        @test all(s -> s.status !== :proved, audit_inbounds(s_nested_loop_pop, (Vector{Int}, Vector{Int}, Int)).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_vec_alias, (Vector{Float64}, Matrix{Int})).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_nested_loop_pop, (Vector{Int}, Vector{Int}, Int)).obligations)
         @test all(s -> s.status !== :proved, audit_inbounds(s_irreducible_cfg, (Vector{Int}, Bool, Int)).obligations)
         @test all(s -> s.status !== :proved, audit_inbounds(s_narrow_int32, (Vector{Int}, Int32)).obligations)
         @test_throws ErrorException @test_verified s_memref_skip(Memory{Int}, Int)
@@ -2606,10 +2606,206 @@ end
         @test all(s -> s.status !== :proved, audit_inbounds(s_oob_negmin, (Vector{Int}, Int)).obligations)
         @test all(s -> s.status !== :proved, audit_inbounds(s_oob_partial_loop, (Vector{Int}, Int, Bool, Int)).obligations)
         @test all(s -> s.status !== :proved, audit_inbounds(s_oob_undef_merge, (Vector{Int}, Int, Int)).obligations)
-        @test all(s -> s.status !== :proved, audit_inbounds(s_stale_checkbounds, (Vector{Int}, Int)).obligations)
-        @test all(s -> s.status !== :proved, audit_inbounds(s_stale_checkbounds_phi, (Vector{Int}, Int, Bool)).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_stale_checkbounds, (Vector{Int}, Int)).obligations)
+        @test any(s -> s.status === :needs_precondition, audit_inbounds(s_stale_checkbounds_phi, (Vector{Int}, Int, Bool)).obligations)
 
-        # Task-local verify stack safety across concurrent tasks
+        # Z3 SMT capabilities: nonlinear divrem, LIFO push!/pop!, @modifies framing & concrete counterexamples
+        z_divrem(a::Int, b::Int) = (div(a, b), rem(a, b))
+        @contract z_divrem(a::Int, b::Int) begin
+            @requires b != 0 && !(a == typemin(Int) && b == -1)
+            @ensures ((q, r),) -> q * b + r == a
+        end
+        @test_verified z_divrem(Int, Int)
+
+        function z_push_pop_lifo!(v::Vector{Int}, x::Int)
+            push!(v, x)
+            return pop!(v)
+        end
+        @contract z_push_pop_lifo!(v::Vector{Int}, x::Int) begin
+            @modifies v
+            @ensures r -> r == x && length(v) == @old(length(v))
+        end
+        @test_verified z_push_pop_lifo!(Vector{Int}, Int)
+
+        z_copy_first!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_first!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src) && !Base.mightalias(dst, src)
+            @modifies dst
+            @ensures length(dst) == @old(length(dst))
+        end
+        @test_verified z_copy_first!(Vector{Int}, Vector{Int})
+
+        z_copy_first_bad!(dst::Vector{Int}, src::Vector{Int}) = (dst[1] = src[1]; dst)
+        @contract z_copy_first_bad!(dst::Vector{Int}, src::Vector{Int}) begin
+            @requires !isempty(dst) && !isempty(src)
+            @modifies dst
+        end
+        rep_mod_bad = verify(z_copy_first_bad!, (Vector{Int}, Vector{Int}))
+        @test any(o -> o.kind === :modifies && o.status === :failed && any(p -> occursin("counterexample:", p), o.provenance), rep_mod_bad.obligations)
+
+        # Concrete Z3 counterexample & aliasing suggestion on perm_gather_int_alias!
+        @test any(o -> o.status === :needs_precondition && occursin("!Base.mightalias", o.suggestion) &&
+                       any(p -> occursin("counterexample:", p), o.provenance), rep_alias.obligations)
+
+        # Z3 soundness audit regressions (all MUST fail-closed / never falsely `:proved`, zero crashes)
+        function z_oob_alloc(v::Vector{Int}, n::Int, flag::Bool)
+            flag && return length(Memory{Int}(undef, n))
+            n < length(v) || return 0
+            return @inbounds v[n + 1]
+        end
+        function z_oob_order(v::Vector{Int}, i::Int, c1::Bool, c2::Bool)
+            isempty(v) && return 0
+            k = 1
+            if c1
+                c2 && @goto R
+            else
+                @goto R
+            end
+            @label J
+            return @inbounds v[k]
+            @label R
+            k = i
+            @goto J
+        end
+        function z_oob_irred(v::Vector{Int}, i::Int, c::Bool, n::Int)
+            k = 0; s = 0
+            c || @goto b
+            @label a
+            if !c
+                s += @inbounds v[i]
+            end
+            @label b
+            k += 1
+            k < n && @goto a
+            return s
+        end
+        function z_oob_entry_loop(v::Vector{Int})
+            while true
+                x = @inbounds v[1]
+                pop!(v)
+                x == 0 && return x
+            end
+        end
+        @contract z_oob_entry_loop(v::Vector{Int}) @requires(!isempty(v))
+        function z_oob_houdini(v::Vector{Int}, n::Int, steps::Int)
+            isempty(v) && return 0
+            a = b = c = d = e = f = g = h = k = 1
+            i = 0
+            while i < steps
+                k = h; h = g; g = f; f = e; e = d; d = c; c = b; b = a; a = n
+                i += 1
+            end
+            return @inbounds v[k]
+        end
+        function z_oob_latest(v::Vector{Int})
+            n = length(v)
+            n >= 1 || return 0
+            Base.invokelatest(empty!, v)
+            return @inbounds v[n]
+        end
+        function z_oob_store(v::Vector{Int}, w::Vector{Int})
+            (isempty(v) || isempty(w)) && return 0
+            v[1] = 1
+            GC.@preserve v unsafe_store!(pointer(v), 10^9)
+            return @inbounds w[v[1]]
+        end
+        z_oob_capacity(v::Vector{Int}) = (n = length(v.ref.mem); n >= 1 ? (@inbounds v[n]) : 0)
+        z_oob_dead(v::Vector{Int}, i::Int) = length(v.ref.mem) == length(v) ? 0 : (@inbounds v[i])
+        function z_oob_overlap(a::Vector{Int}, b::Vector{Int}, w::Vector{Int})
+            (length(a) >= 1 && length(b) >= 2 && length(w) >= 1) || return 0
+            b[2] = 1
+            a[1] = 10^9
+            return @inbounds w[b[2]]
+        end
+        function z_oob_phi_dims(A::Matrix{Int}, B::Matrix{Int}, c::Bool, w::Vector{Int})
+            (length(A) <= length(w) && length(B) <= length(w)) || return 0
+            M = c ? A : B
+            n = size(M, 1)
+            return n >= 1 ? (@inbounds w[n]) : 0
+        end
+        function z_oob_stale_dims(A::Matrix{Int}, w::Vector{Float64})
+            1 <= size(A, 1) <= length(w) || return 0.0
+            setfield!(A, :size, (length(A), 1))
+            return @inbounds w[size(A, 1)]
+        end
+        z_rawget(a::Vector{Int}, i::Int) = Core.memoryrefget(Core.memoryrefnew(a.ref, i, false), :not_atomic, false)
+        @noinline z_chk(w::Vector{Int}, j::Int) = (checkbounds(w, j); nothing)
+        Base.@propagate_inbounds function z_get2(v::Vector{Int}, w::Vector{Int}, i::Int, j::Int)
+            @boundscheck begin
+                checkbounds(v, i)
+                z_chk(w, j)
+            end
+            return z_rawget(v, i) + z_rawget(w, j)
+        end
+        z_oob_region(v::Vector{Int}, w::Vector{Int}, j::Int) = isempty(v) ? 0 : @inbounds z_get2(v, w, 1, j)
+        mutable struct _ZBox; a::Vector{Int}; end
+        @noinline z_poke!(b::_ZBox) = (b.a[1] = 10^9; nothing)
+        @contract z_poke!(b::_ZBox) @modifies(b)
+        function z_oob_box(v::Vector{Int}, b::_ZBox, w::Vector{Int})
+            (isempty(v) || isempty(w)) && return 0
+            v[1] = 1
+            z_poke!(b)
+            return @inbounds w[v[1]]
+        end
+        z_sneaky!(b::_ZBox, out::Vector{Float64}) = (b.a[1] = 0; nothing)
+        @contract z_sneaky!(b::_ZBox, out::Vector{Float64}) @modifies(out)
+        @noinline z_pick(@nospecialize(x)) = Base.inferencebarrier(0)::Int
+        @contract z_pick(x) @ensures(r -> r == 1)
+        z_pick(x::Int) = 1
+        z_oob_invoke(v::Vector{Int}, x::Int) = isempty(v) ? 0 : @inbounds v[invoke(z_pick, Tuple{Any}, x)]
+        z_half(x::Int) = 1
+        z_half(x::Real) = -1
+        @contract z_half(x::Real) @ensures(r -> r == 1)
+        @noinline z_pos(x::Int) = x
+        @contract z_pos(x::Int) begin
+            @requires x > 0
+            @ensures r -> r > 0
+        end
+        z_oob_pred(v::Vector{Int}, x::Int) = (isempty(v) || x > 1) ? 0 : @inbounds v[x]
+        @contract z_oob_pred(v::Vector{Int}, x::Int) @requires(z_pos(x) == x)
+        z_clobber!(v::Vector{Int}) = (isempty(v) || (v[1] = 42); nothing)
+        @contract z_clobber!(v::Vector{Int}) @ensures((isempty(v) ? 0 : v[1]) == @old(isempty(v) ? 0 : v[1]))
+        z_lshr_width(a::Int8, n::UInt8) = (a >>> n) == ((Int64(a) >>> n) % Int8)
+        @contract z_lshr_width(a::Int8, n::UInt8) @ensures(r -> r)
+        z_same_mem(n::Int) = Memory{Int}(undef, n) === Memory{Int}(undef, n)
+        @contract z_same_mem(n::Int) @ensures(r -> !r)
+        z_ptr_is_one(v::Vector{Int}) = UInt(v.ref.ptr_or_offset)
+        @contract z_ptr_is_one(v::Vector{Int}) @ensures(r -> r == UInt(1))
+        function z_try_catch(v::Vector{Int}, i::Int)
+            try
+                throw(ArgumentError("boom"))
+            catch
+                return @inbounds v[i]
+            end
+        end
+
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_alloc, (Vector{Int}, Int, Bool)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_order, (Vector{Int}, Int, Bool, Bool)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_irred, (Vector{Int}, Int, Bool, Int)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_entry_loop, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_houdini, (Vector{Int}, Int, Int)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_latest, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_store, (Vector{Int}, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_capacity, (Vector{Int},)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_dead, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_overlap, (Vector{Int}, Vector{Int}, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_phi_dims, (Matrix{Int}, Matrix{Int}, Bool, Vector{Int})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_stale_dims, (Matrix{Int}, Vector{Float64})).obligations)
+        @test any(o -> o.status !== :proved, audit_inbounds(z_oob_region, (Vector{Int}, Vector{Int}, Int)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_box, (Vector{Int}, _ZBox, Vector{Int})).obligations)
+        @test any(o -> o.kind === :modifies && o.status === :failed, verify(z_sneaky!, (_ZBox, Vector{Float64})).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_invoke, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(z_half, (Real,)).obligations)
+        @test any(o -> o.status !== :proved, verify(z_oob_pred, (Vector{Int}, Int)).obligations)
+        @test any(o -> o.kind === :ensures && o.status === :failed, verify(z_clobber!, (Vector{Int},)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_lshr_width, (Int8, UInt8)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_same_mem, (Int,)).obligations)
+        @test any(o -> o.kind === :ensures && o.status !== :proved, verify(z_ptr_is_one, (Vector{Int},)).obligations)
+        @test any(o -> o.status === :skipped, audit_inbounds(z_try_catch, (Vector{Int}, Int)).obligations)
+        # Callable struct `verify(_ScaledAdder(10), (Int,))` must not crash
+        @test verify(_ScaledAdder(10), (Int,)).func_name === :_ScaledAdder
+
+        # Concurrent multi-threaded verification safety (zero TLS / global mutable caches)
         tasks = [Threads.@spawn verify(m_hist!, (Vector{Int}, Vector{Int}, Int, Int)) for _ in 1:4]
         for t in tasks
             r = fetch(t)

@@ -215,13 +215,11 @@ if isdefined(Base, :end_base_include)
     include(IRShow, "ssair/show.jl")
     include(TrimVerifier, "verifytrim.jl")
     include(ContractsVerifier, "contracts_verify.jl")
-    include("contracts_pass.jl")
 else
     function load_irshow!()
         include(IRShow, "ssair/show.jl")
         include(TrimVerifier, "verifytrim.jl")
         include(ContractsVerifier, "contracts_verify.jl")
-        include("contracts_pass.jl")
     end
     # During bootstrap, skip including these files and defer to base/show.jl to include it later
 end
