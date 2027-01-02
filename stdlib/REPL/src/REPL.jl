@@ -433,11 +433,31 @@ function check_for_missing_packages_and_run_hooks(mod::Module, ast::Syntax)
         end
     end
     # precompile everything the statement is about to load in one parallel session,
-    # rather than one session per package as the individual `require` calls would
+    # rather than one session per package as the individual `require` calls would.
+    # `@time using A, B` has to include that work, so leave it to `require` there.
+    mods = modules_to_be_loaded(ast; measured=false)
     Base.invokelatest(Base.Precompilation.precompile_for_loading, mod, mods)
 end
 
-function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
+# Macros that evaluate their argument as it is, once and in the current module, and report on
+# it. Missing packages can be installed before they start, as for a `using` on its own. In
+# other macro calls, a `using` may not run or may mean something else: `@eval M using Foo`
+# looks for `Foo` in the dependencies of `M`, which don't have to be available in `Main`.
+const measuring_macros = (
+    "@time", "@timev", "@timed", "@showtime", "@elapsed", "@allocated", "@allocations",
+    "@lock_conflicts", "@time_imports", "@trace_compile", "@trace_dispatch", "@profile",
+    "@profile_walltime")
+
+function is_measuring_macrocall(s::Syntax)
+    head(s) === :macrocall && !isempty(children(s)) || return false
+    name = s[1]
+    while !isempty(children(name)) # `Base.@time` is (. Base (inert @time))
+        name = name[end]
+    end
+    return head(name) === :identifier && syntax_name(name) in measuring_macros
+end
+
+function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol}, measured::Bool)
     function add!(ctx::Syntax)
         if head(ctx) == :as
             ctx = ctx[1]
@@ -449,8 +469,8 @@ function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
         end
     end
     h = head(s)
-    if h in (:module, :error, :incomplete, :thunk, :quote, :syntaxquote, :macrocall,
-             :function)
+    if h in (:module, :error, :incomplete, :thunk, :quote, :syntaxquote, :function) ||
+            (h === :macrocall && !(measured && is_measuring_macrocall(s)))
         return mods
     elseif h in (:import, :using)
         for c in children(s)
@@ -462,13 +482,14 @@ function _modules_to_be_loaded!(s::Syntax, mods::Vector{Symbol})
         end
     else
         for c in children(s)
-            _modules_to_be_loaded!(c, mods)
+            _modules_to_be_loaded!(c, mods, measured)
         end
     end
 end
 
-function modules_to_be_loaded(ast::Syntax, mods::Vector{Symbol} = Symbol[])
-    _modules_to_be_loaded!(ast, mods)
+# `measured`: include modules loaded in the argument of `@time` and the like
+function modules_to_be_loaded(ast::Syntax, mods::Vector{Symbol} = Symbol[]; measured::Bool = true)
+    _modules_to_be_loaded!(ast, mods, measured)
     filter!(mod::Symbol -> !in(mod, (:Base, :Main, :Core)), mods) # Exclude special non-package modules
     return unique(mods)
 end

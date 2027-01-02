@@ -1940,6 +1940,26 @@ end
         mods = test_find_packages("begin using Foo; Core.eval(Main,\"using Foo\") end")
         @test mods == [:Foo]
 
+        # macros that evaluate their argument and report on it (#45082)
+        for name in ("@time", "@time_imports", "@elapsed", "@profile")
+            @test test_find_packages("$name using Foo, Bar") == [:Foo, :Bar]
+        end
+        mods = test_find_packages("@time \"loading\" begin import Foo; using Bar: baz end")
+        @test mods == [:Foo, :Bar]
+        mods = test_find_packages("InteractiveUtils.@time_imports @time using Foo")
+        @test mods == [:Foo]
+        mods = test_find_packages(:(Base.@time using Foo))
+        @test mods == [:Foo]
+        mods = test_find_packages("@time @eval Bar using Foo")
+        @test isempty(mods)
+        mods = test_find_packages("@time :(using Foo)")
+        @test isempty(mods)
+        mods = test_find_packages("@time_macro using Foo")
+        @test isempty(mods)
+        # their result includes precompilation, which must not happen before they start
+        mods = REPL.modules_to_be_loaded(parse_syntax("begin using Foo; @time using Bar end"); measured=false)
+        @test mods == [:Foo]
+
         mods = test_find_packages(:(import .Foo: a))
         @test isempty(mods)
         mods = test_find_packages(:(using .Foo: a))
@@ -1966,6 +1986,7 @@ fake_repl() do stdin_write, stdout_read, repl
     end
 
     write(stdin_write, "using FooNotFound\n")
+    write(stdin_write, "@time using FooNotFoundInTime\n")
     write(stdin_write, "macro usingfoo(); :(using FooNotFoundInMacro); end\n")
     write(stdin_write, "@usingfoo\n")
     write(stdin_write, "\x4")
@@ -1975,6 +1996,7 @@ fake_repl() do stdin_write, stdout_read, repl
     Base.wait(read_resp_task)
 end
 @test :FooNotFound in packages_requested
+@test :FooNotFoundInTime in packages_requested
 # `using`/`import` are found before macro expansion, so this is missed
 @test_broken :FooNotFoundInMacro in packages_requested
 empty!(REPL.install_packages_hooks); append!(REPL.install_packages_hooks, old_hooks)
