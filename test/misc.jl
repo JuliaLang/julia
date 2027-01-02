@@ -1439,6 +1439,28 @@ Base.getindex(::InvokeMatrix, i::Int, j::Int) = (:Int, i, j)
     end
 end
 
+struct InvokeKwIndex
+    setindex_calls::Vector{Any}
+end
+Base.getindex(::InvokeKwIndex, i...; kws...) = (:Any, i, NamedTuple(kws))
+Base.getindex(::InvokeKwIndex, i::Int...; kws...) = (:Int, i, NamedTuple(kws))
+Base.setindex!(x::InvokeKwIndex, v, i...; kws...) = push!(x.setindex_calls, (:Any, v, i, NamedTuple(kws)))
+Base.setindex!(x::InvokeKwIndex, v::Int, i::Int...; kws...) = push!(x.setindex_calls, (:Int, v, i, NamedTuple(kws)))
+
+@testset "keyword arguments in `@invoke x[i, k=v]` and `@invokelatest x[i, k=v]`" begin
+    x = InvokeKwIndex(Any[])
+    @test @invoke(x[1, k=2]) === (:Int, (1,), (k=2,))
+    @test @invoke((x::InvokeKwIndex)[1::Any, k=2]) === (:Any, (1,), (k=2,))
+    @test @invoke(x[k=2]) === (:Int, (), (k=2,))
+    @test @invoke(x[(1, 2)..., k=3, l=4]) === (:Int, (1, 2), (k=3, l=4))
+    @test @invokelatest(x[1, k=2]) === (:Int, (1,), (k=2,))
+
+    @invoke x[1, k=2] = 3
+    @invoke (x::InvokeKwIndex)[1::Any, k=2] = 3::Any
+    @invokelatest x[1, k=2] = 3
+    @test x.setindex_calls == [(:Int, 3, (1,), (k=2,)), (:Any, 3, (1,), (k=2,)), (:Int, 3, (1,), (k=2,))]
+end
+
 # Endian tests
 # For now, we only support little endian.
 # Add an `Sys.ARCH` test for big endian when/if we add support for that.

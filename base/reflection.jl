@@ -1559,19 +1559,9 @@ function has_ref_begin_or_end(@nospecialize ex)
 end
 
 function destructure_callex(topmod::Module, @nospecialize(ex))
-    kwargs = Any[]
     if isexpr(ex, :call) # `f(args...)`
         f = first(ex.args)
-        args = Any[]
-        for x in ex.args[2:end]
-            if isexpr(x, :parameters)
-                append!(kwargs, x.args)
-            elseif isexpr(x, :kw)
-                push!(kwargs, x)
-            else
-                push!(args, x)
-            end
-        end
+        args = ex.args[2:end]
     elseif isexpr(ex, :.)   # `x.f`
         f = GlobalRef(topmod, :getproperty)
         args = ex.args
@@ -1592,7 +1582,18 @@ function destructure_callex(topmod::Module, @nospecialize(ex))
     else
         throw(ArgumentError("expected a `:call` expression `f(args...; kwargs...)`"))
     end
-    return f, args, kwargs
+    # not only calls have keyword arguments, but also `x[i, k=v]`
+    posargs, kwargs = Any[], Any[]
+    for arg in args
+        if isexpr(arg, :parameters)
+            append!(kwargs, arg.args)
+        elseif isexpr(arg, :kw)
+            push!(kwargs, arg)
+        else
+            push!(posargs, arg)
+        end
+    end
+    return f, posargs, kwargs
 end
 
 """
