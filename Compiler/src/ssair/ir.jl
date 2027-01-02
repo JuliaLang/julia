@@ -1169,6 +1169,12 @@ function insert_node_here!(compact::IncrementalCompact, newinst::NewInstruction,
     newline = newinst.line::NTuple{3,Int32}
     result_idx = compact.result_idx
     refinish = reverse_affinity && maybe_reopen_bb!(compact)
+    result_bbs = compact.cfg_transform.result_bbs
+    if compact.active_result_bb > length(result_bbs)
+        # All basic blocks are finished, so start a new one at the end. As for any other change to
+        # the control flow, it is up to the caller to add its edges.
+        push!(result_bbs, BasicBlock(StmtRange(result_idx, result_idx)))
+    end
     if result_idx > length(compact.result)
         @assert result_idx == length(compact.result) + 1
         resize!(compact, result_idx)
@@ -1922,7 +1928,8 @@ function finish_current_bb!(compact::IncrementalCompact, active_bb::Int,
     else
         skipped = true
     end
-    if compact.active_result_bb <= length(result_bbs)
+    # If `active_bb` was skipped, statements may already have been inserted into the active result bb
+    if !skipped && compact.active_result_bb <= length(result_bbs)
         new_bb = result_bbs[compact.active_result_bb]
         result_bbs[compact.active_result_bb] = BasicBlock(new_bb,
             StmtRange(compact.result_idx, last(new_bb.stmts)))
