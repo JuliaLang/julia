@@ -167,6 +167,8 @@ typedef struct {
     size_t num_nodes; // Since we stream out to files,
     size_t num_edges; // we need to track the counts here.
 
+    char all_one; // whether to report the size of every node as 1
+
     // Used for streaming
     // Since nodes and edges are just one giant array of integers, we stream them as
     // *BINARY DATA*: a sequence of bytes, each of which is a 64-bit integer (big enough to
@@ -192,7 +194,7 @@ static HeapSnapshot *g_snapshot = NULL;
 // mutex for gc-heap-snapshot.
 jl_mutex_t heapsnapshot_lock;
 
-static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot, char all_one);
+static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot);
 static inline void _record_gc_edge(const char *edge_type,
                                    jl_value_t *a, jl_value_t *b, size_t name_or_index) JL_NOTSAFEPOINT;
 static void _record_gc_just_edge(const char *edge_type, size_t from_idx, size_t to_idx, size_t name_or_idx) JL_NOTSAFEPOINT;
@@ -212,6 +214,7 @@ JL_DLLEXPORT void jl_gc_take_heap_snapshot(ios_t *nodes, ios_t *edges,
     snapshot.edges = edges;
     snapshot.strings = strings;
     snapshot.json = json;
+    snapshot.all_one = all_one;
     snapshot._gc_root_idx = 1;
     snapshot._gc_finlist_root_idx = 2;
 
@@ -236,7 +239,7 @@ JL_DLLEXPORT void jl_gc_take_heap_snapshot(ios_t *nodes, ios_t *edges,
 
     // When we return, the snapshot is full
     // Dump the snapshot
-    final_serialize_heap_snapshot(json, strings, &snapshot, all_one);
+    final_serialize_heap_snapshot(json, strings, &snapshot);
 
     // Cleanup
     htable_free(&snapshot.node_ptr_to_index_map);
@@ -251,7 +254,8 @@ static void serialize_node(HeapSnapshot *snapshot, Node node) JL_NOTSAFEPOINT
     ios_write(snapshot->nodes, (char*)&node.type, sizeof(node.type));
     ios_write(snapshot->nodes, (char*)&node.name, sizeof(node.name));
     ios_write(snapshot->nodes, (char*)&node.id, sizeof(node.id));
-    ios_write(snapshot->nodes, (char*)&node.self_size, sizeof(node.self_size));
+    size_t self_size = snapshot->all_one ? 1 : node.self_size;
+    ios_write(snapshot->nodes, (char*)&self_size, sizeof(self_size));
     // NOTE: We don't write edge_count, since it's always 0. It will be reconstructed in
     // post-processing.
     ios_write(snapshot->nodes, (char*)&node.trace_node_id, sizeof(node.trace_node_id));
@@ -696,7 +700,7 @@ static void _record_gc_just_edge(const char *edge_type, size_t from_idx, size_t 
     serialize_edge(g_snapshot, edge);
 }
 
-static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot, char all_one)
+static void final_serialize_heap_snapshot(ios_t *json, ios_t *strings, HeapSnapshot *snapshot)
 {
     // mimicking https://github.com/nodejs/node/blob/5fd7a72e1c4fbaf37d3723c4c81dce35c149dc84/deps/v8/src/profiler/heap-snapshot-generator.cc#L2567-L2567
     // also https://github.com/microsoft/vscode-v8-heap-tools/blob/c5b34396392397925ecbb4ecb904a27a2754f2c1/v8-heap-parser/src/decoder.rs#L43-L51
