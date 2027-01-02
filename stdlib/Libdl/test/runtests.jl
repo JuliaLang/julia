@@ -49,6 +49,11 @@ let p = ccall(:jl_get_libjulia_internal_path, Cstring, ())
 end
 @test realpath(Base.Libc.Libdl.private_shlibdir()) == realpath(private_libdir)
 
+# a name in a list can be a Symbol, but the result is always a string
+let path = joinpath(private_libdir, "libccalltest")
+    @test Libdl.find_library([:libccalltest], [private_libdir]) == path
+    @test Libdl.find_library([Symbol(path)]) == path
+end
 @test !isempty(Libdl.find_library(["libccalltest"], [private_libdir]))
 @test !isempty(Libdl.find_library("libccalltest", [private_libdir]))
 @test !isempty(Libdl.find_library(:libccalltest, [private_libdir]))

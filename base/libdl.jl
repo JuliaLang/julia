@@ -206,6 +206,7 @@ function find_library(libnames, extrapaths=String[])
     # iterating over a single location would give its characters
     extrapaths isa AbstractString && return find_library(libnames, [extrapaths])
     for lib in libnames
+        lib isa Symbol && (lib = string(lib))
         for path in extrapaths
             l = joinpath(path, lib)
             p = dlopen(l, RTLD_LAZY; throw_error=false)
