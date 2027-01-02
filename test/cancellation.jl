@@ -1703,6 +1703,8 @@ end
         cancel!(srcw)
         @test_throws TaskFailedException wait(tw)
     finally
+        # `close(p.in)` writes the rest of the data first, and nothing reads it
+        close(p.out)
         close(p)
     end
 end
@@ -2112,6 +2114,26 @@ end
         cancel!(srcw)
         @test_throws TaskFailedException wait(tw)
     finally
+        close(p.out) # otherwise, closing p.in waits for a reader of these bytes
+        close(p)
+    end
+end
+
+@testset "cancellation of close while it flushes" begin
+    p = linked_pipe()
+    try
+        Base.buffer_writes(p.in, 2 * BIG_WRITE)
+        write(p.in, zeros(UInt8, BIG_WRITE)) # lands in the send buffer
+        t, src = cancellable(() -> (close(p.in); isopen(p.in)))
+        @test timedwait(() -> parked_on(t, p.in), 10.0) == :ok
+        @test isopen(p.in)
+        # close gives up on the data, but still closes the stream
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 10.0) == :ok
+        @test fetch(t) === false
+        @test length(read(p.out)) < BIG_WRITE
+    finally
+        close(p.out)
         close(p)
     end
 end

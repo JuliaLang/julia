@@ -851,6 +851,34 @@ function wait_close(x::Union{LibuvStream, LibuvServer}, tok::MaybeToken=nothing)
 end
 
 function close(stream::Union{LibuvStream, LibuvServer})
+    try
+        hasfield(typeof(stream), :sendbuf) && flush_sendbuf_for_close(stream)
+    finally
+        close_handle(stream)
+    end
+    nothing
+end
+
+# `jl_close_uv` lets the writes in libuv's queue finish, but it does not know about the send
+# buffer (see `buffer_writes`), so `close` flushes that first. `close` is used for cleanup:
+# if the data cannot be written, it closes the stream anyway and does not throw. The peer may
+# never read the data, so a cancellation of the current scope ends the wait. The request is
+# then delivered at the caller's next cancellation point.
+function flush_sendbuf_for_close(s::LibuvStream)
+    iolock_begin()
+    buf = s.sendbuf
+    pending = buf !== nothing && bytesavailable(buf) > 0 && s.status != StatusInit
+    iolock_end()
+    pending || return nothing
+    try
+        flush(s)
+    catch ex
+        ex isa Union{IOError, CancellationRequest} || rethrow()
+    end
+    return nothing
+end
+
+function close_handle(stream::Union{LibuvStream, LibuvServer})
     iolock_begin()
     if stream.status == StatusInit
         ccall(:jl_forceclose_uv, Cvoid, (Ptr{Cvoid},), stream.handle)
