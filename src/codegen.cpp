@@ -7929,7 +7929,6 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
     std::string name;
     std::string oc;
 
-    StringRef protoname = ctx.emission_context.get_call_target(ci, true, false);
     StringRef proto_oc = ctx.emission_context.get_call_target(ci, false, false);
 
     // Get the fptr1 OC
@@ -7951,6 +7950,7 @@ static std::pair<Function*, Function*> get_oc_function(jl_codectx_t &ctx, jl_met
     bool is_opaque_closure = jl_is_method(mi->def.value) && mi->def.method->is_for_opaque_closure;
     assert(is_opaque_closure);
     if (specsig) {
+        StringRef protoname = ctx.emission_context.get_call_target(ci, true, false);
         jl_returninfo_t returninfo = get_specsig_function(ctx.emission_context, jl_Module, nullptr, protoname, mi->specTypes, rettype, is_opaque_closure);
         specF = cast<Function>(returninfo.decl.getCallee());
     }

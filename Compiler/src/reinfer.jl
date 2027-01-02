@@ -309,6 +309,13 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                     end
 
                     if edge isa MethodInstance
+                        if (edge.def::Method).is_for_opaque_closure
+                            # An opaque closure carries its method, which is in no method table,
+                            # so there is no dispatch to verify. If this depends on the code of the
+                            # closure, the recursive phase checks that.
+                            j += 1
+                            continue
+                        end
                         sig = edge.specTypes
                         min_valid2, max_valid2 = verify_call(sig, initial.callees, j, 1, world, true, possibly_ambiguous, workspace, initial.image)
                         j += 1
@@ -355,6 +362,10 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                             meth = callee.def::Method
                         else
                             meth = callee::Method
+                        end
+                        if meth.is_for_opaque_closure
+                            j += 2 # as above
+                            continue
                         end
                         min_valid2, max_valid2 = verify_invokesig(edge, meth, world, matches, initial.image)
                         j += 2

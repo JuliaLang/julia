@@ -1928,6 +1928,73 @@ precompile_test_harness("Opaque Closure") do load_path
     @test Base.invokelatest(f, 1)(2) == 3
 end
 
+# A method that creates an opaque closure (issue #55073), and possibly calls it (issue #61968),
+# is used from the package image, and is still invalidated together with the closure.
+precompile_test_harness("Opaque Closure creation") do load_path
+    write(joinpath(load_path, "OCCreation.jl"),
+        """
+        module OCCreation
+        using Base.Experimental: @opaque
+        callee(x) = 2x
+        const str = "constant"
+        create() = @opaque (x::Int)->callee(x)
+        # the type of the environment is not concrete, so this calls the runtime
+        create_dynamic(y) = (z = Base.inferencebarrier(true) ? y : []; @opaque (x::Int)->callee(x + z))
+        # calls that are not inlined are linked to the code of the closure
+        function create_call(y)
+            oc = @opaque Tuple{Int,Int}->Int (a, b)->(@noinline; callee(100a + 10b + y))
+            return oc, oc(1, 2)
+        end
+        function create_call_const()
+            oc = @opaque Tuple{Int}->String (a)->(@noinline; str)
+            return oc, oc(1)
+        end
+        # there is no specialized entry point with varargs
+        function create_call_va(y)
+            oc = @opaque Tuple{Int,Vararg{Int}}->Int (a, b...)->(@noinline; a + y + length(b))
+            return oc, oc(1, 2, 3)
+        end
+        precompile(create, ())
+        precompile(create_dynamic, (Int,))
+        precompile(create_call, (Int,))
+        precompile(create_call_const, ())
+        precompile(create_call_va, (Int,))
+        end
+        """)
+    Base.compilecache(Base.PkgId("OCCreation"))
+    M = @eval (using OCCreation; OCCreation)
+    invokelatest() do
+        for (f, argtypes) in ((M.create, ()), (M.create_dynamic, (Int,)),
+                              (M.create_call, (Int,)), (M.create_call_const, ()),
+                              (M.create_call_va, (Int,)))
+            mi = only(Base.method_instances(f, argtypes, Base.get_world_counter()))
+            @test mi.cache.max_world === typemax(UInt)
+            @test mi.cache.invoke != C_NULL
+        end
+        # use both the boxed and the specialized entry point of each closure
+        call(oc::Core.OpaqueClosure, args...) = oc(args...)
+        oc = M.create()
+        @test oc(4) === call(oc, 4) === 8
+        oc = M.create_dynamic(3)
+        @test oc(4) === call(oc, 4) === 14
+        oc, val = M.create_call(3)
+        @test val === 246
+        @test oc(4, 5) === call(oc, 4, 5) === 906
+        oc, val = M.create_call_const()
+        @test val === M.str
+        @test oc(4) === call(oc, 4) === M.str
+        oc, val = M.create_call_va(3)
+        @test val === 6
+        @test oc(4, 5, 6) === call(oc, 4, 5, 6) === 9
+    end
+    # the return type of the closure is inferred, so this affects the methods that create it
+    @eval M callee(x::Int) = "new"
+    invokelatest() do
+        @test M.create()(4) === "new"
+        @test M.create_dynamic(3)(4) === "new"
+    end
+end
+
 # issue #39405
 precompile_test_harness("Renamed Imports") do load_path
     write(joinpath(load_path, "RenameImports.jl"),

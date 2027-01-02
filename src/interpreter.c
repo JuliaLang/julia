@@ -1108,7 +1108,8 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
         size_t defargs = src->nargs;
         int isva = src->isva;
         size_t i;
-        s->locals[0] = f;
+        // the code of an opaque closure gets its captures as the first argument
+        s->locals[0] = mi->def.method->is_for_opaque_closure ? ((jl_opaque_closure_t*)f)->captures : f;
         assert(isva ? nargs + 2 >= defargs : nargs + 1 == defargs);
         for (i = 1; i < defargs - isva; i++)
             s->locals[i] = args[i - 1];
