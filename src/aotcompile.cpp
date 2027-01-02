@@ -2399,6 +2399,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
 
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Setup);
+        dataM.setTargetTriple(TheTriple);
         dataM.setDataLayout(DL);
         dataM.setPICLevel(PICLevel::BigPIC);
         auto &Context = data->out->get_context();
