@@ -867,6 +867,12 @@ let output = sprint(io -> code_native(io, native_type_arg, (Type{Int},); dump_mo
     @test !occursin("jl_fptr_wait_for_compiled", output)
 end
 
+# `code_native` compiles the function again to print it, make sure that this can call library functions
+native_libcall(x) = ccall("llvm.sin.f64", llvmcall, Float64, (Float64,), x)
+let output = sprint(io -> code_native(io, native_libcall, (Float64,); debuginfo=:none))
+    @test occursin(r"\b_?sin\b", output)
+end
+
 @testset "error message" begin
     err = ErrorException("expression is not a function call or symbol")
     @test_throws err @code_lowered ""
