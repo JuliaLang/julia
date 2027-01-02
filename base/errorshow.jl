@@ -620,7 +620,7 @@ function show_namedtuple_diff(io::IO, @nospecialize(sig), @nospecialize(called),
     print(io, "@NamedTuple{")
     for i in 1:n
         i > 1 && show_separator(io, use_color)
-        show_sym(io, s_syms[i])
+        show_namedtuple_key(io, s_syms[i])
         sp = s_types.parameters[i]
         cp = c_types.parameters[i]
         if sp === cp

@@ -2794,6 +2794,14 @@ end
     @test replstr((; var"a"=1, b=2)) == "(a = 1, b = 2)"
     @test replstr((; a=1, b=2)) == "(a = 1, b = 2)"
 
+    # issue #60428, NamedTuple with operators as field names
+    @testset "operator $name" for name in (:+, :(==), :&, :$, :(:), :.., Symbol(".+"))
+        nt = NamedTuple{(name, :in, :end)}((1, 2, 3))
+        @test showstr(nt) == """(var"$name" = 1, in = 2, var"end" = 3)"""
+        @test eval(Meta.parse(repr(nt))) === nt
+        @test eval(Meta.parse(repr(typeof(nt)))) === typeof(nt)
+    end
+
     # issue 48828, typeinfo missing for arrays with >2 dimensions
     @test showstr(Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]) ==
                  "Float16[1.0 3.0; 2.0 4.0;;; 5.0 7.0; 6.0 8.0]"

@@ -1420,18 +1420,23 @@ function show_datatype(io::IO, x::DataType, wheres::Vector{TypeVar}=TypeVar[])
     show_typeparams(io, parameters, (unwrap_unionall(x.name.wrapper)::DataType).parameters, wheres)
 end
 
+# Print `sym` as the name of a `NamedTuple` field, before `=` or `::`.
+# Like `show_sym`, but escape operators too: `(& = 1,)` and `@NamedTuple{+::Int}` are not valid
+function show_namedtuple_key(io::IO, sym::Symbol)
+    if isidentifier(sym)
+        show_sym(io, sym)
+    else
+        print(io, "var\"", escape_raw_string(string(sym)), '"')
+    end
+end
+
 function show_at_namedtuple(io::IO, syms::Tuple, types::DataType)
     first = true
     for i in eachindex(syms)
         if !first
             print(io, ", ")
         end
-        sym = syms[i]::Symbol
-        if isidentifier(sym)
-            show_sym(io, sym)
-        else
-            print(io, "var\"", escape_raw_string(string(sym)), '"')
-        end
+        show_namedtuple_key(io, syms[i]::Symbol)
         typ = types.parameters[i]
         if typ !== Any
             print(io, "::")
