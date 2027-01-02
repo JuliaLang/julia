@@ -244,6 +244,12 @@ end
 
 const FastRangeOrderings = Union{DirectOrdering,Lt{typeof(<)},ReverseOrdering{Lt{typeof(<)}}}
 
+# The magnitude of the step `h` of a range of integers, by which to divide the distance `d`.
+# `h` is a whole number, but not always an `Integer`: `step(::LinRange{Int})` is a `Float64`.
+# Then it can have a rounding error, and can have been rounded up to more than `typemax(d)`.
+_uabs_step(h::Integer, d::Integer) = uabs(h)
+_uabs_step(h::Real, d::Integer) = round(widen(typeof(d)), abs(h))
+
 function searchsortedlast(a::AbstractRange{<:Real}, x::Real, o::FastRangeOrderings)::keytype(a)
     require_one_based_indexing(a)
     f, h, l = first(a), step(a), last(a)
@@ -278,11 +284,8 @@ function searchsortedlast(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrde
     elseif h == 0 || !lt(o, x, l)
         length(a)
     else
-        if !(o isa ReverseOrdering)
-            fld(maybe_unsigned(floor(Integer, x) - f), uabs(h)) + 1
-        else
-            fld(maybe_unsigned(f - ceil(Integer, x)), uabs(h)) + 1
-        end
+        d = maybe_unsigned(o isa ReverseOrdering ? f - ceil(Integer, x) : floor(Integer, x) - f)
+        fld(d, _uabs_step(h, d)) + 1
     end
 end
 
@@ -294,11 +297,8 @@ function searchsortedfirst(a::AbstractRange{<:Integer}, x::Real, o::FastRangeOrd
     elseif h == 0 || lt(o, l, x)
         length(a) + 1
     else
-        if !(o isa ReverseOrdering)
-            cld(maybe_unsigned(ceil(Integer, x) - f), uabs(h)) + 1
-        else
-            cld(maybe_unsigned(f - floor(Integer, x)), uabs(h)) + 1
-        end
+        d = maybe_unsigned(o isa ReverseOrdering ? f - floor(Integer, x) : ceil(Integer, x) - f)
+        cld(d, _uabs_step(h, d)) + 1
     end
 end
 

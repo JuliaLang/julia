@@ -1425,6 +1425,39 @@ end
             @test searchsortedlast(r, x, Reverse) === searchsortedlast(v, x, Reverse)
         end
     end
+
+    @testset "integer ranges with a step of another type" begin
+        steprangelen(T, ref, step, len) = StepRangeLen{T,typeof(ref),typeof(step)}(ref, step, len)
+        for r in Any[
+                LinRange{Int}(1, 9, 5), LinRange{Int}(9, 1, 5), LinRange{Int}(3, 3, 4),
+                LinRange{UInt8}(0, 240, 5), LinRange{Bool}(false, true, 2), LinRange{BigInt}(-8, 8, 5),
+                steprangelen(Int, 1.0, 2.0, 5), steprangelen(Int, 1, -2f0, 5),
+                steprangelen(Int, 1//1, 2//1, 5), steprangelen(Int8, -100.0, 50.0, 5),
+            ]
+            v = collect(r)
+            rev = first(r) > last(r)
+            for x in Any[-7:10; Int8(50); Int8(60); UInt8(200); 4.5; -0.5; 0.5; 1000]
+                @test searchsortedfirst(r, x; rev) === searchsortedfirst(v, x; rev)
+                @test searchsortedlast(r, x; rev) === searchsortedlast(v, x; rev)
+                @test searchsorted(r, x; rev) === searchsorted(v, x; rev)
+                @test insorted(x, r; rev) === insorted(x, v; rev)
+            end
+        end
+        # exact even if the values or the step are not representable as a Float64
+        let r = LinRange{Int64}(0, Int64(2)^55, 9), x = Int64(2)^54 # x == r[5]
+            @test searchsorted(r, x - 1) === 5:4
+            @test searchsorted(r, x) === 5:5
+            @test searchsorted(r, x + 1) === 6:5
+        end
+        let q = 943392438581553, r = LinRange{Int64}(0, 480q, 481)
+            @test !isinteger(step(r))
+            @test searchsorted(r, 479q) === 480:480
+        end
+        let r = LinRange{UInt64}(0, typemax(UInt64), 2)
+            @test step(r) > typemax(UInt64)
+            @test searchsorted(r, 4) === 2:1
+        end
+    end
 end
 # The "searchsorted" testset is at the end of the file because it is slow.
 
