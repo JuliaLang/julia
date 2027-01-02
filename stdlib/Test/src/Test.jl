@@ -1553,6 +1553,16 @@ function record(c::ContextTestSet, t::Error)
     record(c.parent_ts, new_error)
 end
 
+# The test set that `ts` passes its results through to, or `ts` itself if it isn't transparent
+skip_context(ts::AbstractTestSet) = ts
+skip_context(c::ContextTestSet) = skip_context(c.parent_ts)
+
+# Wrap `ts` in the contexts of the test set that contains it, for recording results of its body
+inherit_context(ts::AbstractTestSet, ::AbstractTestSet) = ts
+inherit_context(ts::AbstractTestSet, c::ContextTestSet) =
+    ContextTestSet(inherit_context(ts, c.parent_ts), c.context_name, c.context)
+inherit_context(ts::ContextTestSet, ::ContextTestSet) = ts # already has them
+
 #-----------------------------------------------------------------------
 
 """
@@ -1595,7 +1605,7 @@ function DefaultTestSet(desc::AbstractString;
                         )
     if isnothing(failfast)
         # pass failfast state into child testsets
-        parent_ts = get_testset()
+        parent_ts = skip_context(get_testset())
         if parent_ts isa DefaultTestSet
             failfast = parent_ts.failfast
         else
@@ -2284,7 +2294,7 @@ function testset_beginend_call(args, tests, source)
     # If we're at the top level we'll default to DefaultTestSet. Otherwise
     # default to the type of the parent testset
     if testsettype === nothing
-        testsettype = :(get_testset_depth() == 0 ? DefaultTestSet : typeof(get_testset()))
+        testsettype = :(get_testset_depth() == 0 ? DefaultTestSet : typeof(skip_context(get_testset())))
     end
 
     tests = insert_toplevel_latestworld(tests)
@@ -2326,7 +2336,8 @@ function testset_beginend_call(args, tests, source)
             if is_failfast_error(err)
                 get_testset_depth() > 0 ? rethrow() : failfast_print()
             else
-                record(ts, Error(:nontest_error, Expr(:tuple), err, Base.current_exceptions(), $(QuoteNode(source)), nothing))
+                record(inherit_context(ts, get_testset()),
+                       Error(:nontest_error, Expr(:tuple), err, Base.current_exceptions(), $(QuoteNode(source)), nothing))
             end
         finally
             copy!(default_rng(), default_rng_orig)
@@ -2380,7 +2391,7 @@ function testset_forloop(args, testloop, source)
     end
 
     if testsettype === nothing
-        testsettype = :(get_testset_depth() == 0 ? DefaultTestSet : typeof(get_testset()))
+        testsettype = :(get_testset_depth() == 0 ? DefaultTestSet : typeof(skip_context(get_testset())))
     end
 
     # Uses a similar block as for `@testset`, except that it is
@@ -2407,7 +2418,8 @@ function testset_forloop(args, testloop, source)
             if is_failfast_error(err)
                 get_testset_depth() > 0 ? rethrow() : failfast_print()
             else
-                record(ts, Error(:nontest_error, Expr(:tuple), err, Base.current_exceptions(), $(QuoteNode(source)), nothing))
+                record(inherit_context(ts, get_testset()),
+                       Error(:nontest_error, Expr(:tuple), err, Base.current_exceptions(), $(QuoteNode(source)), nothing))
             end
         finally
             copy!(default_rng(), default_rng_orig)
@@ -2486,7 +2498,10 @@ macro with_testset(ts, expr)
     quote
         print_testset_verbose(:enter, $(esc(ts)))
         try
-            @with(CURRENT_TESTSET => $(esc(ts)), TESTSET_DEPTH => get_testset_depth() + 1, $(esc(expr)))
+            # A `ContextTestSet` is transparent, so it doesn't add a level of nesting
+            @with(CURRENT_TESTSET => inherit_context($(esc(ts)), get_testset()),
+                  TESTSET_DEPTH => get_testset_depth() + !isa($(esc(ts)), ContextTestSet),
+                  $(esc(expr)))
         finally
             shielded(print_testset_verbose, :exit, $(esc(ts)))
         end
@@ -2506,7 +2521,8 @@ end
 """
     get_testset_depth()
 
-Return the number of active test sets, not including the default test set
+Return the number of active test sets, not including the default test set and the
+transparent test sets of `@testset let`.
 """
 function get_testset_depth()
     something(Base.ScopedValues.get(TESTSET_DEPTH))

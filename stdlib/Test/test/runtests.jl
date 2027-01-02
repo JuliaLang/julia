@@ -2845,6 +2845,103 @@ end
     end
 end
 
+# Issue #57167
+@testset "testsets inside of `@testset let`" begin
+    context(t) = something(t.context, "")
+
+    # The type is that of the testset around the `let`, and failures show all contexts
+    ts = @testset CustomTestSet "outer" begin
+        @testset let a = 1
+            @testset "begin" begin
+                @test a == 2
+                @testset let b = 2, c = 3
+                    @testset "for $i" for i in 1:2
+                        @test a == b
+                        error("not in a `@test`")
+                    end
+                end
+                @testset "no `let` of its own" begin
+                    @test a == 3
+                end
+            end
+            @test a == 4
+        end
+        @testset "after" begin
+            @test 1 == 2
+        end
+    end
+    @test length(ts.results) == 3
+    @test ts.results[1] isa CustomTestSet
+    @test context(ts.results[2]) == "a = 1"
+    @test context(ts.results[3].results[1]) == ""
+    results = ts.results[1].results
+    @test length(results) == 4
+    @test context(results[1]) == "a = 1"
+    for i in 1:2
+        @test results[1+i] isa CustomTestSet
+        @test results[1+i].description == "for $i"
+        @test map(typeof, results[1+i].results) == [Fail, Error]
+        for t in results[1+i].results
+            @test split(context(t), r"\n *") == ["b = 2", "c = 3", "a = 1"]
+        end
+    end
+    @test context(only(results[4].results)) == "a = 1"
+
+    # The `let` is not a level of nesting
+    depth = get_testset_depth()
+    @testset let a = 1
+        @test get_testset_depth() == depth
+        @testset "inner" begin
+            @test get_testset_depth() == depth + 1
+        end
+    end
+
+    # A testset in an outermost `let` is an outermost testset. `failfast` passes through a `let`
+    script = """
+        using Test
+        f(x) = @testset "in a function" begin
+            @test x == 1
+        end
+        @testset let x = 1
+            f(x)
+            @testset Test.DefaultTestSet "\$i" for i in 1:2
+                @test x == 1
+            end
+        end
+        try
+            @testset let x = 2
+                f(x)
+                println("not reached 1")
+            end
+        catch e
+            println(e)
+        end
+        @testset "failfast" failfast=true begin
+            @testset let x = 3
+                f(x)
+                println("not reached 2")
+            end
+        end
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --color=no -e $script`
+    output = read(pipeline(ignorestatus(cmd), stderr=devnull), String)
+    for description in ("in a function", "1            ", "2            ")
+        @test occursin(Regex("""
+            ^Test Summary: \\| Pass  Total +Time
+            $description \\|    1      1 .*
+            """, "m"), output)
+    end
+    @test occursin("     Context: x = 2\n", output)
+    @test occursin("Some tests did not pass: 0 passed, 1 failed, 0 errored, 0 broken.\n", output)
+    @test occursin("     Context: x = 3\n", output)
+    @test occursin(r"""
+        Test Summary:   \| Fail  Total +Time
+        failfast        \|    1      1 .*
+          in a function \|    1      1 .*
+        """, output)
+    @test !occursin("not reached", output)
+end
+
 @testset "io argument for Test output functions" begin
     # Test print_test_results and print_test_errors with io redirection
     io = IOBuffer()
