@@ -9691,4 +9691,13 @@ end
     end === Int
 end
 
+@testset "apply_type_tfunc TypeEq catch" begin
+    # _apply_type_tfunc must not return Union{} on catch when anyeq is true
+    let U = Union{Tuple{Int}, Tuple{Float64}}
+        @test Base.infer_return_type((Some{Type{U}},)) do s
+            NamedTuple{(:a,), s.value}
+        end !== Union{}
+    end
+end
+
 end # module inference

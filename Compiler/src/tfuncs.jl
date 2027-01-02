@@ -2334,7 +2334,7 @@ end
         # type instantiation might fail if one of the type parameters doesn't
         # match, which could happen only if a type estimate is too coarse
         # and might guess a concrete value while the actual type for it is Bottom
-        if !uncertain
+        if !uncertain && !anyeq
             return Union{}
         end
         canconst = false
