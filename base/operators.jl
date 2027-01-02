@@ -1175,7 +1175,7 @@ end
 
 _showcomposed(io::IO, x) = show(io, x)
 #display operators like + and - inside parens
-_showcomposed(io::IO, f::Function) = isoperator(nameof(f)) ? (print(io, '('); show(io, f); print(io, ')')) : show(io, f)
+_showcomposed(io::IO, f::Function) = isdelimited(io, f) ? show(io, f) : (print(io, '('); show(io, f); print(io, ')'))
 #nesting for chained composition
 _showcomposed(io::IO, f::ComposedFunction) = (print(io, '('); show(io, f); print(io, ')'))
 #no nesting when ! is the outer function in a composition chain
