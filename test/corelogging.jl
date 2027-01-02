@@ -203,6 +203,15 @@ end
         end
     end
 
+    # Unless `disable_logging` was called, the logger alone decides about levels below `Debug`.
+    # Only `BelowMinLevel`, which `depwarn` uses for messages to drop, is never logged.
+    @testset "Log filtering, levels below Debug (#52234)" begin
+        @test_logs (LogLevel(-3000), "a") min_level=BelowMinLevel begin
+            @logmsg LogLevel(-3000) "a"
+            @logmsg BelowMinLevel "b"
+        end
+    end
+
     @testset "Log level filtering - global flag" begin
         # Test utility: Log once at each standard level
         function log_each_level()

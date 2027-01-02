@@ -180,7 +180,9 @@ const AboveMaxLevel = LogLevel( 1000001)
 
 # Global log limiting mechanism for super fast but inflexible global log limiting.
 # Atomic ensures that the value is always consistent across threads.
-const _min_enabled_level = Threads.Atomic{Int32}(Debug)
+# This starts out as if by `disable_logging(BelowMinLevel)`: the logger decides about all higher levels,
+# but `depwarn`, which logs at `BelowMinLevel` if deprecation warnings are off, stays cheap.
+const _min_enabled_level = Threads.Atomic{Int32}(BelowMinLevel + 1)
 
 function show(io::IO, level::LogLevel)
     if     level == BelowMinLevel  print(io, "BelowMinLevel")
