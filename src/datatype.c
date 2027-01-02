@@ -3154,6 +3154,9 @@ static jl_value_t *resolve_typegroup(jl_module_t *module, jl_svec_t *typevars, j
             jl_svec_t *info = (jl_svec_t*)jl_svecref(struct_infos, i);
             jl_svec_t *params = (jl_svec_t*)jl_svecref(info, 0);
 
+            jl_check_typedef_typevars(tv->name, params, jl_svecref(info, 5), (jl_svec_t*)jl_svecref(info, 1),
+                                      (jl_svec_t*)jl_svecref(info, 6), &subst_map);
+
             // Type parameter bounds cannot reference types from the group:
             // the bounds are baked into the wrapper UnionAll before the group
             // types are resolved, so such references cannot be substituted.
