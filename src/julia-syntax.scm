@@ -4093,7 +4093,8 @@ f(x) = yt(x)
 
 ;; also removes the declared type, which can contain closures that have not been converted
 (define (vinfo:not-capt vi)
-  (list (car vi) '(core Any) (logand (caddr vi) (lognot 1))))
+  ;; also clear the `declared` flag (256), which only closure conversion needs
+  (list (car vi) '(core Any) (logand (caddr vi) (lognot 257))))
 
 (define (clear-capture-bits vinfos)
   (map vinfo:not-capt vinfos))
@@ -4714,11 +4715,13 @@ f(x) = yt(x)
              (convert-assignment var rhs fname lam interp opaq toplevel-pure parsed-method-stack globals locals)))
           ((local-def) ;; make new Box for local declaration of defined variable
            (let ((vi (get locals (cadr e) #f)))
+             (if vi (vinfo:set-declared! vi #t))
              (if (and vi (vinfo:asgn vi) (vinfo:capt vi))
                  `(= ,(cadr e) (call (core Box)))
                  '(null))))
           ((local) ;; convert local declarations to newvar statements
            (let ((vi (get locals (cadr e) #f)))
+             (if vi (vinfo:set-declared! vi #t))
              (if (and vi (vinfo:asgn vi) (vinfo:capt vi))
                  `(= ,(cadr e) (call (core Box)))
                  (if (vinfo:never-undef vi)
@@ -4991,6 +4994,16 @@ f(x) = yt(x)
                          (latestworld))
                        (begin
                          (put! defined name #t)
+                         ;; If we haven't seen the declaration of a captured local yet, its
+                         ;; scope comes later, e.g. one with another method that captures it.
+                         ;; So it is not always defined, even if it is within that scope.
+                         ;; Arguments have no declaration either, but from here on, the flag
+                         ;; doesn't matter for them.
+                         (for-each (lambda (v)
+                                     (let ((vi (get locals v #f)))
+                                       (if (and vi (not (vinfo:declared vi)))
+                                           (vinfo:set-never-undef! vi #f))))
+                                   capt-vars)
                          `(toplevel-butfirst
                            ,(convert-assignment name mk-closure fname lam interp opaq toplevel-pure parsed-method-stack globals locals)
                            ,@typedef

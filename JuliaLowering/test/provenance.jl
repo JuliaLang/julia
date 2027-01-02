@@ -189,6 +189,20 @@ end
     end
 end
 
+@testset "Undefined captured variables are reported at the function definition" begin
+    f = JuliaLowering.include_string(test_mod, """
+        function f_undef_capture()
+            g() = 1
+            let y = 1
+                g(x) = y
+            end
+        end
+        """)
+    frames = try Base.invokelatest(f) catch; stacktrace(catch_backtrace()) end
+    frame = frames[findfirst(x->x.func===:f_undef_capture, frames)]
+    @test Base.StackTraces.frame_location(frame).line == 2
+end
+
 @testset "Stack traces can read our debuginfo" begin
     f_errors = JuliaLowering.eval(
         test_mod,

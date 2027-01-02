@@ -41,7 +41,7 @@ mutable struct ClosureConversionCtx <: AbstractLoweringContext
     # has declared so far.  An entry is removed when it is used to declare `f` in
     # front of the loop (see `:bindingid` in `_convert_closures`).
     const loop_functions::Dict{IdTag,SyntaxTree}
-    # Locals for which a `:local` statement has been converted
+    # Locals whose `:local` statement, at the start of their scope, has been seen
     const declared_locals::Set{IdTag}
     # Those that `convert_local_function_decl` declared, until the `:local` statement
     # of their own scope is converted
@@ -456,6 +456,12 @@ function convert_local_function_decl(ctx, ex)
             # Access from outer closure if necessary but do not
             # unbox to feed into the inner nested closure.
             field_val = captured_var_access(ctx, field_val)
+        elseif get_binding(ctx, id).kind === :local && !(id in ctx.declared_locals)
+            # The variable's scope comes later, e.g. one with another method that
+            # captures it.  So the variable is not always defined, even if it is
+            # within that scope.  The error should point to this closure, not there.
+            get_binding(ctx, id).is_always_defined = false
+            field_val = newleaf(ex, :bindingid, id)
         end
         push!(init_closure_args, field_val)
         if !boxed && !nospec

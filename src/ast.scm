@@ -507,6 +507,9 @@
 ;; whether var is assigned once
 (define (vinfo:set-sa! v a)    (set-car! (cddr v) (set-bit (caddr v) 16 a)))
 ;; occurs undef: mask 32
+;; whether closure conversion has seen the declaration of var
+(define (vinfo:declared v) (< 0 (logand (caddr v) 256)))
+(define (vinfo:set-declared! v d) (set-car! (cddr v) (set-bit (caddr v) 256 d)))
 ;; whether var is called (occurs in function call head position)
 (define (vinfo:set-called! v a)  (set-car! (cddr v) (set-bit (caddr v) 64 a)))
 (define (vinfo:set-nospecialize! v c)  (set-car! (cddr v) (set-bit (caddr v) 128 c)))
