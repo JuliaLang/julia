@@ -775,8 +775,6 @@ ispositive(x::BigInt) = x.size > 0
 signbit(x::BigInt) = isnegative(x)
 flipsign!(x::BigInt, y::Integer) = (signbit(y) && (x.size = -x.size); x)
 flipsign( x::BigInt, y::Integer) = signbit(y) ? -x : x
-flipsign( x::BigInt, y::BigInt)  = signbit(y) ? -x : x
-# above method to resolving ambiguities with flipsign(::T, ::T) where T<:Signed
 function sign(x::BigInt)
     isnegative(x) && return -one(x)
     ispositive(x) && return one(x)
