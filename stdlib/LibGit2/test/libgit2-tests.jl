@@ -86,6 +86,15 @@ end
     @test findfirst(isequal(LibGit2.Consts.FEATURE_HTTPS), f) !== nothing
 end
 
+@testset "Error codes and classes that are not in the enums" begin
+    LibGit2.ensure_initialized()
+    ccall((:git_error_set_str, libgit2), Cint, (Cint, Cstring), 1000, "some message")
+    err = LibGit2.GitError(Cint(-30848))
+    ccall((:git_error_clear, libgit2), Cvoid, ())
+    @test err === LibGit2.GitError(Cint(1000), Cint(-30848), "some message")
+    @test sprint(showerror, err) == "GitError(Code:-30848, Class:1000, some message)"
+end
+
 @testset "OID" begin
     z = LibGit2.GitHash()
     @test LibGit2.iszero(z)
@@ -1635,6 +1644,14 @@ mktempdir() do dir
 
     @testset "Fetch from cache repository" begin
         LibGit2.with(LibGit2.GitRepo(test_repo)) do repo
+            # libgit2 returns the code of a callback that stops the fetch, whatever it is
+            stop_cb = @cfunction((progress, payload) -> Cint(-1234), Cint, (Ptr{Cvoid}, Any))
+            callbacks = LibGit2.Callbacks(:transfer_progress => (stop_cb, nothing))
+            err = @test_throws LibGit2.GitError LibGit2.fetch(repo, callbacks=callbacks)
+            @test err.value.code === Cint(-1234)
+            @test err.value.class == LibGit2.Error.Callback
+            @test occursin("callback returned -1234", err.value.msg)
+
             # fetch changes
             @test LibGit2.fetch(repo) == 0
             @test !isfile(joinpath(test_repo, test_file))
