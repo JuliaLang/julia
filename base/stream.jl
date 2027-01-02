@@ -2047,6 +2047,13 @@ function _redirect_io_libc(stream, unix_fd::Int)
             ccall(:SetStdHandle, stdcall, Int32, (Int32, OS_HANDLE),
                 -10 - unix_fd, Libc._get_osfhandle(posix_fd))
         end
+    else
+        if stream isa LibuvStream && posix_fd != INVALID_OS_HANDLE
+            # C cannot use the non-blocking descriptor of the stream. If the stream is one that
+            # we started with, go back to the descriptor that we got.
+            inherited_fd = ccall(:jl_uv_inherited_fd, Cint, (Ptr{Cvoid},), stream.handle)
+            inherited_fd == -1 || (posix_fd = RawFD(inherited_fd))
+        end
     end
     GC.@preserve stream dup(posix_fd, RawFD(unix_fd))
     nothing

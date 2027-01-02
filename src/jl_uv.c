@@ -16,6 +16,7 @@
 #include <malloc.h>
 #else
 #include "errno.h"
+#include <fcntl.h>
 #include <unistd.h>
 #include <sys/socket.h>
 #endif
@@ -195,6 +196,51 @@ JL_DLLEXPORT void jl_iolock_end(void) JL_CANSAFEPOINT
 }
 
 
+#ifndef _OS_WINDOWS_
+// The streams for the pipes and terminals that we got as stdin, stdout and stderr, each with a
+// duplicate of the descriptor that we got. The stream itself uses a non-blocking one.
+static struct {
+    uv_handle_t *handle;
+    int fd;
+} inherited_stdio[3] = {{NULL, -1}, {NULL, -1}, {NULL, -1}};
+
+void jl_uv_keep_inherited_fd(int fd, uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    if (handle->type == UV_NAMED_PIPE || handle->type == UV_TTY) {
+        inherited_stdio[fd].handle = handle;
+        inherited_stdio[fd].fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
+    }
+}
+
+static void close_inherited_fd(uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    for (int i = 0; i < 3; i++) {
+        if (inherited_stdio[i].handle == handle) {
+            if (inherited_stdio[i].fd != -1)
+                close(inherited_stdio[i].fd);
+            inherited_stdio[i].handle = NULL;
+            inherited_stdio[i].fd = -1;
+        }
+    }
+}
+
+/**
+ * @brief Get the descriptor that a standard stream was made from.
+ *
+ * @param handle A pointer to `uv_handle_t` representing the stream.
+ * @return A duplicate of the descriptor, which stays valid until the stream is closed,
+ *         or -1 if this is not a pipe or terminal that the process started with.
+ */
+JL_DLLEXPORT int jl_uv_inherited_fd(uv_handle_t *handle) JL_NOTSAFEPOINT
+{
+    for (int i = 0; i < 3; i++) {
+        if (inherited_stdio[i].handle == handle)
+            return inherited_stdio[i].fd;
+    }
+    return -1;
+}
+#endif
+
 static void jl_uv_call_close_callback(jl_value_t *val) JL_CANSAFEPOINT
 {
     jl_value_t **args;
@@ -219,6 +265,9 @@ static void jl_uv_closeHandle(uv_handle_t *handle) JL_CANSAFEPOINT
         JL_STDOUT = (JL_STREAM*)STDOUT_FILENO;
     if (handle == (uv_handle_t*)JL_STDERR)
         JL_STDERR = (JL_STREAM*)STDERR_FILENO;
+#ifndef _OS_WINDOWS_
+    close_inherited_fd(handle);
+#endif
     // also let the client app do its own cleanup
     if (handle->type != UV_FILE && handle->data) {
         jl_task_t *ct = jl_current_task;

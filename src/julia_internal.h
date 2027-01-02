@@ -1811,6 +1811,9 @@ void jl_init_stack_limits(int ismaster, void **stack_hi, void **stack_lo) JL_NOT
 jl_task_t *jl_init_root_task(jl_ptls_t ptls, void *stack_lo, void *stack_hi) JL_CANSAFEPOINT;
 void jl_init_serializer(void) JL_CANSAFEPOINT;
 void jl_init_uv(void) JL_NOTSAFEPOINT;
+#ifndef _OS_WINDOWS_
+void jl_uv_keep_inherited_fd(int fd, uv_handle_t *handle) JL_NOTSAFEPOINT;
+#endif
 void jl_init_box_caches(void) JL_NOTSAFEPOINT;
 int jl_adopt_image_constants(jl_image_buf_t buf) JL_CANSAFEPOINT;
 void jl_set_symtab(jl_sym_t *root) JL_NOTSAFEPOINT;
