@@ -948,6 +948,39 @@ end
     @test longest_wait < compile_time / 4
 end
 
+@testset "sticky task on a woken worker (#66295)" begin
+    # A pinned task can occupy the worker just woken for a spawn until a peer runs it.
+    script = """
+    function check_handoff()
+        jobs = Channel{Task}(1)
+        stop = Threads.Atomic{Bool}(false)
+        function consume()
+            for job in jobs
+                while !istaskdone(job) && !stop[]
+                    GC.safepoint()
+                end
+            end
+        end
+        pinned = fetch(Threads.@spawn :default @async consume())
+        try
+            for _ in 1:32
+                job = Threads.@spawn :default nothing
+                put!(jobs, job)
+                timedwait(() -> istaskdone(job), 10; pollint=0.001) === :ok ||
+                    error("shared task stalled while a worker was available")
+            end
+        finally
+            stop[] = true
+            close(jobs)
+            wait(pinned)
+        end
+    end
+    check_handoff()
+    """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --threads=2,1 -e $script`
+    @test success(pipeline(addenv(cmd, "JULIA_THREAD_SLEEP_THRESHOLD" => "0"); stdout, stderr))
+end
+
 @testset "event loop thread wakeup with busy workers" begin
     # A timer or `@threadcall` started on a pool whose threads never sleep must still
     # get serviced by the event loop thread (#63882).

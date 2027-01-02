@@ -15,8 +15,9 @@ and all but one immediately go back to sleep.
 
 `jl_wakeup_threadpool(tpid)` replaces that broadcast. A multiqueue insert wakes
 at most one sleeping worker *in the task's pool*. A burst of ``N`` inserts wakes
-up to ``N`` workers. There is no peer-to-peer cascade: a woken worker simply
-pops its task and runs it.
+up to ``N`` workers. If an idle worker takes a task from its thread-local queue
+while shared work is pending, it wakes one other worker in the same pool
+before running the local task (JuliaLang/julia#66295).
 
 ## Why waking one worker is enough
 
