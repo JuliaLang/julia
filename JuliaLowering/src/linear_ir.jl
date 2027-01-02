@@ -1224,6 +1224,8 @@ function _renumber(ctx, ssa_rewrites, slot_rewrites, label_table, ex)
                 newleaf(ex, sk, new_id)
             else
                 if binfo.kind !== :global
+                    ctx.is_toplevel_thunk &&
+                        check_signature_variable(ctx.lambda_bindings, ex, binfo)
                     throw(LoweringError(ex, "Found unexpected binding of kind $(binfo.kind)"))
                 end
                 @mknode(ex; head=:globalref, value=binfo.name, mod=binfo.mod)
