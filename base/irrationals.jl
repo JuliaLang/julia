@@ -231,9 +231,10 @@ one(::Type{<:AbstractIrrational}) = true
 sign(x::AbstractIrrational) = ifelse(x < zero(x), -1.0, 1.0)
 
 -(x::AbstractIrrational) = -Float64(x)
-for op in Symbol[:+, :-, :*, :/, :^]
+for op in Symbol[:+, :-, :*, :/, :^, :rem, :mod, :fld, :cld]
     @eval $op(x::AbstractIrrational, y::AbstractIrrational) = $op(Float64(x),Float64(y))
 end
+div(x::AbstractIrrational, y::AbstractIrrational, r::RoundingMode) = div(Float64(x), Float64(y), r)
 *(x::Bool, y::AbstractIrrational) = ifelse(x, Float64(y), 0.0)
 
 ^(x::AbstractIrrational, y::Integer) = float(x)^y
