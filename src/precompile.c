@@ -261,6 +261,8 @@ JL_DLLEXPORT void jl_write_image(jl_serialized_heap_t *heap, jl_value_t *udeps, 
         // jl_dump_native will close and free s when appropriate
         // this is a horrible abstraction, but
         // this helps reduce live memory significantly
+        // jl_dump_native changes process-wide LLVM options, so it relies on no other
+        // thread compiling at this point (see jl_task_wait_empty in jl_serialize_heap)
         jl_dump_native(native_code, bc, unopt_bc, o, asm_, ji ? NULL : heap->s, heap->checksum,
                        unpack_func, NULL);
         jl_postoutput_hook();

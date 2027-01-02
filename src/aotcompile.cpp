@@ -41,7 +41,9 @@
 
 #include <llvm/IR/LegacyPassManagers.h>
 #include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FormatAdapters.h>
+#include <llvm/Support/SaveAndRestore.h>
 #include <llvm/Linker/Linker.h>
 #include <llvm/Support/TimeProfiler.h>
 
@@ -49,6 +51,7 @@ using namespace llvm;
 
 #include <atomic>
 #include <mutex>
+#include <optional>
 
 #include "jitlayers.h"
 #include "serialize.h"
@@ -2079,6 +2082,17 @@ static SmallVector<AOTOutputs, 16> add_output(Module &M, TargetMachine &TM, Stri
     // token as soon as its thread runs out of work.
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Opt);
+#ifndef JL_VERIFY_PASSES
+        // The shards read back bitcode we just wrote, so skip LLVM's check for
+        // outdated debug info unless JULIA_LLVM_ARGS explicitly sets the option.
+        // Restore this process-wide setting once all workers have joined.
+        std::optional<SaveAndRestore<bool>> restore_debug_info_option;
+        if (jl_generating_output()) {
+            auto *opt = cl::getRegisteredOptions().lookup("disable-auto-upgrade-debug-info");
+            if (opt && !opt->getNumOccurrences())
+                restore_debug_info_option.emplace(static_cast<cl::opt<bool>*>(opt)->getValue(), true);
+        }
+#endif
         std::atomic<unsigned> next_partition{0};
         std::mutex pool_mutex; // guards held_tokens and live_threads
         unsigned held_tokens = 0;
