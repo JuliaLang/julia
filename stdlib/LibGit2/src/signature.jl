@@ -9,7 +9,7 @@ function Signature(ptr::Ptr{SignatureStruct})
     offset = sig.when.offset
     return Signature(name, email, time, offset)
 end
-Signature(sig::GitSignature) = Signature(sig.ptr)
+Signature(sig::GitSignature) = GC.@preserve sig Signature(sig.ptr)
 
 function Signature(name::AbstractString, email::AbstractString)
     ensure_initialized()

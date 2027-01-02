@@ -1097,6 +1097,46 @@ mktempdir() do dir
             end
         end
 
+        # An object that points into the memory of another one has to keep it from being finalized
+        @testset "memory ownership" begin
+            @noinline function new_with_weak_owner(f, new_owner)
+                owner = new_owner()
+                return f(owner), WeakRef(owner)
+            end
+            function keeps_owner(f, new_owner)
+                x, ref = new_with_weak_owner(f, new_owner)
+                GC.gc()
+                GC.@preserve x begin
+                    owner = ref.value
+                    return owner !== nothing && !isempty(owner) # the finalizer sets the pointer to null
+                end
+            end
+
+            LibGit2.with(LibGit2.GitRepo(cache_repo)) do repo
+                blame() = LibGit2.GitBlame(repo, test_file)
+                @test keeps_owner(blame -> blame[1], blame)
+
+                old_tree = LibGit2.GitTree(repo, "$commit_oid1^{tree}")
+                new_tree = LibGit2.GitTree(repo, "$commit_oid3^{tree}")
+                diff() = LibGit2.diff_tree(repo, old_tree, new_tree)
+                @test keeps_owner(diff -> diff[1], diff)
+                @test keeps_owner(diff -> diff[1].old_file, diff)
+                @test keeps_owner(diff -> diff[1].new_file, diff)
+
+                @test keeps_owner(idx -> idx[1], () -> LibGit2.GitIndex(repo))
+                @test keeps_owner(status -> status[1], () -> LibGit2.GitStatus(repo))
+                @test keeps_owner(first, () -> LibGit2.GitConfigIter(LibGit2.GitConfig(repo)))
+                @test keeps_owner(LibGit2.GitConfigIter, () -> LibGit2.GitConfig(repo))
+            end
+
+            new_repo() = LibGit2.GitRepo(cache_repo)
+            @test keeps_owner(repo -> LibGit2.diff_tree(repo, LibGit2.GitTree(repo, "HEAD^{tree}")), new_repo)
+            @test keeps_owner(new_repo) do repo
+                LibGit2.diff_tree(repo, LibGit2.GitTree(repo, "$commit_oid1^{tree}"),
+                                  LibGit2.GitTree(repo, "$commit_oid3^{tree}"))
+            end
+        end
+
         @testset "blobs" begin
             LibGit2.with(LibGit2.GitRepo(cache_repo)) do repo
                 # this is slightly dubious, as it assumes the object has not been packed
@@ -1134,6 +1174,14 @@ mktempdir() do dir
                 short_blob = LibGit2.GitBlob(repo, LibGit2.addblob!(repo, short_file))
                 @test sprint(show, short_blob) ==
                       "GitBlob:\nBlob id: $(LibGit2.GitHash(short_blob))\nContents:\nl1\n\n"
+
+                # the blob must not be finalized while its content is copied
+                large_file = joinpath(dir, "large_blob")
+                large_content = rand(UInt8, 2_000_000)
+                write(large_file, large_content)
+                large_id = LibGit2.addblob!(repo, large_file)
+                read_blob(repo, id) = @inline LibGit2.rawcontent(LibGit2.GitBlob(repo, id))
+                @test all(_ -> read_blob(repo, large_id) == large_content, 1:20)
             end
         end
         @testset "trees" begin
