@@ -1653,7 +1653,20 @@ function Array{T,1}(r::AbstractRange{T}) where {T}
 end
 collect(r::AbstractRange) = Array(r)
 
-_reverse(r::OrdinalRange, ::Colon) = (:)(last(r), negate(step(r)), first(r))
+function _reverse(r::OrdinalRange, ::Colon)
+    start, stop = last(r), first(r)
+    revstep = negate(step(r))
+    if revstep == step(r)
+        # The step is `typemin`, so negating it overflows. This matters only if there is a second element.
+        start < stop && throw_reverse_overflow(r)
+        start, stop = stop, start
+    end
+    return (:)(start, revstep, stop)
+end
+function throw_reverse_overflow(r)
+    @noinline
+    throw(OverflowError(LazyString("cannot reverse the range ", r, " because negating its step overflows")))
+end
 function _reverse(r::StepRangeLen{T,R,<:Any,L}, ::Colon) where {T,R,L}
     # If `r` is empty, `length(r) - r.offset + 1 will be nonpositive hence
     # invalid. As `reverse(r)` is also empty, any offset would work so we keep
