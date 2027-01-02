@@ -3984,6 +3984,59 @@ end
     verify_display(ir)
 end
 
+@testset "issue #47288, #50149: IncrementalCompact display of nodes that are yet to be inserted" begin
+    new_node(x) = Core.Compiler.NewInstruction(Expr(:call, :identity, x), Int)
+
+    # get some IR, with a block (the third one) that falls through to the next
+    foo(c, i) = (c ? i + 1 : i - 1) * 2
+    ir = only(Base.code_ircode(foo, (Bool, Int)))[1]
+    @test length(ir.cfg.blocks) == 4
+    fallthrough = last(ir.cfg.blocks[3].stmts)
+    ret = length(ir.stmts)
+
+    # insert nodes in the IR, not in the order of their positions
+    Core.Compiler.insert_node!(ir, ret, new_node(3))
+    Core.Compiler.insert_node!(ir, 2, new_node(1))
+
+    # compact the first instruction, then insert pending nodes, one of which is returned
+    compact = Core.Compiler.IncrementalCompact(ir)
+    state = Core.Compiler.iterate(compact)
+    node = Core.Compiler.insert_node!(compact, Core.SSAValue(ret), new_node(4))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(ret), new_node(5))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(fallthrough), new_node(2), #=attach_after=#true)
+    compact.ir.stmts[ret][:stmt] = Core.ReturnNode(Core.SSAValue(node.id))
+
+    # the pending node should be shown with the number that refers to it (without coloring the use)
+    str = sprint(show, compact; context=:color=>true)
+    @test contains(str, "\e[32m%$(node.id) =")
+    @test contains(str, "return %$(node.id)")
+
+    # at every point we should be able to observe each node once, and in order
+    markers(ir) = [m.match for m in eachmatch(r"identity\(\d\)", sprint(show, ir))]
+    while state !== nothing
+        @test markers(compact) == ["identity($i)" for i in 1:5]
+        if compact.idx == fallthrough + 1 && length(compact.pending_perm) == 3
+            # the third block does not end before the node that is attached to it
+            @test contains(sprint(show, compact), r"└── .*identity\(2\).*\n.*4 ┄ .*φ")
+        end
+        state = Core.Compiler.iterate(compact, state[2])
+    end
+    @test markers(compact) == ["identity($i)" for i in 1:5]
+    @test markers(Core.Compiler.complete(compact)) == ["identity($i)" for i in 1:5]
+
+    # what is only used by uncompacted or pending nodes should be shown with its number
+    bar(i) = (i + 42) * 2
+    ir = only(Base.code_ircode(bar, (Int,)))[1]
+    Core.Compiler.insert_node!(ir, 1, new_node(1))
+    compact = Core.Compiler.IncrementalCompact(ir)
+    Core.Compiler.iterate(compact)
+    Core.Compiler.iterate(compact)
+    @test contains(sprint(show, compact), r"─ +dynamic identity\(1\).*\n.* %2 = .*add_int")
+    node = Core.Compiler.insert_node!(compact, Core.SSAValue(3), new_node(Core.SSAValue(2)))
+    Core.Compiler.insert_node!(compact, Core.SSAValue(3), new_node(node))
+    @test contains(sprint(show, compact), Regex("%$(node.id) = .*identity\\(%2\\)"))
+end
+
 let buf = IOBuffer()
     Base.show_tuple_as_call(buf, Symbol(""), Tuple{Function,Any})
     @test String(take!(buf)) == "(::Function)(::Any)"
