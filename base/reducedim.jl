@@ -1230,11 +1230,26 @@ end
 """
     findmin!(rval, rind, A) -> (minval, index)
 
-Find the minimum of `A` and the corresponding linear index along singleton
+Find the minimum of `A` and the corresponding index along singleton
 dimensions of `rval` and `rind`, and store the results in `rval` and `rind`.
 `NaN` is treated as less than all other values except `missing`.
 
+Indices are of the same type as those returned by [`keys(A)`](@ref): linear indices
+if `A` is a vector, and [`CartesianIndex`](@ref) otherwise. The array `rind` must be
+able to hold them.
+
 $(_DOCS_ALIASING_WARNING)
+
+# Examples
+```jldoctest
+julia> A = [1 2; 3 4]
+2×2 Matrix{Int64}:
+ 1  2
+ 3  4
+
+julia> findmin!(zeros(Int, 1, 2), fill(CartesianIndex(0, 0), 1, 2), A)
+([1 2], CartesianIndex{2}[CartesianIndex(1, 1) CartesianIndex(1, 2)])
+```
 """
 function findmin!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
@@ -1305,11 +1320,26 @@ end
 """
     findmax!(rval, rind, A) -> (maxval, index)
 
-Find the maximum of `A` and the corresponding linear index along singleton
+Find the maximum of `A` and the corresponding index along singleton
 dimensions of `rval` and `rind`, and store the results in `rval` and `rind`.
 `NaN` is treated as greater than all other values except `missing`.
 
+Indices are of the same type as those returned by [`keys(A)`](@ref): linear indices
+if `A` is a vector, and [`CartesianIndex`](@ref) otherwise. The array `rind` must be
+able to hold them.
+
 $(_DOCS_ALIASING_WARNING)
+
+# Examples
+```jldoctest
+julia> A = [1 2; 3 4]
+2×2 Matrix{Int64}:
+ 1  2
+ 3  4
+
+julia> findmax!(zeros(Int, 1, 2), fill(CartesianIndex(0, 0), 1, 2), A)
+([3 4], CartesianIndex{2}[CartesianIndex(2, 1) CartesianIndex(2, 2)])
+```
 """
 function findmax!(rval::AbstractArray, rind::AbstractArray, A::AbstractArray;
                   init::Bool=true)
