@@ -230,6 +230,10 @@ roundtrip(str) = join(untokenize.(collect(tokenize(str)), str))
 
 @testset "lexing anon functions '->' " begin
     @test tok("a->b", 2).kind==K"->"
+    @test toks(":...->b")[5:6] == ["->"=>K"->", "b"=>K"Identifier"]
+    # There is no `.->`
+    @test toks("a.->b")[3:4] == ["-"=>K"-", ">"=>K">"]
+    @test toks(":....->b")[6:7] == ["-"=>K"-", ">"=>K">"]
 end
 
 @testset "comments" begin
@@ -322,6 +326,12 @@ end
     @test tok("mutable'", 2).kind == K"'"
     @test tok("as'", 2).kind == K"'"
     @test tok("isa'", 2).kind == K"'"
+
+    # A character literal can only follow `..`, not `.` or `...`
+    @test toks("a..'\\n'")[4:6] == ["'"=>K"'", "\\n"=>K"Char", "'"=>K"'"]
+    @test toks("'a'..' '")[6:8] == ["'"=>K"'", " "=>K"Char", "'"=>K"'"]
+    @test toks("a.')")[3:4] == ["'"=>K"'", ")"=>K")"]
+    @test toks(":...')")[5:6] == ["'"=>K"'", ")"=>K")"]
     @test untokenize.(collect(tokenize("a'ᵀ")), "a'ᵀ") == ["a", "'ᵀ", ""]
 
     # ' after a ' with a suffix is an operator
