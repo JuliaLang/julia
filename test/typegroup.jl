@@ -633,6 +633,35 @@ using Test
         @test sizeof(TG_LayoutTupleU) == 3 * sizeof(Int)
     end
 
+    @testset "deferred applications are like `Core.apply_type`" begin
+        struct TG_Tree{T}
+            children::Tuple{Vararg{TG_Tree{T}}}
+        end
+        @test fieldtype(TG_Tree{Int}, 1) === Tuple{Vararg{TG_Tree{Int}}}
+        # the parameters are checked
+        @test_throws TypeError @eval struct TG_BadParam{T}; x::Tuple{TG_BadParam{T}, "a"}; end
+    end
+
+    @testset "references inside of `Type`" begin
+        struct TG_TypeSelf
+            a::Type{TG_TypeSelf}
+            b::Core.TypeEgal{Vector{TG_TypeSelf}}
+        end
+        @test fieldtypes(TG_TypeSelf) ===
+            (Type{TG_TypeSelf}, Core.TypeEgal{Vector{TG_TypeSelf}})
+        @test_throws "bound of T references TG_TypeBound" @eval struct TG_TypeBound{T<:Type{TG_TypeBound}} end
+        struct TG_TypeParam{T}
+            a::Type{TG_TypeParam{T}}
+        end
+        @test TG_TypeParam{Int}(TG_TypeParam{Int}).a === TG_TypeParam{Int}
+        # passes without the fix: the layout has to depend on `T`, since `Type{Union{}}` needs no space
+        struct TG_TypeBottom{T}
+            a::Type{T}
+            b::Int8
+        end
+        @test sizeof(TG_TypeBottom{Union{}}) == 1
+    end
+
     @testset "TypeApp reflection" begin
         ta = Core.TypeApp(Vector, Int)
         @test ta isa Core.TypeApp
@@ -830,6 +859,15 @@ using Test
                 x::Int
             end
         end))
+    end
+
+    @testset "tuple of members with a free length" begin
+        typegroup
+            struct TG_NTupleSelf{N}; x::NTuple{N, TG_NTupleSelf{N}}; end
+            struct TG_NTuplePtr{N}; x::NTuple{N, Ptr{TG_NTuplePtr{N}}}; end
+        end
+        @test !Base.allocatedinline(TG_NTupleSelf{1})
+        @test isbitstype(TG_NTuplePtr{1})
     end
 
     @testset "inner constructors" begin
