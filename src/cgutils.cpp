@@ -860,10 +860,23 @@ static inline void maybe_mark_argument_dereferenceable(AttrBuilder &B, jl_value_
     }
 }
 
+// Mark a load of an object reference as `noundef`: in the heap it is null or an object, but never
+// undefined. LLVM drops this again if it moves the load to where it may not run, unlike `nonnull`,
+// so passes can tell from it that the load gives an object. Stack slots may be undefined.
+static inline LoadInst *mark_load_noundef(LoadInst *LI)
+{
+    auto *PT = dyn_cast<PointerType>(LI->getType());
+    if (PT && PT->getAddressSpace() == AddressSpace::Tracked &&
+        !isa<AllocaInst>(LI->getPointerOperand()->stripInBoundsOffsets()))
+        LI->setMetadata(LLVMContext::MD_noundef, MDNode::get(LI->getContext(), {}));
+    return LI;
+}
+
 static inline Instruction *maybe_mark_load_dereferenceable(Instruction *LI, bool can_be_null,
                                                            size_t size, size_t align)
 {
     if (isa<PointerType>(LI->getType())) {
+        mark_load_noundef(cast<LoadInst>(LI));
         if (!can_be_null)
             // The `dereferenceable` below does not imply `nonnull` for non addrspace(0) pointers.
             LI->setMetadata(LLVMContext::MD_nonnull, MDNode::get(LI->getContext(), {}));
