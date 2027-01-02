@@ -65,12 +65,15 @@ typedef struct {
 // strongest contribution wins (see `jl_varbinding_t.lb_certainty`).
 typedef enum {
     BOUND_NONE  = 0, // no (non-Bottom) lower-bound contribution yet
-    BOUND_PROXY = 1, // derives from another variable's declared bounds: a
+    BOUND_SKIP  = 1, // made during a match that some calls covered by the query
+                     // skip (see `enter_upper_bound`). Not even an invariant occurrence
+                     // binds this var for such a call
+    BOUND_PROXY = 2, // derives from another variable's declared bounds: a
                      // `==`-equal rep of the query need not bind this var at all
-    BOUND_EQ    = 2, // derives from a query value reached through an `==`
+    BOUND_EQ    = 3, // derives from a query value reached through an `==`
                      // equality wrapper (`Type{A}`): every `==`-equal rep of the
                      // query also binds this var, but only to an `==`-equal value
-    BOUND_EGAL  = 3, // derives from an egality-pinned position (`TypeEgal`/type
+    BOUND_EGAL  = 4, // derives from an egality-pinned position (`TypeEgal`/type
                      // tag): the value is `===`-certain
 } jl_bound_certainty_t;
 
@@ -120,6 +123,8 @@ typedef struct jl_varbinding_t {
                          // wrapped as an uncertainty marker in `envout`, with the
                          // marker `constrained` (defined for every `==`-equal query
                          // rep) iff the channel is at least BOUND_EQ
+    int8_t inv_certainty; // strongest channel through which an invariant occurrence
+                          // was matched
     int8_t lb_required;  // a lower-bound contribution came from a covariant tuple
                          // element that is present in every concrete member of
                          // the current left-side branch
@@ -200,7 +205,9 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // (`Type{A}` matched by `==`), to BOUND_PROXY inside
                               // a bounds-consistency check on a typevar-containing
                               // x-term (whose bindings derive from another var's
-                              // declared bounds rather than from a query value)
+                              // declared bounds rather than from a query value), to
+                              // BOUND_SKIP inside the upper bound of a left-side var
+                              // that may be `Union{}` (see `enter_upper_bound`)
     int value_descent;        // true inside a bounds-consistency check on a closed
                               // x-term: the x-term is then a concrete type OBJECT
                               // (a candidate variable bound), so structural descent
@@ -226,6 +233,11 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
                               // which can be `Union{}`, members of a union, which can match others, or
                               // the elements of a `Vararg`, which can be empty
     int ignore_lb_required;   // true while checking a variable's declared bound
+    int open_depth;           // `depth0` of the left-side vars that are replaced in a call that the
+                              // query covers: 0, or `invdepth` inside the bound of such a var, where
+                              // e.g. `Vector{W} where W<:Vector{Int}` may become `Vector{Union{}}`.
+                              // A var with a larger `depth0` is part of a type parameter that is the
+                              // same in every call (see `enter_upper_bound`)
     int closed_inputs;        // true iff the top-level inputs have no free typevars, so a
                               // UnionAll var can only alias one already in `vars`;
                               // -1 until computed from `inputs` (see `may_capture_free_var`)
@@ -421,8 +433,9 @@ static int current_env_length(jl_stenv_t *e) JL_NOTSAFEPOINT
 }
 
 // Per-var saved env layout:
-// [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned, concrete].
-#define JL_SAVEDENV_BYTES_PER_VAR 10
+// [occurs, occurs_inv, occurs_cov, cov_diag, max_offset, lb_certainty, lb_required, lb_spell, pinned, concrete,
+//  inv_certainty].
+#define JL_SAVEDENV_BYTES_PER_VAR 11
 
 // Combined covariance count used for diagonal-rule decisions: the max of the
 // counter for the current consistency-check scope and the largest count
@@ -436,7 +449,7 @@ static inline int8_t cov_count(const jl_varbinding_t *vb) JL_NOTSAFEPOINT
 typedef struct {
     int8_t *buf;
     int rdepth;
-    int8_t _space[80]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
+    int8_t _space[88]; // == 8 * JL_SAVEDENV_BYTES_PER_VAR
     jl_gcframe_t gcframe;
     jl_value_t *roots[24]; // == 8 * 3 (lb, ub, innervars)
 } jl_savedenv_t;
@@ -502,6 +515,7 @@ static void re_save_env(jl_stenv_t *e, jl_savedenv_t *se, int root)
         se->buf[j++] = v->lb_spell;
         se->buf[j++] = v->pinned;
         se->buf[j++] = v->concrete;
+        se->buf[j++] = v->inv_certainty;
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -596,6 +610,7 @@ static void restore_env(jl_stenv_t *e, jl_savedenv_t *se, int root) JL_NOTSAFEPO
         v->lb_spell = se->buf[j++];
         v->pinned = se->buf[j++];
         v->concrete = se->buf[j++];
+        v->inv_certainty = se->buf[j++];
         v = v->prev;
     }
     assert(i == nroots); (void)nroots;
@@ -1388,6 +1403,8 @@ static void record_var_occurrence(jl_varbinding_t *vb, jl_stenv_t *e, jl_param_p
         if (param == PARAM_INVARIANT && e->invdepth > vb->depth0) {
             if (vb->occurs_inv < 2)
                 vb->occurs_inv++;
+            if (vb->inv_certainty < e->bound_channel)
+                vb->inv_certainty = e->bound_channel;
         }
         else if (param != PARAM_NONE) {
             // an invariant position no deeper than the var's binder is
@@ -1534,6 +1551,44 @@ static int subtype_singleton_typevar(jl_value_t *a, jl_tvar_t *v) JL_NOTSAFEPOIN
     return 0;
 }
 
+// Is it known that every instance of `t` contains an instance of `v`, like `Some{v}`?
+static int contains_instance_static(jl_tvar_t *v, jl_value_t *t) JL_NOTSAFEPOINT
+{
+    if (t == (jl_value_t*)v)
+        return 1;
+    if (!jl_is_datatype(t))
+        return 0;
+    jl_datatype_t *dt = (jl_datatype_t*)t;
+    jl_datatype_t *w = (jl_datatype_t*)jl_unwrap_unionall(dt->name->wrapper);
+    size_t nf = w->types ? jl_svec_len(w->types) - dt->name->n_uninitialized : 0;
+    for (size_t i = 0; i < jl_nparams(dt); i++) {
+        int isfield = jl_is_tuple_type(t);
+        for (size_t j = 0; j < nf && !isfield; j++)
+            isfield = jl_svecref(w->types, j) == jl_tparam(w, i);
+        if (isfield && contains_instance_static(v, jl_tparam(dt, i)))
+            return 1;
+    }
+    return 0;
+}
+
+// Prepare to match the upper bound of the left-side var `vb`. Unless that is part of a type
+// parameter that all calls covered by the query have in common, each call has a subtype of the bound
+// in its place. If this can be `Union{}`, some calls skip the match (see `BOUND_SKIP`).
+static void enter_upper_bound(jl_varbinding_t *vb, jl_stenv_t *e) JL_NOTSAFEPOINT
+{
+    if (e->envsz == 0 || e->intersection || vb->depth0 > e->open_depth)
+        return;
+    e->open_depth = e->invdepth;
+    // An argument of type `Some{V}` has a field of type `V`, so `V` isn't `Union{}`.
+    // For an argument of type `Type{V}` or `Type{Some{V}}`, assuming the same is an exception for
+    // precision: it's wrong if the argument is `Union{}` or `Some{Union{}}`. But inference also has
+    // such a type for `typeof(x)`, and without the exception, it would find that `eltype(x)` can be
+    // `Any` for an `x::AbstractVector{Int}`.
+    jl_value_t *t = jl_unwrap_unionall(vb->ua->body);
+    if (!contains_instance_static(vb->var, jl_is_some_Type(t) ? jl_some_Type_T(t) : t))
+        e->bound_channel = BOUND_SKIP;
+}
+
 // check that type var `b` is <: `a`, and update b's upper bound.
 static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t param, jl_varbinding_t *bb, int innervar) JL_CANSAFEPOINT
 {
@@ -1559,12 +1614,17 @@ static int var_lt(jl_tvar_t *b, jl_value_t *a, jl_stenv_t *e, jl_param_pos_t par
         // surrounding tuple body's occurrences.
         int8_t *saved_fb = (int8_t*)alloca(current_env_length(e));
         int nsaved_fb = push_forall_bound_scope(e, saved_fb);
+        int saved_channel = e->bound_channel;
+        int saved_depth = e->open_depth;
+        enter_upper_bound(bb, e);
         jl_ccheck_t check = { (jl_value_t*)b, a, 3, e->cchecks };
         if (record)
             e->cchecks = &check;
         int sub = subtype_left_var(bb->ub, a, e, param);
         if (record)
             e->cchecks = check.prev;
+        e->bound_channel = saved_channel;
+        e->open_depth = saved_depth;
         pop_forall_bound_scope(e, saved_fb, nsaved_fb);
         return sub;
     }
@@ -2393,11 +2453,17 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         // however, is present in every concrete member even when the tuple tail
         // length is free, so a statically constraining right-side element at that
         // position records `lb_required` while matching that tuple element.
-        int eff_constrained = (vb.occurs_inv ||
+        // An invariant occurrence that some calls skip (BOUND_SKIP) doesn't pin the var either.
+        int inv_skipped = vb.inv_certainty == BOUND_SKIP;
+        int eff_constrained = (vb.inv_certainty > BOUND_SKIP ||
             (cov_count(&vb) && u->var->lb == jl_bottom_type &&
              (vb.lb_certainty > BOUND_PROXY || vb.lb_required)));
         jl_value_t *val = subtype_unionall_envout_value(t, u, e, &vb, lb, &new_tvar,
                                                         eff_constrained);
+        // Such a call may bind the var to a smaller type at another occurrence. Without one, only a
+        // value that isn't marked as uncertain is wrong.
+        if (inv_skipped && (cov_count(&vb) || !jl_is_svec(val)))
+            val = wrap_tvar_env((jl_value_t*)u->var, eff_constrained);
         jl_value_t *oldval = e->envout[e->envidx];
         // if we try to assign different variable values (due to checking
         // multiple union members), consider the value unknown. Use AND
@@ -3397,8 +3463,15 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
                     // all universal quantifiers before all existential qualifiers,
                     // so asking which of these cases we're in is equivalent to
                     // asking whether `B`'s depth is greater than `A`'s depth.
-                    if (yy && yy->depth0 < xx->depth0)
-                        return var_gt((jl_tvar_t*)y, xx->ub, e, param, yy, yinner);
+                    if (yy && yy->depth0 < xx->depth0) {
+                        int saved_channel = e->bound_channel;
+                        int saved_depth = e->open_depth;
+                        enter_upper_bound(xx, e);
+                        int sub = var_gt((jl_tvar_t*)y, xx->ub, e, param, yy, yinner);
+                        e->bound_channel = saved_channel;
+                        e->open_depth = saved_depth;
+                        return sub;
+                    }
                 }
                 return var_gt((jl_tvar_t*)y, x, e, param, yy, yinner);
             }
@@ -3936,6 +4009,7 @@ static void init_stenv(jl_stenv_t *e, jl_value_t **env, int envsz)
     e->in_bound = 0;
     e->optional = 0;
     e->ignore_lb_required = 0;
+    e->open_depth = 0;
     e->closed_inputs = 0;
     e->inputs[0] = e->inputs[1] = NULL;
     e->intersecting = NULL;
