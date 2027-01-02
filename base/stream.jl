@@ -282,7 +282,13 @@ lock(s::LibuvStream) = lock(s.lock)
 unlock(s::LibuvStream) = unlock(s.lock)
 
 setup_stdio(stream::Union{LibuvStream, LibuvServer}, ::Bool) = (stream, false)
-rawhandle(stream::Union{LibuvStream, LibuvServer}) = stream.handle
+function rawhandle(stream::Union{LibuvStream, LibuvServer})
+    handle = stream.handle
+    # `_spawn_primitive` treats a null handle as `devnull`. Precompilation and serialization make
+    # the handle of a stream null, which must not discard the data silently.
+    handle === C_NULL && throw(ArgumentError("stream not initialized"))
+    return handle
+end
 unsafe_convert(::Type{Ptr{Cvoid}}, s::Union{LibuvStream, LibuvServer}) = s.handle
 
 function init_stdio(handle::Ptr{Cvoid})

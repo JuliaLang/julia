@@ -4,7 +4,7 @@
 # Cross Platform tests for spawn. #
 ###################################
 
-using Random, Sockets, SHA
+using Random, Serialization, Sockets, SHA
 using Downloads: Downloads, download
 isdefined(Main, :samepath) || @eval Main include("testhelpers/samepath.jl")
 using Main: samepath
@@ -753,6 +753,24 @@ let bad = "bad\0name"
     @test_throws ArgumentError run(`$echocmd $bad`)
     @test_throws ArgumentError run(setenv(`$echocmd hello`, bad=>"good"))
     @test_throws ArgumentError run(setenv(`$echocmd hello`, "good"=>bad))
+end
+
+@testset "redirect to a stream with a null handle" begin
+    # Precompilation and serialization make the handle null, which must not be taken for `devnull`
+    roundtrip(x) = (io = IOBuffer(); serialize(io, x); deserialize(seekstart(io)))
+    err = ArgumentError("stream not initialized")
+    p = Pipe()
+    Base.link_pipe!(p)
+    server = listen(ip"127.0.0.1", 0)
+    @testset for orig in (p, p.in, server)
+        stream = roundtrip(orig)
+        @test_throws err run(pipeline(`$echocmd hello`, stdout=stream))
+        @test_throws err run(pipeline(`$echocmd hello`, stderr=stream))
+        @test_throws err run(pipeline(catcmd, stdin=stream))
+        @test_throws err run(`$echocmd hello`, devnull, devnull, devnull, stream)
+    end
+    close(server)
+    close(p)
 end
 
 # issue #12829
