@@ -3340,6 +3340,30 @@ end
 
 @test @m_nospecialize_unnamed_hygiene()(1) === Any
 
+# issue #52060 - `@nospecialize` on a destructured argument
+@testset "nospecialize destructured argument" begin
+    @testset for (f, args) in Any[
+            ((x, @nospecialize (a, b)::Pair) -> (a, b), (0, 1 => 2)),
+            ((x, @nospecialize((; b, a))) -> (a, b), (0, (a=1, b=2))),
+            ((x, @nospecialize((a, b)::Int...)) -> (a, b), (0, 1, 2)),
+            ((x, @nospecialize((a, _)), (_, b)) -> (a, b), (0, (1, 0), (0, 2))),
+        ]
+        @test only(methods(f)).nospecialize == 0b10
+        @test f(args...) == (1, 2)
+    end
+    # methods for default values and keyword arguments
+    f52060(x, @nospecialize((a, b)=(1, 2))) = (a, b)
+    @test f52060(0) == f52060(0, 1 => 2) == (1, 2)
+    @test only(methods(f52060, (Any, Any))).nospecialize == 0b10
+    g52060(x, @nospecialize((a, b)); k) = (a, b, k)
+    @test g52060(0, (1, 2); k=3) == (1, 2, 3)
+    @test only(methods(g52060)).nospecialize == 0b10
+    @test only(methods(Core.kwcall, (Any, typeof(g52060), Vararg))).nospecialize == 0b1000
+    h52060(x, @specialize((a, b))) = (@nospecialize; (a, b))
+    @test h52060(0, (1, 2)) == (1, 2)
+    @test only(methods(h52060)).nospecialize == ~Int32(0b10)
+end
+
 # https://github.com/JuliaLang/julia/issues/40574
 @testset "no mutation while destructuring" begin
     x = [1, 2]

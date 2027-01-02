@@ -1150,6 +1150,11 @@
            (let ((x (transform-arg (cadr a))))
              (cons `(... ,(car x)) (cdr x))))
           (else (cons a #f))))
+  (define (transform-annotated-arg a)
+    (if (nospecialize-meta? a)
+        (let ((x (transform-arg (caddr a))))
+          (cons `(meta ,(cadr a) ,(car x)) (cdr x)))
+        (transform-arg a)))
   (let loop ((argl  argl)
              (newa  '())
              (stmts '()))
@@ -1158,7 +1163,7 @@
                                  stmts
                                  ;; return `nothing` from the assignments (issue #26518)
                                  (reverse (cons '(null) stmts))))
-        (let ((a (transform-arg (car argl))))
+        (let ((a (transform-annotated-arg (car argl))))
           (loop (cdr argl) (cons (car a) newa)
                 (if (cdr a) (cons (cdr a) stmts) stmts))))))
 
@@ -1184,7 +1189,10 @@
           ((eq? (car name) 'call)
            (let* ((raw-typevars (or where '()))
                   (sparams (map analyze-typevar raw-typevars))
-                  (argl    (cdr name))
+                  ;; handle destructuring first, so that annotations reference
+                  ;; the names that replace destructured arguments
+                  (argl-stmts (lower-destructuring-args (cdr name)))
+                  (argl    (car argl-stmts))
                   ;; fill in missing argnames for nospecialize-wrapped args first,
                   ;; so that annotations reference the correct generated names
                   (argl    (map (lambda (a)
@@ -1199,9 +1207,6 @@
                   (argl (map (lambda (a)
                                (if (nospecialize-meta? a) (caddr a) a))
                              argl))
-                  ;; handle destructuring
-                  (argl-stmts (lower-destructuring-args argl))
-                  (argl       (car argl-stmts))
                   (name       (check-dotop (car argl)))
                   (argname    (if (overlay? name) (caddr name) name))
                   ;; fill in first (closure) argument
