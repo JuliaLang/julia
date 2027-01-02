@@ -1736,7 +1736,7 @@ const ExprNode = Union{Expr, QuoteNode, SlotNumber, LineNumberNode, SSAValue,
 # head is :$ and which is not inside a quote to fallback to the "unhandled" case:
 # this is behavior is triggered by IOContext(io, :unquote_fallback => true)
 print(        io::IO, ex::ExprNode)    = (show_unquoted(IOContext(io, :unquote_fallback => false), ex, 0, -1); nothing)
-show(         io::IO, ex::ExprNode)    = show_unquoted_quote_expr(IOContext(io, :unquote_fallback => true), ex, 0, -1)
+show(         io::IO, ex::ExprNode)    = show_unquoted_quote_expr(IOContext(io, :unquote_fallback => true), ex, 0, 0)
 show_unquoted(io::IO, ex)              = show_unquoted(io, ex, 0, 0)
 show_unquoted(io::IO, ex, indent::Int) = show_unquoted(io, ex, indent, 0)
 show_unquoted(io::IO, ex, ::Int,::Int) = show(io, ex)
@@ -2134,6 +2134,16 @@ function show_unquoted_expr_fallback(io::IO, ex::Expr)
     print(io, "))")
 end
 
+# Whether the quote `ex`, if shown as `:(...)` inside of the quote that `show` prints, would
+# contain a fallback `$(Expr(...))`, which the inner quote keeps instead of evaluating it.
+function nested_quote_has_fallback(io::IO, @nospecialize(ex))
+    is_expr(ex, :quote) && get(io, :unquote_fallback, true)::Bool || return false
+    value = unquoted(ex)
+    # the `$` of `:($x)` ends the inner quote, so a fallback in `x` is evaluated
+    isa(value, Union{Expr, QuoteNode}) && !is_expr(value, :$, 1) || return false
+    return occursin('$', sprint(show_unquoted, value, 0, 0, 1; context=io))
+end
+
 # TODO: implement interpolated strings
 function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::Int = 0)
     head, args, nargs = ex.head, ex.args, length(ex.args)
@@ -2143,7 +2153,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         # standalone .op
         if nargs == 1 && args[1] isa Symbol && isoperator(args[1]::Symbol)
             print(io, "(.", args[1], ")")
-        elseif nargs == 2 && is_quoted(args[2])
+        elseif nargs == 2 && is_quoted(args[2]) && !nested_quote_has_fallback(io, args[2])
             item = args[1]
             # field
             field = unquoted(args[2])
@@ -2154,16 +2164,33 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
             # .
             print(io, '.')
             # item
-            if isa(field, Symbol)
-                parens = field in quoted_syms
-                quoted = parens || isoperator(field)
+            fallback = get(io, :unquote_fallback, true)::Bool
+            if !is_expr(args[2], :quote) &&
+                    (fallback ? isa(field, Union{Expr, QuoteNode}) : is_expr(field, :$, 1))
+                # `a.:(x)` has a :quote, but `a.$x` has a QuoteNode: of `$x` as parsed, and
+                # of the value of `x` once the quote around it is evaluated
+                x = fallback ? field : (field::Expr).args[1]
+                parens = fallback || !(isa(x, Symbol) && isidentifier(x))
+                print(io, '$')
+                parens && print(io, '(')
+                if fallback
+                    show_unquoted_quote_expr(io, x, indent, 0)
+                else
+                    show_unquoted(io, x, indent, 0, quote_level)
+                end
+                parens && print(io, ')')
             else
-                parens = quoted = true
+                if isa(field, Symbol)
+                    parens = field in quoted_syms
+                    quoted = parens || isoperator(field)
+                else
+                    parens = quoted = true
+                end
+                quoted && print(io, ':')
+                parens && print(io, '(')
+                show_unquoted(io, field, indent, 0, quote_level+1)
+                parens && print(io, ')')
             end
-            quoted && print(io, ':')
-            parens && print(io, '(')
-            show_unquoted(io, field, indent, 0, quote_level)
-            parens && print(io, ')')
         else
             unhandled = true
         end
@@ -2627,7 +2654,7 @@ function show_unquoted(io::IO, ex::Expr, indent::Int, prec::Int, quote_level::In
         if head === :$
             quote_level -= 1
         end
-        if head === :$ && get(io, :unquote_fallback, true)
+        if head === :$ && quote_level < 0 && get(io, :unquote_fallback, true)
             unhandled = true
         else
             print(io, head)
