@@ -60,7 +60,9 @@ static void removeGCPreserve(CallInst *call, Instruction *val)
     ++RemovedGCPreserve;
     auto replace = Constant::getNullValue(val->getType());
     call->replaceUsesOfWith(val, replace);
-    call->setAttributes(AttributeList());
+    // The parameter is null now, so it must not stay `nonnull`. But keep `noduplicate`, which the
+    // other values still need, see `emit_gc_preserve_uses`
+    call->setAttributes(AttributeList::get(call->getContext(), call->getAttributes().getFnAttrs(), {}, {}));
     for (auto &arg: call->args()) {
         if (!isa<Constant>(arg.get())) {
             return;
@@ -1403,6 +1405,10 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                     operands.push_back(ref);
                 }
                 auto new_call = builder.CreateCall(pass.gc_preserve_begin_func, operands);
+                // The mark keeps LLVM from copying a `begin` whose `end` can get removed, see
+                // `emit_gc_preserve_uses`
+                if (call->cannotDuplicate())
+                    new_call->setCannotDuplicate();
                 new_call->takeName(call);
                 call->replaceAllUsesWith(new_call);
                 call->eraseFromParent();
