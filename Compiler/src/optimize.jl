@@ -1609,6 +1609,23 @@ function changed_lineinfo(di::DebugInfo, codeloc::Int, prevloc::Int)
     end
 end
 
+# Find the jump that repeats the innermost loop around statement `idx`, or return 0 if there is
+# none, or if it is unreachable. This needs the control flow of the lowered code, in which each
+# loop is contiguous and still has its backward jump, even if that is dead.
+function find_loop_backedge(code::Vector{Any}, cfg::CFG, idx::Int)
+    block = block_for_inst(cfg, idx)
+    for header = block:-1:1
+        # `preds` is in ascending order, so if several loops start here, the innermost comes first
+        for pred in cfg.blocks[header].preds
+            pred >= block || continue
+            backedge = last(cfg.blocks[pred].stmts)
+            # inference has wrapped unreachable jumps in `Const`
+            return isa(code[backedge], GotoNode) ? backedge : 0
+        end
+    end
+    return 0
+end
+
 function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     # Update control-flow to reflect any unreachable branches.
     ssavaluetypes = ci.ssavaluetypes::Vector{Any}
@@ -1617,6 +1634,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     di = DebugInfoStream(sv.linfo, ci.debuginfo, length(code))
     codelocs = di.codelocs
     ssaflags = ci.ssaflags
+    loopinfos = Tuple{Int,Int,Expr}[] # (jump to insert it before, original position, statement)
     for i = 1:length(code)
         expr = code[i]
         if !(i in sv.unreachable)
@@ -1670,9 +1688,17 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                     end
                 end
                 code[i] = PhiNode(new_edges, new_vals)
+            elseif isexpr(expr, :loopinfo)
+                # Move this to the backward jump of the loop that it annotates, so that it is
+                # deleted together with that jump. If it stayed in the loop body, it would
+                # annotate the next outer loop once its own loop is gone.
+                backedge = find_loop_backedge(code, sv.cfg, i)
+                backedge == 0 || push!(loopinfos, (backedge, i, expr))
+                code[i] = nothing
             end
         end
     end
+    sort!(loopinfos; by = x::Tuple{Int,Int,Expr}->(x[1], x[2]))
 
     # Go through and add an unreachable node after every
     # Union{} call. Then reindex labels.
@@ -1683,10 +1709,20 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
     nstmts = length(code)
     ssachangemap = labelchangemap = blockchangemap = nothing
     prevloc = 0
+    next_loopinfo = 1
+    inserts_before = sv.insert_coverage || !isempty(loopinfos)
     while idx <= length(code)
+        new_stmt = nothing
         if sv.insert_coverage && changed_lineinfo(ci.debuginfo, oldidx, prevloc)
+            new_stmt = Expr(:code_coverage_effect)
+            prevloc = oldidx
+        elseif next_loopinfo <= length(loopinfos) && loopinfos[next_loopinfo][1] == oldidx
+            new_stmt = loopinfos[next_loopinfo][3]
+            next_loopinfo += 1
+        end
+        if new_stmt !== nothing
             # insert a side-effect instruction before the current instruction in the same basic block
-            insert!(code, idx, Expr(:code_coverage_effect))
+            insert!(code, idx, new_stmt)
             splice!(codelocs, 3idx-2:3idx-3, (codelocs[3idx-2], codelocs[3idx-1], codelocs[3idx-0]))
             insert!(ssavaluetypes, idx, Nothing)
             insert!(stmtinfo, idx, NoCallInfo())
@@ -1706,7 +1742,7 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
             end
             blockchangemap[block_for_inst(sv.cfg, oldidx)] += 1
             idx += 1
-            prevloc = oldidx
+            continue
         end
         if ssavaluetypes[idx] === Union{} && !(oldidx in sv.unreachable) && !isa(code[idx], PhiNode)
             # We should have converted any must-throw terminators to an equivalent w/o control-flow edges
@@ -1750,11 +1786,11 @@ function convert_to_ircode!(ci::CodeInfo, sv::OptimizationState)
                         ssachangemap = fill(0, nstmts)
                     end
                     if labelchangemap === nothing
-                        labelchangemap = sv.insert_coverage ? fill(0, nstmts) : ssachangemap
+                        labelchangemap = inserts_before ? fill(0, nstmts) : ssachangemap
                     end
                     if oldidx < length(ssachangemap)
                         ssachangemap[oldidx + 1] += 1
-                        sv.insert_coverage && (labelchangemap[oldidx + 1] += 1)
+                        inserts_before && (labelchangemap[oldidx + 1] += 1)
                     end
                     if blockchangemap === nothing
                         blockchangemap = fill(0, length(sv.cfg.blocks))

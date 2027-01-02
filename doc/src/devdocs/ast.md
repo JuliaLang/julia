@@ -499,8 +499,10 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
   * `loopinfo`
 
-    Marks the end of the a loop. Contains metadata that is passed to `LowerSimdLoop` to either mark
-    the inner loop of `@simd` expression, or to propagate information to LLVM loop passes.
+    Annotates the innermost loop that contains it. The optimizer moves it to the backward jump of
+    that loop, and drops it together with that jump. Contains metadata that is passed to
+    `LowerSimdLoop` to either mark the inner loop of `@simd` expression, or to propagate information
+    to LLVM loop passes.
 
   * `gc_preserve_begin`
 
