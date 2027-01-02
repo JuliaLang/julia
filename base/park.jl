@@ -204,6 +204,18 @@ function repark!(ws, w::WaitEntry)
     return true
 end
 
+# Suspend until a waker has claimed the armed registration `w`, and return the payload.
+# Ignore any other wake, which is a leftover from before this wait: a task can still be in a
+# run queue, for example if `schedule(t, exc, error=true)` interrupted it while it was running.
+function wait_claimed(w::WaitEntry)
+    ct = current_task()
+    r = wait()
+    while (@atomic :monotonic ct.waiting_on) === w
+        r = wait()
+    end
+    return r
+end
+
 """
     wait_safe_interrupt(ws, w::WaitEntry)
 
@@ -233,7 +245,7 @@ function wait_safe_interrupt(ws, w::WaitEntry)
     ct = current_task()
     local r
     try
-        r = wait()
+        r = wait_claimed(w)
     catch
         interrupted_park_cleanup!(ct, ws, w)
         rethrow()
@@ -271,10 +283,11 @@ end
 #     in-flight schedule ...
 #  4. ... which is what makes the pending-wake drop here deterministic:
 #     a wake claimed-and-enqueued by such a claimer must not leak into
-#     this task's next wait. (A claim-less raw wake delivered outside any
-#     lock - the documented-unsafe `schedule(t, exc, error=true)` of a
-#     running task - can still land after this drop; that hazard is the
-#     primitive's, not this path's.)
+#     this task's next wait. (Some still do: `ct.queue` does not tell
+#     whether the task is in the multiqueue, and a claim-less raw wake
+#     delivered outside any lock - the documented-unsafe
+#     `schedule(t, exc, error=true)` of a running task - can land after
+#     this drop. The next wait ignores them, see `wait_claimed`.)
 #  5. Restore `w` to its cache slot unless a nested park cached a
 #     replacement - then `w` is unreachable garbage (unarmed, off every
 #     waitq), so retire it; fresh entries are always retired.
