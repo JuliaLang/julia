@@ -1730,6 +1730,21 @@ end
     @test 0.5 < high < 1
 end
 
+Sys.isunix() && @testset "Libc.systemsleep for more than 2^32 microseconds" begin
+    # The sleep must still be in progress when the alarm kills the process.
+    script = """
+        Libc.systemsleep(0) # compile it
+        try
+            ccall(:alarm, Cuint, (Cuint,), 1)
+            Libc.systemsleep(5000)
+        finally
+            ccall(:alarm, Cuint, (Cuint,), 0)
+        end
+        """
+    p = run(ignorestatus(`$(Base.julia_cmd()) --startup-file=no -e $script`))
+    @test p.termsignal == Base.SIGALRM
+end
+
 # Pointer 0-arg constructor
 @test Ptr{Cvoid}() == C_NULL
 
