@@ -600,9 +600,10 @@ static jl_datatype_t *staticeval_bitstype(const jl_cgval_t &targ)
     // knowledge qualifies; `==`-only (`Type`) knowledge admits a distinct
     // (possibly not even concrete) runtime spelling and falls back to the
     // runtime call, which tags with (and checks) the argument itself.
+    // So does a type with free type variables, which cannot be a type tag.
     if (is_uniquerep_Type(targ.typ)) {
         jl_value_t *bt = jl_some_Type_T(targ.typ);
-        if (jl_is_primitivetype(bt))
+        if (jl_is_primitivetype(bt) && jl_is_concrete_type(bt))
             return (jl_datatype_t*)bt;
     }
     return NULL;
