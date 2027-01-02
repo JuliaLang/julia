@@ -828,6 +828,7 @@ end
 function should_use_main_entrypoint()
     isdefined(Main, :main) || return false
     M_binding_owner = Base.binding_module(Main, :main)
+    M_binding_owner === nothing && return false
     (isdefined(M_binding_owner, Symbol("#__main_is_entrypoint__#")) && M_binding_owner.var"#__main_is_entrypoint__#") || return false
     return true
 end
