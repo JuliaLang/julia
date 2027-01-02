@@ -832,6 +832,29 @@ end
 
 serialize(s::AbstractSerializer, ::Type{Bottom}) = write_as_tag(s.io, BOTTOM_TAG)
 
+# whether t contains an unwrapped type wrapper that has v as a free parameter
+function has_wrapper_typevar(@nospecialize(t), v::TypeVar)
+    if isa(t, DataType)
+        Base.has_free_typevars(t) || return false
+        iswrapper = t === unwrap_unionall(t.name.wrapper)
+        for p in t.parameters
+            (iswrapper ? p === v : has_wrapper_typevar(p, v)) && return true
+        end
+        return false
+    elseif isa(t, UnionAll)
+        t.var === v && return false
+        return has_wrapper_typevar(t.var.lb, v) || has_wrapper_typevar(t.var.ub, v) ||
+            has_wrapper_typevar(t.body, v)
+    elseif isa(t, Union)
+        return has_wrapper_typevar(t.a, v) || has_wrapper_typevar(t.b, v)
+    elseif isa(t, TypeEq)
+        return has_wrapper_typevar(Base.type_parameter(t), v)
+    elseif isa(t, Core.TypeofVararg)
+        return isdefined(t, :T) && has_wrapper_typevar(t.T, v)
+    end
+    return false
+end
+
 function serialize(s::AbstractSerializer, u::UnionAll)
     writetag(s.io, UNIONALL_TAG)
     n = 0; t = u
@@ -839,11 +862,20 @@ function serialize(s::AbstractSerializer, u::UnionAll)
         t = t.body
         n += 1
     end
-    if isa(t, DataType) && t === unwrap_unionall(t.name.wrapper)
+    w = isa(t, DataType) && t === unwrap_unionall(t.name.wrapper) ? t.name.wrapper : t
+    while isa(w, UnionAll) && w !== u
+        w = w.body
+    end
+    if w === u
         write(s.io, UInt8(1))
         write(s.io, Int16(n))
         serialize(s, t)
     else
+        # An unwrapped wrapper is written without its parameters, and reads back with the
+        # variables of the reader. Rename the ones bound here so that they are written.
+        if has_wrapper_typevar(u.body, u.var)
+            u = Base.rename_unionall(u)::UnionAll
+        end
         write(s.io, UInt8(0))
         serialize(s, u.var)
         serialize(s, u.body)
