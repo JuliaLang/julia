@@ -60,6 +60,14 @@ end
         _interpolate_syntax, st, vals)::SyntaxTree
 end
 
+# Convert the value of a generator before it is interpolated into the code around
+# it (see `split_generated`).  `interpolate_syntax` would locate all of an `Expr`
+# at the interpolation and drop its line numbers.
+@noinline function generated_expr_to_syntax(@nospecialize(x), loc::LineNumberNode)
+    x isa Syntax && return x
+    return __script_exit_invoke_in_lowering_world(expr_to_est, x, loc)::Syntax
+end
+
 generated_assert_syntax(@nospecialize(x)) = x isa Syntax ? x :
     throw(ErrorException("""expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
 
@@ -180,6 +188,18 @@ function _gen_args_from_syms(ctx, src, args, sc)
     out
 end
 
+function has_linenode_source(st)
+    sourceref(st) isa LineNumberNode || !is_leaf(st) &&
+        head(st) !== :syntaxinert && any(has_linenode_source, children(st))
+end
+
+# Replace the byte-precise locations in `st` with line numbers
+function sources_to_linenodes(st)
+    cs = is_leaf(st) || head(st) === :syntaxinert ? st.children :
+        mapsyntax(sources_to_linenodes, children(st))
+    @mknode(st; source=first_linenode(st), jl_source=st.jl_source, children=cs)
+end
+
 # Call the `@generated` code generator function and wrap the results of the
 # expression into a CodeInfo.
 #
@@ -210,6 +230,10 @@ function _lower_generated_code(g::Base.SyntaxGeneratedFunctionStub, source::Meth
         est = expr_to_est(ex0, LineNumberNode(Int(source.line), source.file))
         is_flisp_compat(sc) || throw(LoweringError(est, """expected `Syntax` from generated function defined with edition >1.14. Either change this generator to return `Syntax`, or ensure its definition uses an older edition."""))
         ex0 = est
+    elseif is_flisp_compat(sc) && has_linenode_source(ex0)
+        # `ex0` is an `Expr` interpolated into code with byte-precise locations.
+        # `DebugInfo` can only have one kind of location for a function.
+        ex0 = sources_to_linenodes(ex0)
     end
 
     @jl_assert base_layer(sc).mod == __module__ ex0
