@@ -2660,11 +2660,13 @@ static jl_cgval_t typed_load(jl_codectx_t &ctx, Value *ptr, Value *idx_0based, j
         Value *data = ptr;
         jl_aliasinfo_t data_ai = ai;
         if (fsz > 0) {
-            AllocaInst *lv = emit_static_alloca(ctx, fsz, Align(al));
+            // `ptr` may be in an object, which is only aligned to `JL_HEAP_ALIGNMENT`
+            Align align(std::min(al, (size_t)JL_HEAP_ALIGNMENT));
+            AllocaInst *lv = emit_static_alloca(ctx, fsz, align);
             setName(ctx.emission_context, lv, "immutable_union");
             // the copy is a private, write-once stack location
             data_ai = private_copy_aliasinfo(ctx, ai, jltype);
-            emit_memcpy(ctx, lv, data_ai, ptr, ai, fsz, Align(al), Align(al));
+            emit_memcpy(ctx, lv, data_ai, ptr, ai, fsz, align, align);
             data = lv;
         }
         return mark_julia_slot(fsz > 0 ? data : nullptr, jltype, tindex, data_ai);

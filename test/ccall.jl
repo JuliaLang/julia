@@ -1264,6 +1264,19 @@ mutable struct Struct_huge5_ppc64_hva
     v2::V2xF64
 end
 
+# On x86-64, this argument is passed in memory that is aligned to 64 bytes
+struct Struct_Simd2
+    a::VecReg{16,Float32}
+    b::VecReg{16,Float32}
+end
+if Sys.ARCH === :x86_64
+    let v = ntuple(i -> VecElement(Float32(i)), 16)
+        f(fptr, x) = ccall(fptr, Float32, (Struct_Simd2,), x)
+        fptr = @cfunction(x -> x.b[16].value, Float32, (Struct_Simd2,))
+        @test f(fptr, Struct_Simd2(v, v)) === 16f0
+    end
+end
+
 # SIMD tuples use vector registers in both directions, including the i686
 # register-to-stack transition after three vector arguments.
 if Sys.ARCH === :x86_64 || Sys.ARCH === :i686

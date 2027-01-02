@@ -660,11 +660,12 @@ static Value *julia_to_native(
         return emit_unbox(ctx, to, jvinfo);
 
     // pass the address of an alloca'd thing, not a box
-    // since those are immutable.
-    Align align(julia_alignment(jlto));
+    // since those are immutable. The callee can rely on the alignment of
+    // the type, which may be larger than `JL_HEAP_ALIGNMENT`.
+    Align align(jl_datatype_align(jlto));
     Value *slot = emit_static_alloca(ctx, to, align);
     setName(ctx.emission_context, slot, "native_convert_buffer");
-    emit_unbox_store(ctx, jvinfo, slot, ctx.alias().stack, align, align);
+    emit_unbox_store(ctx, jvinfo, slot, ctx.alias().stack, Align(julia_alignment(jlto)), align);
     return slot;
 }
 

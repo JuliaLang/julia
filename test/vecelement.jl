@@ -145,3 +145,9 @@ end
     ir = String(take!(io))
     @test match(r"align 64", ir) === nothing
 end
+
+# The alignment of this vector is 32, but the GC aligns an object only to 16 bytes
+let x = ntuple(i -> VecElement(Float32(i)), 8), same(a, b) = a[] === b[]
+    refs = [Ref{Union{Int8,Vec{8,Float32}}}(x) for _ in 1:4]
+    @test all(same(a, b) for a in refs, b in refs)
+end
