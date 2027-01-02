@@ -201,7 +201,10 @@ function term(io::IO, ::HorizontalRule, columns)
     print(io, ' '^margin, styled"{markdown_hrule:$('─'^(columns - 2margin))}")
 end
 
+# Some elements only have a method for an `AnnotIO`. An element without any method, such as an
+# inline element that stands alone, is shown like other objects.
 function term(io::IO, md::MarkdownElement, columns)
+    io isa AnnotIO && return show(io, MIME"text/plain"(), md)
     a = IOContext(AnnotatedIOBuffer(), io)
     term(a, md, columns)
     print(io, read(seekstart(a.io), AnnotatedString))
@@ -271,7 +274,9 @@ end
 
 terminline(io::IO, md::HTMLInline) = print(io, md.content)
 
+# As for `term`; here, most block elements have no method
 function terminline(io::IO, md::MarkdownElement)
+    io isa AnnotIO && return show(io, MIME"text/plain"(), md)
     a = IOContext(AnnotatedIOBuffer(), io)
     terminline(a, md)
     print(io, read(seekstart(a.io), AnnotatedString))

@@ -745,6 +745,26 @@ end
             Markdown.htmlesc(io, sprint(Markdown.plaininline, r))
         end
     @test Markdown.html(sum_ref) == "<p>Behaves like <a href=\"test\">sum (see Julia docs)</a></p>\n"
+
+    # A block element inside a line, an inline element that stands alone, and an element that
+    # the renderer doesn't know are shown with `show`. They used to recurse without end.
+    @testset "elements without a terminal method" begin
+        for text in ("x", "# x", "- x", "> x", "!!! note\n    x", "---", "<div>", "| a | b |\n|---|---|")
+            x = only(Markdown.parse(text).content)
+            @test sprint(Markdown.term, md"text $x", 200) == "  text " * repr(x)
+            @test sprint(Markdown.term, MD(Paragraph([Bold(Any[x])])), 200) == "  " * repr(x)
+        end
+        for x in (Bold("x"), Italic("x"), Markdown.Link(Any["x"], "https://julialang.org"), Markdown.Image("x.png", "x"))
+            @test sprint(Markdown.term, md"$x", 200) == repr(x)
+        end
+        struct Reference3 <: Markdown.MarkdownElement end
+        Base.show(io::IO, ::MIME"text/plain", ::Reference3) = print(io, "see Julia docs")
+        ref = Reference3()
+        @test sprint(Markdown.term, md"text $ref") == "  text see Julia docs"
+        @test sprint(Markdown.term, md"$ref") == "see Julia docs"
+        # methods for an annotated `IO` are still found from another `IO`
+        @test sprint(Markdown.terminline, Bold("x")) == "x"
+    end
 end
 
 @testset "GH tables" begin
