@@ -95,4 +95,14 @@ if !Sys.iswindows()
             wait(p)
         end
     end
+
+    @testset "The precompile workload leaves no session state behind" begin
+        # If REPL is built into a system image, the state after the workload is saved in it
+        script = """
+            using REPL
+            REPL.Precompile.repl_workload()
+            print((length(Base.repl_hooks), Base.MainInclude.ans, typeof(Base.MainInclude.err)))
+            """
+        @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == "(0, nothing, Nothing)"
+    end
 end
