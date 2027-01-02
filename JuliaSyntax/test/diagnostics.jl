@@ -82,6 +82,14 @@ end
         Diagnostic(3, 2, :error, "Expected `]` or `,`")
         Diagnostic(3, 3, :error, "extra tokens after end of expression")
     ]
+    # Array separators: the comma can be the mistake as well as the space (#45520)
+    @test diagnostic("[0, -im; im 0]") ==
+        Diagnostic(12, 11, :error, "cannot mix comma and space separators in an array expression")
+    @test diagnostic("T[a, b c; d e f]") ==
+        Diagnostic(7, 6, :error, "cannot mix comma and space separators in an array expression")
+    @test diagnostic("[a, b\n c d]") == Diagnostic(6, 5, :error, "Expected `]` or `,`")
+    @test diagnostic("[a, b ") == Diagnostic(6, 5, :error, "Expected `]` or `,`")
+    @test diagnostic("f(x, y z)") == Diagnostic(7, 6, :error, "Expected `)` or `,`")
     @test diagnostic("f(x, y #=hi=#\ng(z)") == Diagnostic(7, 6, :error, "Expected `)` or `,`")
     @test diagnostic("(x, y \nz") == Diagnostic(6, 5, :error, "Expected `)` or `,`")
     @test diagnostic("function f(x, y \nz end") == Diagnostic(16, 15, :error, "Expected `)` or `,`")
