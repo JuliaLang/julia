@@ -3432,6 +3432,18 @@ let
     Base.sigatomic_end()
 end
 
+# flushing a stream must not leave the task in a sigatomic region, and the main task must
+# not start in one
+let p = Pipe()
+    Base.link_pipe!(p)
+    t = @async (flush(p.in); Base.sigatomic_end())
+    @test_throws "sigatomic_end called in non-sigatomic region" wait(t)
+    close(p)
+    code = "try; Base.sigatomic_end(); catch e; print(e.msg); end"
+    @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $code`) ==
+        "sigatomic_end called in non-sigatomic region"
+end
+
 # pull request #9534
 @test_throws "syntax:" @eval begin; a, b, c = 1, 2; end
 let a = []

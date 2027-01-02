@@ -116,6 +116,16 @@ for (i, intvl) in enumerate(intvls)
     end
 end
 
+# waiting on a FDWatcher must not leave the task in a sigatomic region
+let t = @async begin
+        fdw = FDWatcher(pipe_fds[1][2], false, true)
+        wait(fdw)
+        close(fdw)
+        Base.sigatomic_end()
+    end
+    @test_throws "sigatomic_end called in non-sigatomic region" wait(t)
+end
+
 for i in 1:n
     for j = 1:2
         @static if Sys.iswindows()
