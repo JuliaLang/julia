@@ -975,6 +975,39 @@ function scan_inconsistency!(inst::Instruction, sv::PostOptAnalysisState)
     return stmt_inconsistent
 end
 
+# Whether `inst` taints `:consistent` for the whole function. `inst` is not consistent itself, uses a
+# value that is not, or is a φ-node behind a branch on such a value. For a branch, `callback` is
+# called with the indices of the φ-nodes whose values may depend on it, possibly not with all of them
+# if the result is `true`.
+function visit_inconsistent!(callback, sv::PostOptAnalysisState, inst::Instruction)
+    # `inst` may throw in one call of the function and not in another one with the same arguments,
+    # but `:consistent` requires consistent termination.
+    # TODO: Separate :consistent_return and :consistent_termination from :consistent.
+    has_flag(inst[:flag], IR_FLAG_NOTHROW) || return true
+    stmt = inst[:stmt]
+    if isa(stmt, ReturnNode)
+        return isdefined(stmt, :val)
+    elseif isa(stmt, GotoIfNot)
+        # If we do not know this function terminates, the branch may decide if it does.
+        # TODO: Just look at the inconsistent region.
+        sv.result.ipo_effects.terminates || return true
+        ir = sv.ir
+        bb = block_for_inst(ir, inst.idx)
+        any_conditional_throw = visit_conditional_successors(sv.lazypostdomtree, ir, bb) do succ::Int
+            return any_stmt_may_throw(ir, succ)
+        end
+        any_conditional_throw && return true
+        (; cfg, domtree) = get!(sv.lazyagdomtree)
+        for succ in iterated_dominance_frontier(cfg, BlockLiveness(ir.cfg.blocks[bb].succs, nothing), domtree)
+            # Phi node in the virtual exit -> We have a conditional
+            # return. TODO: Check if all the retvals are egal.
+            succ == length(cfg.blocks) && return true
+            visit_bb_phis!(callback, ir, succ)
+        end
+    end
+    return false
+end
+
 struct ScanStmt
     sv::PostOptAnalysisState
 end
@@ -992,42 +1025,9 @@ function ((; sv)::ScanStmt)(inst::Instruction, lstmt::Int, bb::Int)
 
     stmt_inconsistent = scan_inconsistency!(inst, sv)
 
-    if stmt_inconsistent
-        if !has_flag(inst[:flag], IR_FLAG_NOTHROW)
-            # Taint :consistent if this statement may raise since :consistent requires
-            # consistent termination. TODO: Separate :consistent_return and :consistent_termination from :consistent.
-            sv.all_retpaths_consistent = false
-        end
-        if inst.idx == lstmt
-            if isa(stmt, ReturnNode) && isdefined(stmt, :val)
-                sv.all_retpaths_consistent = false
-            elseif isa(stmt, GotoIfNot)
-                # Conditional Branch with inconsistent condition.
-                # If we do not know this function terminates, taint consistency, now,
-                # :consistent requires consistent termination. TODO: Just look at the
-                # inconsistent region.
-                if !sv.result.ipo_effects.terminates
-                    sv.all_retpaths_consistent = false
-                elseif visit_conditional_successors(sv.lazypostdomtree, sv.ir, bb) do succ::Int
-                        return any_stmt_may_throw(sv.ir, succ)
-                    end
-                    # check if this `GotoIfNot` leads to conditional throws, which taints consistency
-                    sv.all_retpaths_consistent = false
-                else
-                    (; cfg, domtree) = get!(sv.lazyagdomtree)
-                    for succ in iterated_dominance_frontier(cfg, BlockLiveness(sv.ir.cfg.blocks[bb].succs, nothing), domtree)
-                        if succ == length(cfg.blocks)
-                            # Phi node in the virtual exit -> We have a conditional
-                            # return. TODO: Check if all the retvals are egal.
-                            sv.all_retpaths_consistent = false
-                        else
-                            visit_bb_phis!(sv.ir, succ) do phiidx::Int
-                                push!(sv.inconsistent, phiidx)
-                            end
-                        end
-                    end
-                end
-            end
+    if stmt_inconsistent && sv.all_retpaths_consistent
+        sv.all_retpaths_consistent = !visit_inconsistent!(sv, inst) do phiidx::Int
+            push!(sv.inconsistent, phiidx)
         end
     end
 
@@ -1052,8 +1052,7 @@ function check_inconsistentcy!(sv::PostOptAnalysisState, scanner::BBScanner)
     stmt_ip = BitSetBoundedMinPrioritySet(length(ir.stmts))
     for def in inconsistent
         append!(stmt_ip, tpdum[def])
-   end
-    lazydomtree = LazyDomtree(ir)
+    end
     while !isempty(stmt_ip)
         idx = popfirst!(stmt_ip)
         idx in inconsistent && continue # already processed
@@ -1070,18 +1069,13 @@ function check_inconsistentcy!(sv::PostOptAnalysisState, scanner::BBScanner)
                 end
             end
             any_non_boundscheck_inconsistent || continue
-        elseif isa(stmt, ReturnNode)
+        end
+        tainted = visit_inconsistent!(sv, inst) do phiidx::Int
+            phiidx in inconsistent || push!(stmt_ip, phiidx)
+        end
+        if tainted
             sv.all_retpaths_consistent = false
             return
-        elseif isa(stmt, GotoIfNot)
-            bb = block_for_inst(ir, idx)
-            cfg = ir.cfg
-            blockliveness = BlockLiveness(cfg.blocks[bb].succs, nothing)
-            for succ in iterated_dominance_frontier(cfg, blockliveness, get!(lazydomtree))
-                visit_bb_phis!(ir, succ) do phiidx::Int
-                    phiidx in inconsistent || push!(stmt_ip, phiidx)
-                end
-            end
         end
         push!(inconsistent, idx)
         append!(stmt_ip, tpdum[idx])

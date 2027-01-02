@@ -2209,3 +2209,25 @@ function condition_changes_type(k)
     end
 end
 @test !Compiler.is_nothrow(Base.infer_effects(condition_changes_type, (Int,)))
+
+# a value that is not `:consistent` can decide a branch in the next iteration of a loop, and with it
+# which `return` is reached, or if the loop ends
+const inconsistent_loop_ref = Ref(1)
+Base.@assume_effects :terminates_locally function inconsistent_loop_branch(n::Int)
+    x = 0
+    while n > 0
+        n -= 1
+        x == 2 && return 1
+        x = inconsistent_loop_ref[]
+    end
+    return 0
+end
+@test !Compiler.is_consistent(Base.infer_effects(inconsistent_loop_branch, (Int,)))
+function inconsistent_loop_terminate()
+    x = 0
+    while x != 2
+        x = inconsistent_loop_ref[]
+    end
+    return 0
+end
+@test !Compiler.is_consistent(Base.infer_effects(inconsistent_loop_terminate))
