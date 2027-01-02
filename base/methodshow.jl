@@ -483,6 +483,7 @@ end
 htmlescape(s::AbstractString) = replace(s, '&' => "&amp;", '<' => "&lt;", '>' => "&gt;")
 
 function show(io::IO, ::MIME"text/html", m::Method)
+    io = nocolor(io) # ANSI escape sequences mean nothing in HTML
     tv, decls, _file, line = arg_decl_parts(m, true)
     sig = unwrap_unionall(m.sig)
     if sig <: Tuple{Core.Builtin, Vararg}
@@ -524,6 +525,7 @@ function show(io::IO, ::MIME"text/html", m::Method)
 end
 
 function show(io::IO, mime::MIME"text/html", ms::MethodList)
+    io = nocolor(io)
     show_method_list_header(io, ms, str -> "<b>"*htmlescape(str)*"</b>", htmlescape ∘ string)
     print(io, "<ul>")
     for meth in ms
