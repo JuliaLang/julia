@@ -1028,8 +1028,8 @@ of an unconditional jump with [`@goto name`](@ref).
     @label name expr
 
 Creates a labeled block that can be exited early with `break` / `break _ value` or
-`break name value`. The block evaluates to `value` if a `break` statement is executed,
-otherwise it evaluates to the result of `expr`.
+`break name value`. The block evaluates to `value` if it is left by a `break` with a value,
+to `nothing` if it is left by a `break` without one, and otherwise to the result of `expr`.
 
 `@label expr` creates an anonymous block that participates in the default break scope:
 a plain `break` (or `break _`) inside it will exit the block, just as `break` exits a loop.
