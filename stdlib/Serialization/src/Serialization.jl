@@ -1710,6 +1710,25 @@ end
 
 module __deserialized_types__ end
 
+# The names of the types in `__deserialized_types__`, including types that are not defined
+# there yet because their description is still being read.
+const deserialized_type_names = Lockable(Set{Symbol}())
+
+# Take a name that no other type in `__deserialized_types__` has. This is `name`, if possible,
+# for nicer debugging.
+function take_deserialized_type_name(name::Symbol)
+    @lock deserialized_type_names begin
+        taken = deserialized_type_names[]
+        # A type can come from a stream with a name that `gensym` made in another session, so
+        # a name that `gensym` makes in this session can be taken as well.
+        while name in taken
+            name = gensym()
+        end
+        push!(taken, name)
+    end
+    return name
+end
+
 function deserialize(s::AbstractSerializer, ::Type{Core.TypeName})
     number = _read(s.io, UInt64)
     return deserialize_typename(s, number)
@@ -1721,10 +1740,8 @@ function deserialize_typename(s::AbstractSerializer, number)
     if tn !== nothing
         makenew = false
     else
-        # reuse the same name for the type, if possible, for nicer debugging
-        tn_name = isdefined(__deserialized_types__, name) ? gensym() : name
         tn = ccall(:jl_new_typename_in, Any, (Any, Any, Cint, Cint),
-                   tn_name, __deserialized_types__, false, false)
+                   take_deserialized_type_name(name), __deserialized_types__, false, false)
         makenew = true
     end
     tn = tn::Core.TypeName

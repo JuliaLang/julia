@@ -671,6 +671,47 @@ end
     end
 end
 
+# issue #53536: types with the same name in several streams
+@testset "names of deserialized types" begin
+    # The name of a type in the first stream is one that `gensym` returns later in this session
+    gensym_count() = parse(Int, chopprefix(String(gensym()), "##"))
+    n = gensym_count() + 1000
+    T = Symbol("##", n)
+    # like `x -> (y -> (x, y, "stream 1"))`, but with this name for the type of the inner function
+    f = Core.eval(Main, quote
+        struct $T <: Function
+            x
+        end
+        (g::$T)(y) = (g.x, y, "stream 1")
+        x -> $(Expr(:new, T, :x))
+    end)
+    stream1 = sprint(serialize, f)
+    stream2 = replace(stream1, "stream 1" => "stream 2") # as if written in another session
+    f1 = deserialize(IOBuffer(stream1))
+    while gensym_count() < n - 2 end
+    f2s = [deserialize(IOBuffer(stream2)) for _ in 1:3]
+    @test invokelatest(invokelatest(f1, 1), 2) == (1, 2, "stream 1")
+    for f2 in f2s
+        @test invokelatest(invokelatest(f2, 1), 2) == (1, 2, "stream 2")
+    end
+
+    # Two streams that are read at the same time
+    f = Core.eval(Main, :(x -> (y -> (x, y, "stream 1"))))
+    stream1 = sprint(serialize, f)
+    stream2 = replace(stream1, "stream 1" => "stream 2")
+    io1, io2 = Base.BufferStream(), Base.BufferStream()
+    t1 = @async deserialize(io1)
+    t2 = @async deserialize(io2)
+    for (b1, b2) in zip(codeunits(stream1), codeunits(stream2))
+        write(io1, b1)
+        write(io2, b2)
+        yield()
+    end
+    f1, f2 = fetch(t1), fetch(t2)
+    @test invokelatest(invokelatest(f1, 1), 2) == (1, 2, "stream 1")
+    @test invokelatest(invokelatest(f2, 1), 2) == (1, 2, "stream 2")
+end
+
 let c1 = Threads.Condition()
     c2 = Threads.Condition(c1.lock)
     lock(c2)
