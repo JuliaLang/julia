@@ -631,19 +631,19 @@ int ios_trunc(ios_t *s, size_t size)
     }
     else {
         ios_flush(s);
-        if (s->state == bst_rd) {
-            int64_t p = ios_pos(s);
-            if (size < p + (s->size - s->bpos))
-                s->size -= (p + (s->size - s->bpos) - size);
-        }
 #if !defined(_OS_WINDOWS_)
-        if (ftruncate(s->fd, size) == 0)
+        if (ftruncate(s->fd, size) != 0)
 #else
-        if (_chsize_s(s->fd, size) == 0)
+        if (_chsize_s(s->fd, size) != 0)
 #endif
-            return 0;
+            return 1;
+        // The data that was read ahead and the EOF flag may not match the file anymore, so
+        // drop them. If the stream can't seek, keep the data, since it can't be read again.
+        int64_t pos = ios_pos(s);
+        if (pos != -1)
+            ios_seek(s, pos);
     }
-    return 1;
+    return 0;
 }
 
 int ios_eof(ios_t *s)
