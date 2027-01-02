@@ -17,6 +17,15 @@ let track_dependencies = Base._track_dependencies[]
 end
 
 function repl_workload()
+    # Not every system lets us open a pseudo-terminal (e.g. some containers do not).
+    # The workload only reduces latency, so go on without it there.
+    rawpts, ptm = try
+        open_fake_pty()
+    catch ex
+        @warn "Skipping the REPL precompile workload, because no pseudo-terminal could be opened. The REPL may respond more slowly at first." exception=ex
+        return nothing
+    end
+
     # Capture debug output to show if something goes wrong
     debug_output = IOBuffer()
 
@@ -117,7 +126,6 @@ function repl_workload()
             "TERM" => "",
             "JULIA_FALLBACK_REPL" => "0" # Make sure REPL.jl is turned on
             ) do
-        rawpts, ptm = open_fake_pty()
         pts = open(rawpts)::Base.TTY
         if Sys.iswindows()
             pts.ispty = false
