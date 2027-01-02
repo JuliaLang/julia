@@ -2784,6 +2784,13 @@ let;Base.Experimental.@force_compile
     @test foreign_buffer_checker.finalized
 end
 
+# A number that a callee without effects returns isn't an alias of its argument
+@noinline kind_of_buffer(x, c::Bool) = x isa ForeignBuffer ? (c ? 1 : 2) : 3
+f_EA_finalizer_number(N::Int, c::Bool) = kind_of_buffer(foreign_alloc(Float64, N), c)
+let src = code_typed1(f_EA_finalizer_number, (Int,Bool))
+    @test count(iscall((src, Core.finalizer)), src.code) == 0
+end
+
 # JuliaLang/julia#56422:
 # EA-based finalizer inlining should not result in an invalid IR in the existence of `PhiNode`s
 function issue56422(cnd::Bool, N::Int)
