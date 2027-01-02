@@ -259,7 +259,18 @@ function terminline(io::AnnotIO, md::Link)
         # Nothing to click on (a cross-reference such as `@ref`, a relative path, ...),
         # so the text should not look like a link.
         terminline(io, md.text)
+        # There is no hyperlink that leads to the target, so print it
+        _has_hidden_target(md) && terminline(io, " ($(md.url))")
     end
+end
+
+# Whether the text of a link does not tell its target. Documenter's `@ref`, `@id` etc. are not
+# targets, and the text of an autolink, such as `<me@example.org>`, is the target.
+function _has_hidden_target(md::Link)
+    (isempty(md.url) || Base.startswith(md.url, '@')) && return false
+    length(md.text) == 1 || return true
+    text = md.text[1]
+    return !(text isa String && (text == md.url || "mailto:" * text == md.url))
 end
 
 function terminline(io::IO, code::Code)

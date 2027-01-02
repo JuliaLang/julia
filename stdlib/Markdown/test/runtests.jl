@@ -388,11 +388,29 @@ end
     ansi(s) = sprint(Markdown.term, Markdown.parse(s); context = :color => true)
     @test occursin("\e]8;;https://julialang.org\e\\", ansi("[x](https://julialang.org)"))
     @test ansi("[x](https://julialang.org)") != ansi("x")
-    for url in ("@ref", "@ref something", "@id something", "../manual.md", "#section")
-        @test ansi("[x]($url)") == ansi("x")
-        @test ansi("a [`<`]($url) b") == ansi("a `<` b")
-        @test ansi("# [x]($url)") == ansi("# x")
+    for (url, shown) in ("@ref" => "", "@ref something" => "", "@id something" => "",
+                         "../manual.md" => " (../manual.md)", "#section" => " (#section)")
+        @test ansi("[x]($url)") == ansi("x$shown")
+        @test ansi("a [`<`]($url) b") == ansi("a `<`$shown b")
+        @test ansi("# [x]($url)") == ansi("# x$shown")
     end
+
+    # the URL of a link that is not a terminal hyperlink is printed after its text
+    for url in ("docs/notes.md", "#section", "mailto:me@example.org", "ftp://example.org/x")
+        @test sprint(Markdown.term, Markdown.parse("a [*x* y]($url).")) == "  a x y ($url)."
+        color = sprint(Markdown.term, Markdown.parse("a [x]($url)."); context = :color => true)
+        @test endswith(color, " ($url).")
+        @test !occursin("\e]8;", color)
+    end
+    color = sprint(Markdown.term, md"[x](https://julialang.org)"; context = :color => true)
+    @test occursin("\e]8;;https://julialang.org\e\\", color)
+    @test !occursin("(", color)
+    # not if there is no URL, or if the text is the URL
+    @test sprint(Markdown.term, md"[x]()") == "  x"
+    @test sprint(Markdown.term, md"# [x](@id y)") == "  x\n  ≡"
+    @test sprint(Markdown.term, md"<ftp://example.org/x>") == "  ftp://example.org/x"
+    @test sprint(Markdown.term, md"<mailto:me@example.org>") == "  mailto:me@example.org"
+    @test sprint(Markdown.term, md"<me@example.org>") == "  me@example.org"
 
     # math (LaTeX)
     @test sprint(Markdown.term, md"""
