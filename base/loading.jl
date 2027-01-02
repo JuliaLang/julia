@@ -2058,7 +2058,16 @@ function __require_prelocked(pkg::PkgId, env)
         if !generating_output(#=incremental=#false)
             # If a background precompile task is working on this package,
             # temporarily monitor it until done, then retry from cache.
-            if Precompilation.wait_for_pending_package(pkg)
+            if Precompilation.is_package_pending(pkg)
+                # Temporarily _unlock_, as the background task needs the lock to finish.
+                unlock(require_lock)
+                try
+                    # the monitor needs a clean line and the terminal in its normal mode
+                    undo_early_prompt()
+                    Precompilation.wait_for_pending_package(pkg)
+                finally
+                    lock(require_lock; cancel=nothing)
+                end
                 @goto load_from_cache
             end
             # spawn off a new incremental pre-compile task for recursive `require` calls
@@ -3492,9 +3501,18 @@ function maybe_cachefile_lock(f, pkg::PkgId, srcpath::String; stale_age=compilec
             else
                 @logmsg verbosity "Waiting for another machine (hostname: $hostname, pid: $pid) to finish precompiling $(repr(MIME"text/plain"(), pkg)). Pidfile: $pidfile"
             end
-            # wait until the lock is available, but don't actually acquire it
-            # returning nothing indicates a process waited for another
-            return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            # `require` holds `require_lock` here, SparseArrays doesn't. Release it, since the other
+            # process may in turn wait for a package that this process is precompiling in the
+            # background, which needs the lock.
+            havelock = require_lock.locked_by === current_task()
+            havelock && unlock(require_lock)
+            try
+                # wait until the lock is available, but don't actually acquire it
+                # returning nothing indicates a process waited for another
+                return @invokelatest mkpidlock_hook(Returns(nothing), pidfile; stale_age)
+            finally
+                havelock && lock(require_lock; cancel=nothing)
+            end
         end
         return cachefile
     else
