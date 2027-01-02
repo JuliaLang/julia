@@ -2378,6 +2378,60 @@ end
     end
 end
 
+# IRCE must not drop a range check from a loop that goes on where it should end, because the
+# index wraps around there
+@noinline Base.@constprop :none function count_down_by_three(n::UInt, i::UInt)
+    k = 0
+    while true
+        i <= 1 && return k
+        k == 100 && return -1
+        i - 1 < n || return -2
+        i -= 3
+        k += 1
+    end
+end
+@noinline function count_or_throw(i, count)
+    count[] == 100 && error("the loop should have ended")
+    count[] += 1
+    return
+end
+function count_up_by_two(n::Int8)
+    count = Ref(0)
+    i = Int8(0)
+    i < n || return 0
+    while true
+        count_or_throw(i, count)
+        i += Int8(2)
+        i - n < 2 || return count[]
+        count_or_throw(i, Ref(0))
+        i < n || return -1
+    end
+end
+@testset "range checks in a loop with an index that wraps around" begin
+    @test count_down_by_three(UInt(20), UInt(19)) == 6   # 19, 16, ..., 4
+    @test count_down_by_three(UInt(20), UInt(20)) == -2  # 20, 17, ..., 2, typemax(UInt)
+    @test count_up_by_two(Int8(126)) == -1               # 0, 2, ..., 124
+    @test count_up_by_two(Int8(127)) == 65               # 0, 2, ..., 126, -128
+end
+
+# IRCE must not drop a range check from a loop that starts past the bound at which it leaves
+@noinline Base.@constprop :none function start_past_bound(i, n)
+    s = 0
+    n &= 15
+    0 <= i < n + 7 || return -1
+    while true
+        i < 21 || return -2
+        s += i
+        i += 7
+        i > n && return s
+    end
+end
+@testset "range checks in a loop that starts past its bound" begin
+    @test start_past_bound(1, 15) == 1 + 8 + 15
+    @test start_past_bound(20, 15) == 20
+    @test start_past_bound(21, 15) == -2
+end
+
 # A union phi whose incoming value is a singleton constant that the union stores unboxed
 # must not carry a box pointer (regression from #55045)
 struct UnionPhiStart end

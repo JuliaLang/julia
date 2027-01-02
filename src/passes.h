@@ -51,6 +51,10 @@ struct ExpandAtomicModifyPass : OptionalPassInfoMixin<ExpandAtomicModifyPass> {
     PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
 };
 
+struct HideLoopsFromIRCEPass : RequiredPassInfoMixin<HideLoopsFromIRCEPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT;
+};
+
 
 // Module Passes
 struct CPUFeaturesPass : RequiredPassInfoMixin<CPUFeaturesPass> {
