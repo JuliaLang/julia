@@ -134,6 +134,9 @@ with the specified signature in the process.
 
 To prevent `old` from being exported, set `export_old` to `false`.
 
+To deprecate the name of a type, module or other constant rather than a method, use
+[`@deprecate_binding`](@ref).
+
 See also [`Base.depwarn()`](@ref).
 
 !!! compat "Julia 1.5"
@@ -334,15 +337,22 @@ deprecate(m::Module, s::Symbol, flag=1) = ccall(:jl_deprecate_binding, Cvoid, (A
 
 Deprecate the binding `old`, making it an alias for `new` and printing a deprecation warning
 on access to `old` (when `julia` is run with `--depwarn=yes`). This is for deprecating a
-renamed or relocated global/constant, whereas [`@deprecate`](@ref) is for deprecating methods.
+renamed or relocated global/constant, such as a type or a module, whereas [`@deprecate`](@ref)
+is for deprecating methods.
 
 `old` must be a symbol and `new` the replacement it forwards to. By default `old` is defined
-as a `const`; pass `false` for `constant` to define it as a non-constant global instead.
+as a `const`; pass `false` for `constant` to define it as a non-constant global instead. In
+both cases, `old` gets the current value of `new` and does not follow later assignments to
+`new`.
 
 To prevent `old` from being exported, set `export_old` to `false`. A custom `dep_message`
-string (printed after "<module>.old is deprecated") may be given.
+string (printed after `<module>.old is deprecated`) may be given.
 
 See also [`@deprecate`](@ref) and [`Base.depwarn`](@ref).
+
+!!! compat "Julia 1.14"
+    `@deprecate_binding` is exported as of Julia 1.14. In earlier versions, it is available
+    as `Base.@deprecate_binding`.
 
 # Examples
 ```jldoctest
