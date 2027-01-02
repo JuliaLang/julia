@@ -4219,6 +4219,29 @@ end
     end
 end
 
+# If a run is cancelled while other tasks hold the locks, its worker slots are still released
+@testset "finish_worker! in a cancelled scope" begin
+    limiter = Base.Precompilation.WorkerLimiter(1, false)
+    job = Base.Precompilation.PrecompileJob()
+    print_lock, pid_channel = ReentrantLock(), Channel{Int32}(1)
+    Base.acquire(limiter)
+    Base.Precompilation.set_pid!(job, Int32(1))
+    source = Base.CancellationTokenSource()
+    Base.cancel!(source)
+    t = @lock print_lock @lock pid_channel begin
+        t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(source)) do
+            @async Base.Precompilation.finish_worker!(limiter, print_lock, job, pid_channel)
+        end
+        yield()
+        @test !istaskdone(t) # waits for the locks
+        t
+    end
+    wait(t)
+    @test !isopen(pid_channel)
+    @test !Base.Precompilation.has_pid(job)
+    @test limiter.active == 0
+end
+
 # A package whose cache file lock is held elsewhere waits for it, and says who holds it
 @testset "precompilepkgs waits for a held cache file lock" begin
     mkdepottempdir() do depot

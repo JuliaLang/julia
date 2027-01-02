@@ -202,6 +202,17 @@ mark_dep_failed!(j::PrecompileJob, root::String) = (j.status = JOB_DEP_FAILED; j
 set_pid!(j::PrecompileJob, pid::Int32) = (j.pid = pid; j.had_pid = true)
 clear_pid!(j::PrecompileJob) = (j.pid = Int32(0))
 
+# Clean up after the worker of `job`, whose process id came through `pid_channel`, and release its
+# slot. This has to complete even if the surrounding scope is cancelled, so shield it.
+function finish_worker!(limiter::WorkerLimiter, print_lock::ReentrantLock, job::PrecompileJob, pid_channel::Channel{Int32})
+    Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
+        close(pid_channel)
+        @lock print_lock clear_pid!(job)
+        Base.release(limiter)
+    end
+    return nothing
+end
+
 function clear_failure!(j::PrecompileJob)
     j.status = JOB_PENDING
     j.error_msg = ""
@@ -2630,6 +2641,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                         single_requested_pkg)
 
                     name = describe_pkg(s, pkg, is_project_dep, is_serial_dep, flags, cacheflags)
+                    pid_ch = Channel{Int32}(1)
                     try
                         @lock s.print_lock begin
                             !s.fancyprint && isempty(s.pkg_queue) && BG.monitoring && print_header(s)
@@ -2648,7 +2660,6 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             flags
                         end
 
-                        pid_ch = Channel{Int32}(1)
                         if from_loading && pkg in requested_pkgids
                             Base.errormonitor(Threads.@spawn :samepool begin
                                 pid = try; take!(pid_ch); catch; Int32(0); end
@@ -2741,9 +2752,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                             Base.close_pipe_sync(std_wr)
                             wait(t_monitor)
                         finally
-                            try; close(pid_ch); catch; end
-                            @lock s.print_lock clear_pid!(job)
-                            Base.release(s.parallel_limiter)
+                            finish_worker!(s.parallel_limiter, s.print_lock, job, pid_ch)
                         end
                     end
                 else
