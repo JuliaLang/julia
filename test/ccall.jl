@@ -2605,6 +2605,95 @@ union_convert_ptr(w) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{Cvoid},), w)
 @test union_convert_ptr(UnionConvertPtr(2)) == Ptr{Cvoid}(1)
 @test_throws TypeError union_convert_ptr(UnionConvertPtr(3))
 
+# functions that codegen has special code for get their arguments as they are declared
+module InlinedCCallArguments
+using Test
+
+mutable struct TwoFields
+    a::Ptr{Int}
+    b::Int
+end
+copy_object(d, s) = ccall(:memcpy, Ptr{Cvoid}, (Any, Any, Csize_t), d, s, sizeof(TwoFields))
+move_object(d, s) = ccall(:memmove, Ptr{Cvoid}, (Any, Any, Csize_t), d, s, sizeof(TwoFields))
+clear_object(d) = ccall(:memset, Ptr{Cvoid}, (Any, Cint, Csize_t), d, 0, sizeof(TwoFields))
+
+@testset "`Any` passes the object" begin
+    x = [1, 2]
+    y = [3, 4]
+    GC.@preserve x y begin
+        for f in (copy_object, move_object)
+            d = TwoFields(pointer(x), 5)
+            @test f(d, TwoFields(pointer(y), 6)) == pointer_from_objref(d)
+            @test (d.a, d.b) == (pointer(y), 6)
+        end
+        d = TwoFields(pointer(x), 5)
+        @test clear_object(d) == pointer_from_objref(d)
+        @test (d.a, d.b) == (C_NULL, 0)
+    end
+    @test x == [1, 2]
+end
+
+# `unsafe_convert` returns something else than the declared type
+struct Unconverted
+    x::Any
+end
+const DeclaredTypes = Union{Ptr{UInt8}, Cint, Csize_t}
+Base.cconvert(::Type{<:DeclaredTypes}, u::Unconverted) = u
+Base.unsafe_convert(::Type{<:DeclaredTypes}, u::Unconverted) = u.x
+copy_bytes(d, s, n) = ccall(:memcpy, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), d, s, n)
+move_bytes(d, s, n) = ccall(:memmove, Ptr{Cvoid}, (Ptr{UInt8}, Ptr{UInt8}, Csize_t), d, s, n)
+set_bytes(d, c, n) = ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, Cint, Csize_t), d, c, n)
+value_ptr(p) = ccall(:jl_value_ptr, Ptr{Cvoid}, (Ptr{UInt8},), p)
+
+@testset "values are checked against the declared type" begin
+    x = UInt8[1, 2]
+    y = UInt8[3, 4]
+    GC.@preserve x y begin
+        px, py = Ptr{Int8}(pointer(x)), Ptr{Int8}(pointer(y))
+        for f in (copy_bytes, move_bytes)
+            @test_throws TypeError f(Unconverted(px), y, 2)
+            @test_throws TypeError f(x, Unconverted(py), 2)
+            @test_throws TypeError f(x, y, Unconverted(2))
+            @test x == [1, 2]
+            @test f(Unconverted(pointer(x)), Unconverted(pointer(y)), Unconverted(Csize_t(1))) == px
+            @test x == [3, 2]
+            x[1] = 1
+        end
+        @test_throws TypeError set_bytes(Unconverted(px), 0, 2)
+        @test_throws TypeError set_bytes(x, Unconverted(0x00000000), 2)
+        @test_throws TypeError set_bytes(x, 0, Unconverted(2))
+        @test x == [1, 2]
+        @test set_bytes(Unconverted(pointer(x)), Unconverted(Cint(7)), Unconverted(Csize_t(1))) == px
+        @test x == [7, 2]
+        @test_throws TypeError value_ptr(Unconverted(px))
+        @test value_ptr(Unconverted(pointer(x))) == px
+    end
+end
+
+string_ptr(p) = ccall(:jl_string_ptr, Ptr{UInt8}, (Ptr{Cvoid},), p)
+symbol_name(p) = ccall(:jl_symbol_name, Ptr{UInt8}, (Ptr{Cvoid},), p)
+object_id(p) = ccall(:jl_object_id, UInt, (Ptr{Cvoid},), p)
+
+@testset "a pointer passes the object that it points to" begin
+    s = "string"
+    r = Ref(1)
+    GC.@preserve s r begin
+        @test string_ptr(pointer_from_objref(s)) == pointer(s)
+        @test object_id(pointer_from_objref(r)) == objectid(r)
+    end
+    p = ccall(:jl_value_ptr, Ptr{Cvoid}, (Any,), :symbol)
+    @test symbol_name(p) == Base.unsafe_convert(Ptr{UInt8}, :symbol)
+end
+
+set_bytes_uint8(d, c, n) = ccall(:memset, Ptr{Cvoid}, (Ptr{UInt8}, UInt8, Csize_t), d, c, n)
+
+@testset "an integer of another size" begin
+    x = [0x01, 0x02]
+    @test set_bytes_uint8(x, 0xff, 1) == pointer(x)
+    @test x == [0xff, 0x02]
+end
+end
+
 # #64383: returning a field-less mutable struct allocates a new instance
 mutable struct EmptyMutableReturn end
 empty_mutable_return() = ccall(:jl_flush_cstdio, EmptyMutableReturn, ())
