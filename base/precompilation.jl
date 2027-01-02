@@ -158,7 +158,7 @@ end
 
 ## PrecompileJob
 
-# Per-package compilation status and associated state.
+# Compilation status of a package with one set of flags, and associated state.
 @enum JobStatus::UInt8 begin
     JOB_PENDING      # not yet started
     JOB_STARTED      # compilation in progress
@@ -179,7 +179,10 @@ mutable struct PrecompileJob
     waiting_for_bg::Bool
     verbose_timing::String  # raw payload from the worker subprocess; surfaced in verbose mode
     peak_rss_bytes::UInt64  # max RSS observed by `poll_process_stats!`; 0 on unsupported platforms
-    PrecompileJob() = new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0))
+    cachefile::Union{Nothing, String}  # the usable cache file that the job found or made
+    # notified when the job is done, or earlier for a circular dependency or if the run is stopped
+    const done::Base.Event
+    PrecompileJob() = new(JOB_PENDING, 0.0, "", IOBuffer(), Int32(0), false, "", false, "", UInt64(0), nothing, Base.Event())
 end
 
 is_pending(j::PrecompileJob)    = j.status == JOB_PENDING
@@ -257,7 +260,7 @@ Base.@kwdef mutable struct PrecompileSession
     parallel_limiter::WorkerLimiter
     num_tasks::Int
     start_loaded_modules::Set{PkgId}
-    requested_pkgids::Vector{PkgId}
+    requested_pkgids::Vector{PkgId}  # by any of the requests
     requested_all::Bool = false  # requested_pkgids was defaulted to the project deps
 
     # Dependency graph (built by setup, extended by drainer)
@@ -288,8 +291,7 @@ Base.@kwdef mutable struct PrecompileSession
     pkg_liveprinted::Union{Nothing, PkgId} = nothing
 
     # Per-package tracking
-    jobs::Dict{PkgConfig, PrecompileJob}                  = Dict{PkgConfig,PrecompileJob}()
-    was_processed::Dict{PkgConfig, Base.Event}
+    jobs::Dict{PkgConfig, PrecompileJob}           # the latest one of any request
     stale_cache::Dict{StaleCacheKey, Bool}         = Dict{StaleCacheKey,Bool}()
     cachepath_cache::Dict{PkgId, Vector{String}}   = Dict{PkgId,Vector{String}}()
     sourcespecs::Dict{PkgId, Union{Nothing,Base.PkgLoadSpec}} = Dict{PkgId,Union{Nothing,Base.PkgLoadSpec}}()
@@ -306,6 +308,8 @@ Base.@kwdef mutable struct PrecompileSession
     tasks::Vector{Task}                            = Task[]
     injected_tasks::Vector{Task}                   = Task[]
     result_waiters::Vector{Task}                   = Task[]
+    # failures of merged requests whose call can't throw them
+    unreported::Dict{PkgConfig, PrecompileJob}     = Dict{PkgConfig,PrecompileJob}()
 end
 
 # Background precompilation state
@@ -319,8 +323,6 @@ mutable struct BackgroundPrecompileState
     monitoring::Bool
     completed_at::Union{Nothing, Float64}
     result::Union{Nothing, String}
-    return_value::Any
-    exception::Any
     lock::ReentrantLock
     task_done::Threads.Condition
     signal_channels::Vector{Channel{Int32}}  # channels for broadcasting signals to all subprocesses
@@ -341,7 +343,7 @@ Base.lock(f, bg::BackgroundPrecompileState) = lock(f, bg.lock)
 Base.lock(bg::BackgroundPrecompileState) = lock(bg.lock)
 Base.unlock(bg::BackgroundPrecompileState) = unlock(bg.lock)
 
-const BG = BackgroundPrecompileState(nothing, false, false, false, nothing, nothing, nothing, nothing, ReentrantLock(), Threads.Condition(), Channel{Int32}[], Dict{PkgId, Int}(), Set{PkgId}(), Threads.Condition(), Channel{PrecompileRequest}(Inf), false, false, :none, 0.0, false, false, 0, false)
+const BG = BackgroundPrecompileState(nothing, false, false, false, nothing, nothing, ReentrantLock(), Threads.Condition(), Channel{Int32}[], Dict{PkgId, Int}(), Set{PkgId}(), Threads.Condition(), Channel{PrecompileRequest}(Inf), false, false, :none, 0.0, false, false, 0, false)
 
 # Serializes the inject-vs-launch decision in `_precompilepkgs` with the launch
 # itself. Lock ordering: acquired before (outside) BG.lock, never while holding it.
@@ -897,9 +899,9 @@ function build_dep_graph(env::ExplicitEnv, manifest::Bool, _from_loading::Bool, 
     return (; direct_deps, ext_to_parent, parent_to_exts, triggers, loadable, extensions, project_deps, serial_deps)
 end
 
-# Detect circular dependencies and notify their Events so waiting tasks can skip them.
+# Detect circular dependencies and notify the Events of their `jobs` so waiting tasks can skip them.
 # Returns the list of packages involved in or dependent on cycles.
-function detect_circular_deps!(direct_deps, serial_deps, was_processed, io, ext_to_parent)
+function detect_circular_deps!(direct_deps, serial_deps, jobs, io, ext_to_parent)
     cycles = Vector{PkgId}[]
     could_be_cycle = Dict{PkgId, Bool}()
     stack = PkgId[]
@@ -909,8 +911,8 @@ function detect_circular_deps!(direct_deps, serial_deps, was_processed, io, ext_
         pkg in serial_deps && continue
         if scan_pkg!(stack, could_be_cycle, cycles, pkg, direct_deps)
             push!(circular_deps, pkg)
-            for (pkg_config, evt) in was_processed
-                pkg_config[1] == pkg && notify(evt)
+            for (pkg_config, job) in jobs
+                pkg_config[1] == pkg && notify(job.done)
             end
         end
     end
@@ -1680,6 +1682,8 @@ function stop_monitoring_unless_waited_on(counted::Bool)
     end
 end
 
+# Returns the task of the new run. The task returns the result of the run, and the exception that the
+# call which started the run has to throw, or `nothing`.
 function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
                                        internal_call::Bool,
                                        strict::Bool,
@@ -1721,8 +1725,6 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
         BG.key_controls = false
         BG.completed_at = nothing
         BG.result = nothing
-        BG.return_value = nothing
-        BG.exception = nothing
         empty!(BG.pending_pkgids)
         empty!(BG.completed_pkgids)
         BG.work_channel = Channel{PrecompileRequest}(Inf)
@@ -1733,7 +1735,7 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
     register_atexit_hook()
 
     # Launch new background precompilation
-    @lock BG begin
+    return @lock BG begin
         wc = BG.work_channel
         BG.task = Threads.@spawn :samepool begin
             try
@@ -1741,20 +1743,17 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
                 ret = do_precompile(pkgs, internal_call, strict, warn_loaded, timing, _from_loading, _reasons,
                                     configs, io, fancyprint, manifest, ignore_loaded, detachable,
                                     skip_dependents, force, force_stdlibs, wc)
-
-                @lock BG begin
-                    BG.return_value = ret
-                end
+                (ret, nothing)
             catch e
                 @lock BG begin
                     if BG.interrupt_requested || BG.cancel_requested
                         # keep the summary of what was done, if the run got to report it
                         BG.result === nothing && (BG.result = "Background precompilation was interrupted")
                         # loading must stop rather than compile the package again serially
-                        _from_loading && (BG.exception = e)
+                        (nothing, _from_loading ? e : nothing)
                     else
-                        BG.exception = e
                         BG.result = "Background precompilation failed: $(sprint(showerror, e))"
+                        (nothing, e)
                     end
                 end
             finally
@@ -1782,8 +1781,6 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
             end
         end
     end
-
-    return nothing
 end
 
 function _collect_reachable!(pkg_uuids::Set{UUID}, deps::Dict{UUID, Vector{UUID}}, uuid::UUID)
@@ -1815,6 +1812,7 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
     # launch_lock so concurrent callers cannot spawn competing background tasks.
     local req = nothing
     live_display = false
+    local run_task
     injected = @lock launch_lock begin
         did_inject = @lock BG begin
             if BG.task !== nothing && !istaskdone(BG.task) &&
@@ -1839,9 +1837,9 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
             end
         end
         if !did_inject
-            launch_background_precompile(pkgs, internal_call, strict, warn_loaded, timing, verbose, _from_loading, _reasons,
-                                         configs, io, fancyprint′, manifest, ignore_loaded, detachable,
-                                         skip_dependents, force, force_stdlibs)
+            run_task = launch_background_precompile(pkgs, internal_call, strict, warn_loaded, timing, verbose, _from_loading, _reasons,
+                                                    configs, io, fancyprint′, manifest, ignore_loaded, detachable,
+                                                    skip_dependents, force, force_stdlibs)
         end
         did_inject
     end
@@ -1858,14 +1856,17 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
         else
             nothing
         end
-        monitor_background_precompile(io, detachable, wait_for_pkg)
-        if _from_loading
-            # _from_loading: package just left pending_pkgids, waiter will put result shortly
-            result = take!(req.result)
-            result isa Exception && throw(result)
-            return result
+        try
+            monitor_background_precompile(io, detachable, wait_for_pkg)
+            # The monitor can return before the result is there, for example if the run has already
+            # completed the package for another request. The run puts the result when the jobs of this
+            # request are done.
+            _from_loading && wait(req.result)
+        finally
+            # tells the run that nobody takes a later result, because this call was detached or interrupted
+            close(req.result)
         end
-        # Interactive: if result is ready (task completed), use it; if detached, return nothing
+        # If the result is ready, use it; if detached, return nothing
         if isready(req.result)
             result = take!(req.result)
             result isa Exception && throw(result)
@@ -1877,13 +1878,10 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
     # Launched new task — wait for full completion
     monitor_background_precompile(io, detachable)
 
-    local ret_val, ret_ex
-    @lock BG begin
-        ret_val = BG.return_value
-        ret_ex = BG.exception
-    end
-    ret_ex !== nothing && throw(ret_ex)
-    return ret_val
+    (@lock BG BG.task === run_task) && return nothing # detached
+    ret, ex = fetch(run_task)
+    ex === nothing || throw(ex)
+    return ret
 end
 
 ## Session implementation
@@ -2008,7 +2006,7 @@ function should_stop(s::PrecompileSession)
             s.canceled = s.canceled || cr
             if !s.interrupted_or_done
                 s.interrupted_or_done = true
-                foreach(notify, values(s.was_processed))
+                foreach(job -> notify(job.done), values(s.jobs))
                 notify(s.first_started)
             end
         end
@@ -2519,10 +2517,10 @@ is_stdlib_source(spec::Base.PkgLoadSpec) = startswith(spec.path, Sys.STDLIB)
 # was itself skipped. A job that failed without a worker (no source file, e.g. a
 # stdlib an old manifest does not list) may still load through the stdlib
 # fallback, so its dependents are left to try.
-function failed_dependency(s::PrecompileSession, deps::Vector{PkgId}, config::Config)
+function failed_dependency(s::PrecompileSession, jobs::Dict{PkgConfig, PrecompileJob},
+                           deps::Vector{PkgId}, config::Config)
     for dep in deps
-        job = @lock s.print_lock get(s.jobs, (dep, config), nothing)
-        job === nothing && continue
+        job = jobs[(dep, config)]
         is_failed(job) && had_pid(job) && return full_name(s.ext_to_parent, dep)
         is_dep_failed(job) && return job.error_msg
     end
@@ -2537,8 +2535,21 @@ unverified_set(s::PrecompileSession, from_loading::Bool) = from_loading ? nothin
 cachefile_candidates(pkg::PkgId, sourcespec::Base.PkgLoadSpec) =
     collect(String, Base.lazy_cachefile_candidates(pkg, sourcespec.path))
 
+function add_cachefile!(s::PrecompileSession, pkg::PkgId, job::PrecompileJob, cachefile::String)
+    @lock s.cache_lock begin
+        job.cachefile = cachefile
+        # the latest one first, since `preresolved_closure` takes that one
+        pushfirst!(filter!(!=(cachefile), s.cachepath_cache[pkg]), cachefile)
+    end
+end
+
+# The cache files of the packages that were requested
+requested_cachefiles(requested_pkgids::Vector{PkgId}, jobs::Dict{PkgConfig, PrecompileJob}) =
+    String[job.cachefile for ((pkg, _), job) in jobs if pkg in requested_pkgids && job.cachefile !== nothing]
+
+# Start the `new_jobs` of a request. Its other `jobs` are those of earlier requests that are still running.
 function spawn_precompile_tasks!(s::PrecompileSession;
-        direct_deps, was_processed, configs, circular_deps,
+        direct_deps, jobs, new_jobs, configs, circular_deps,
         requested_pkgids, pkg_names, requested_pkgs, from_loading)
     batch_tasks = Task[]
     sourcespecs = Dict{PkgId,Union{Nothing,Base.PkgLoadSpec}}(pkg => Base.locate_package_load_spec(pkg) for pkg in keys(direct_deps))
@@ -2547,19 +2558,18 @@ function spawn_precompile_tasks!(s::PrecompileSession;
     for (pkg, deps) in direct_deps
         sourcespec = sourcespecs[pkg]
         cachepaths = sourcespec === nothing ? String[] : cachefile_candidates(pkg, sourcespec)
-        freshpaths = String[]
-        @lock s.cache_lock s.cachepath_cache[pkg] = freshpaths
+        @lock s.cache_lock get!(Vector{String}, s.cachepath_cache, pkg)
         single_requested_pkg = length(requested_pkgs) == 1 &&
             (pkg in requested_pkgids || pkg.name in pkg_names)
         for config in configs
             pkg_config = (pkg, config)
-            # look up under print_lock (the drainer may insert into s.jobs concurrently)
-            job = @lock s.print_lock s.jobs[pkg_config]
+            job = get(new_jobs, pkg_config, nothing)
+            job === nothing && continue
             if sourcespec === nothing
                 mark_failed!(job, "Error: Missing source file for $(pkg)")
                 mark_completed_pkgid!(pkg)
                 @lock s.print_lock (s.n_done += 1)
-                notify(was_processed[pkg_config])
+                notify(job.done)
                 continue
             end
             if from_loading && single_requested_pkg && occursin(r"\b__precompile__\(\s*false\s*\)", read(sourcespec.path, String))
@@ -2568,7 +2578,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                 end
                 mark_completed_pkgid!(pkg)
                 @lock s.print_lock (s.n_done += 1)
-                notify(was_processed[pkg_config])
+                notify(job.done)
                 continue
             end
             @lock BG @lock BG.pkg_done begin
@@ -2579,7 +2589,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
             task = Threads.@spawn :samepool try
                 loaded = s.warn_loaded && (pkg in s.start_loaded_modules)
                 for dep in deps
-                    wait(was_processed[(dep,config)])
+                    wait(jobs[(dep, config)].done)
                     if should_stop(s)
                         return
                     end
@@ -2606,7 +2616,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     end
                 end
                 if !is_stale
-                    @lock s.cache_lock push!(freshpaths, freshpath)
+                    add_cachefile!(s, pkg, job, freshpath)
                 end
                 if !circular && is_stale && !skip_loaded
                     is_serial_dep = pkg in s.serial_deps
@@ -2614,7 +2624,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     # an extension always loads its parent and triggers, so it can never
                     # be attempted when one of them failed; that is not worth reporting
                     is_ext = haskey(s.ext_to_parent, pkg)
-                    root = (s.skip_dependents || is_ext) ? failed_dependency(s, deps, config) : nothing
+                    root = (s.skip_dependents || is_ext) ? failed_dependency(s, jobs, deps, config) : nothing
                     if root !== nothing
                         # loading `root` would fail again, so do not spend a worker on it
                         @lock s.print_lock mark_dep_failed!(job, root)
@@ -2679,7 +2689,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                                 stale_cache=s.stale_cache, cachepath_cache=s.cachepath_cache, cachepaths, sourcespec, flags=cacheflags, unverified=unverified_set(s, from_loading))
                             local is_stale = forced || freshpath === nothing
                             if !is_stale
-                                @lock s.cache_lock push!(freshpaths, freshpath)
+                                add_cachefile!(s, pkg, job, freshpath)
                                 return nothing
                             end
                             s.logcalls === CoreLogging.Debug && @lock s.print_lock begin
@@ -2710,10 +2720,8 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                                 cachefile, _ = ret::Tuple{String, Union{Nothing, String}}
                                 build_id, _ = Base.parse_cache_buildid(cachefile)
                                 stale_cache_key = (pkg, build_id, sourcespec, cachefile, s.ignore_loaded, cacheflags)::StaleCacheKey
-                                @lock s.cache_lock begin
-                                    push!(freshpaths, cachefile)
-                                    s.stale_cache[stale_cache_key] = false
-                                end
+                                @lock s.cache_lock s.stale_cache[stale_cache_key] = false
+                                add_cachefile!(s, pkg, job, cachefile)
                                 if loaded && Base.module_build_id(Base.loaded_modules[pkg]) != build_id
                                     @lock s.print_lock begin
                                         s.n_loaded += 1
@@ -2775,7 +2783,7 @@ function spawn_precompile_tasks!(s::PrecompileSession;
                     notify(BG.pkg_done)
                 end
                 @lock s.print_lock (s.n_done += 1)
-                notify(was_processed[pkg_config])
+                notify(job.done)
             end
             push!(batch_tasks, task)
         end
@@ -2798,7 +2806,11 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 else
                     for name in request.pkgs
                         pkgid = Base.identify_package(name)
-                        pkgid !== nothing && push!(req_pkgids, pkgid)
+                        if pkgid !== nothing
+                            push!(req_pkgids, pkgid)
+                        elseif !request._from_loading
+                            throw(PkgPrecompileError("Unknown package: $name"))
+                        end
                     end
                 end
                 new_graph = build_dep_graph(new_env, request.manifest, request._from_loading, req_pkgids)
@@ -2828,60 +2840,44 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 new_unforced = Set{PkgId}()
                 filter_dep_graph!(new_dd, new_pkg_names, new_graph.ext_to_parent, req_pkgids, !request._from_loading, new_unforced)
                 @lock s.print_lock union!(s.unforced, new_unforced)
-                skip_pkgs = Set{PkgId}()
-                @lock BG begin
-                    for pkgid in keys(new_dd)
-                        if haskey(BG.pending_pkgids, pkgid)
-                            push!(skip_pkgs, pkgid)
+                # Use the jobs of earlier requests that are still running. The others can have been for
+                # another state of the source files, so the package is checked again.
+                jobs = Dict{PkgConfig, PrecompileJob}()
+                new_jobs = Dict{PkgConfig, PrecompileJob}()
+                # the print loop and should_stop read s.jobs under this lock
+                @lock s.print_lock for pkgid in keys(new_dd), config in request.configs
+                    pkg_config = (pkgid, config)
+                    job = get(s.jobs, pkg_config, nothing)
+                    if job === nothing || (@atomic job.done.set)
+                        new_job = PrecompileJob()
+                        if job !== nothing && is_recompiled(job)
+                            # the summary still counts it and shows its output
+                            mark_recompiled!(new_job)
+                            new_job.output = job.output
                         end
+                        job = s.jobs[pkg_config] = new_jobs[pkg_config] = new_job
                     end
+                    jobs[pkg_config] = job
                 end
-                # Replace skip_pkgs with leaf nodes so circular dep detection
-                # can traverse through them, but no tasks will be spawned.
-                for pkgid in skip_pkgs
-                    new_dd[pkgid] = PkgId[]
-                end
-                new_wp = Dict{PkgConfig, Base.Event}()
-                for config in request.configs
-                    for pkgid in keys(new_dd)
-                        pkg_config = (pkgid, config)
-                        if pkgid in skip_pkgs
-                            # Wire existing event so new tasks wait for the already-compiling dep
-                            if haskey(s.was_processed, pkg_config)
-                                new_wp[pkg_config] = s.was_processed[pkg_config]
-                            else
-                                evt = Base.Event()
-                                notify(evt)
-                                new_wp[pkg_config] = evt
-                            end
-                        else
-                            evt = Base.Event()
-                            # workers read s.jobs and should_stop iterates s.was_processed under this lock
-                            @lock s.print_lock begin
-                                get!(PrecompileJob, s.jobs, pkg_config)
-                                s.was_processed[pkg_config] = evt
-                            end
-                            new_wp[pkg_config] = evt
-                        end
-                    end
-                end
-                new_circular = detect_circular_deps!(new_dd, new_graph.serial_deps, new_wp, s.io, s.ext_to_parent)
-                for pkgid in skip_pkgs
-                    delete!(new_dd, pkgid)
-                end
-                # If another request has an unfinished job for one of these packages, that job may use
-                # other flags. So have loading search the caches again rather than use the result.
-                recheck = request._from_loading && any(in(skip_pkgs), effective_pkgids)
-                if isempty(new_dd) && !recheck
+                new_circular = detect_circular_deps!(new_dd, new_graph.serial_deps, new_jobs, s.io, s.ext_to_parent)
+                filter!(((pkgid, _),) -> any(config -> haskey(new_jobs, (pkgid, config)), request.configs), new_dd)
+                # The job of another request may have accepted a cache file without reading it. If
+                # `checked_now!` drops that file below, the list is empty, and loading would take the
+                # package from source. So have loading search the caches again for such a package.
+                recheck = request._from_loading &&
+                    any(((pkgid, config),) -> pkgid in effective_pkgids && !haskey(new_jobs, (pkgid, config)), keys(jobs))
+                if isempty(jobs)
                     try; put!(request.result, String[]); catch; end
                     continue
                 end
-                isempty(new_dd) || @lock s.print_lock begin
-                    s.n_total += length(new_dd) * length(request.configs)
+                isempty(new_jobs) || @lock s.print_lock begin
+                    s.n_total += length(new_jobs)
                     s.n_batches += 1
                 end
-                new_tasks = spawn_precompile_tasks!(s;
-                    direct_deps=new_dd, was_processed=new_wp, configs=request.configs,
+                # as for the request that started the session, see `do_precompile`
+                stack = request._from_loading ? nothing : @lock Base.require_lock Base.EnvironmentStack()
+                new_tasks = Base.ScopedValues.@with Base.SESSION_ENV_STACK => stack spawn_precompile_tasks!(s;
+                    direct_deps=new_dd, jobs, new_jobs, configs=request.configs,
                     circular_deps=new_circular, requested_pkgids=effective_pkgids,
                     pkg_names=new_pkg_names, requested_pkgs=request.pkgs,
                     from_loading=request._from_loading)
@@ -2889,13 +2885,17 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 waiter = Threads.@spawn :samepool begin
                     try
                         waitall(new_tasks; failfast=false, throw=false)
-                        # also wait for skipped packages being compiled by another request
-                        foreach(wait, values(new_wp))
-                        paths = @lock s.cache_lock collect(String, Iterators.flatten((v for (pkgid, v) in s.cachepath_cache if pkgid in effective_pkgids)))
+                        # also wait for the jobs of other requests
+                        foreach(job -> wait(job.done), values(jobs))
+                        put_failures!(s, request, effective_pkgids, jobs) && return
+                        paths = requested_cachefiles(effective_pkgids, jobs)
                         request._from_loading && filter!(p -> checked_now!(s, p), paths)
-                        if recheck
-                            # after a stop, `nothing` could make loading compile the package itself
-                            paths = should_stop(s) ? PkgPrecompileError("Precompilation was canceled, so the package was not loaded.") : nothing
+                        if request._from_loading && (recheck || isempty(paths)) && should_stop(s)
+                            # an empty list would make loading take the package from source, and
+                            # `nothing` could make it compile the package itself
+                            paths = PkgPrecompileError("Precompilation was canceled, so the package was not loaded.")
+                        elseif recheck
+                            paths = nothing
                         end
                         try; put!(request.result, paths); catch; end
                     finally
@@ -2908,7 +2908,7 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 try; put!(request.result, e); catch; end
             finally
                 # Only write the fallback here if no waiter was spawned — the waiter
-                # has its own finally that guarantees a result is written after tasks finish.
+                # has its own finally that writes a result after the tasks finish, if the call still waits.
                 if !waiter_spawned && !isready(request.result)
                     try; put!(request.result, String[]); catch; end
                 end
@@ -2918,7 +2918,70 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
     return drainer
 end
 
-function report_precompile_results!(s::PrecompileSession)
+has_failed((_, job)::Pair{PkgConfig, PrecompileJob}) = is_failed(job) || is_dep_failed(job)
+has_failures(jobs::Dict{PkgConfig, PrecompileJob}, pkgids) = any(j -> has_failed(j) && first(first(j)) in pkgids, jobs)
+
+# The error message for the failures among `jobs`
+function failure_message(s::PrecompileSession, jobs::Dict{PkgConfig, PrecompileJob}; skip_dependents::Bool=true)
+    n_failed = count(is_failed, values(jobs))
+    # skipped extensions are implied by their parent or trigger failing, so only count packages
+    n_dep_failed = count(((k, j),) -> is_dep_failed(j) && !haskey(s.ext_to_parent, first(k)), jobs)
+    err_str = IOBuffer()
+    for ((dep, config), job) in jobs
+        is_failed(job) || continue
+        write(err_str, "\n")
+        print(err_str, "\n", full_name(s.ext_to_parent, dep), " ")
+        join(err_str, config[1], " ")
+        print(err_str, "\n", job.error_msg)
+    end
+    if n_dep_failed > 0
+        # name only the skipped project deps; the rest are implied by them
+        skipped = sort!(String[dep.name for ((dep, _), job) in jobs
+                               if is_dep_failed(job) && dep in s.project_deps && !haskey(s.ext_to_parent, dep)])
+        print(err_str, "\n\n", n_dep_failed, n_dep_failed == 1 ? " package was" : " packages were",
+              " skipped because a dependency failed to precompile")
+        if length(skipped) == n_dep_failed
+            print(err_str, ": ", join(skipped, ", "))
+        elseif !isempty(skipped)
+            print(err_str, ", including ", join(skipped, ", "))
+        end
+        skip_dependents && print(err_str, "\nTo attempt them anyway, pass `skip_dependents=false` (`pkg> precompile --noskip`).")
+    end
+    pluraled = n_failed == 1 ? "" : "s"
+    return "The following $n_failed package$(pluraled) failed to precompile:$(String(take!(err_str)))\n"
+end
+
+# Report the failures of a merged request when its `jobs` are done: make its call throw if one of the
+# packages it asked for failed, or was skipped because a dependency failed (with `strict`, if any of the
+# jobs failed). If the call can't throw, because it is an `internal_call` or no longer waits, add them to
+# `s.unreported` for the end of the run. Returns whether the call throws.
+function put_failures!(s::PrecompileSession, request::PrecompileRequest,
+                       requested_pkgids::Vector{PkgId}, jobs::Dict{PkgConfig, PrecompileJob})
+    # after Ctrl-C, the packages whose workers it ended are marked as failed as well
+    should_stop(s) && return false
+    @lock s.print_lock begin
+        request.strict || has_failures(jobs, requested_pkgids) || return false
+        any(is_failed, values(jobs)) || return false
+        if !request.internal_call
+            err = PkgPrecompileError(failure_message(s, jobs; request.skip_dependents))
+            try
+                put!(request.result, err)
+                return true
+            catch e
+                e isa InvalidStateException || rethrow() # the call no longer waits
+            end
+        end
+        merge!(s.unreported, filter(has_failed, jobs))
+        return false
+    end
+end
+
+# `requested_pkgids` are the packages that the session was started for, and `own_jobs` the jobs of that
+# request. Returns the cache files of these packages, or throws.
+function report_precompile_results!(s::PrecompileSession, requested_pkgids::Vector{PkgId},
+                                    own_jobs::Dict{PkgConfig, PrecompileJob})
+    # A later job can have replaced one whose failure is still to be reported.
+    @lock s.print_lock merge!(s.jobs, s.unreported, filter(has_failed, own_jobs))
     notify(s.first_started) # in cases of no-op or !fancyprint
     # a cancel that lands while the last job runs is not seen by the job loop
     should_stop(s)
@@ -2927,13 +2990,8 @@ function report_precompile_results!(s::PrecompileSession)
     seconds_elapsed = round(Int, (s.time_start > 0 ? (time_ns() -% s.time_start) : 0) / 1e9)
     ndeps = count(j -> is_recompiled(j), values(s.jobs))
 
-    requested_errs = false
-    for ((dep, _), job) in s.jobs
-        if (is_failed(job) || is_dep_failed(job)) && dep in s.requested_pkgids
-            requested_errs = true
-            break
-        end
-    end
+    requested_errs = has_failures(s.jobs, s.requested_pkgids)
+    own_errs = has_failures(own_jobs, requested_pkgids)
     if !s.strict && !requested_errs && !s.interrupted && !s.canceled
         for (_, job) in s.jobs
             (is_failed(job) || is_dep_failed(job)) && clear_failure!(job)
@@ -3106,33 +3164,17 @@ function report_precompile_results!(s::PrecompileSession)
         end
     end
     if n_failed > 0
-        err_str = IOBuffer()
-        for ((dep, config), job) in s.jobs
-            is_failed(job) || continue
-            write(err_str, "\n")
-            print(err_str, "\n", full_name(s.ext_to_parent, dep), " ")
-            join(err_str, config[1], " ")
-            print(err_str, "\n", job.error_msg)
-        end
-        if n_dep_failed > 0
-            # name only the skipped project deps; the rest are implied by them
-            skipped = sort!(String[dep.name for ((dep, _), job) in s.jobs
-                                   if is_dep_failed(job) && dep in s.project_deps && !haskey(s.ext_to_parent, dep)])
-            print(err_str, "\n\n", n_dep_failed, n_dep_failed == 1 ? " package was" : " packages were",
-                  " skipped because a dependency failed to precompile")
-            if length(skipped) == n_dep_failed
-                print(err_str, ": ", join(skipped, ", "))
-            elseif !isempty(skipped)
-                print(err_str, ", including ", join(skipped, ", "))
-            end
-            print(err_str, "\nTo attempt them anyway, pass `skip_dependents=false` (`pkg> precompile --noskip`).")
-        end
-        pluraled = n_failed == 1 ? "" : "s"
-        err_msg = "The following $n_failed package$(pluraled) failed to precompile:$(String(take!(err_str)))\n"
         if s.internal_call
-            print(s.io, err_msg)
-        else
-            throw(PkgPrecompileError(err_msg))
+            print(s.io, failure_message(s, s.jobs))
+        elseif !s._from_loading
+            throw(PkgPrecompileError(failure_message(s, s.jobs)))
+        elseif own_errs
+            throw(PkgPrecompileError(failure_message(s, merge(s.unreported, own_jobs))))
+        elseif any(is_failed, values(s.unreported)) # the calls have thrown the others that were asked for
+            # none of the packages that this `using` asked for failed, so let it go on
+            err_msg = failure_message(s, s.unreported)
+            @lock BG BG.result = string(something(BG.result, ""), "\n", err_msg)
+            BG.monitoring && @lock s.print_lock print(s.io, err_msg)
         end
     end
     if s.interrupted
@@ -3142,7 +3184,7 @@ function report_precompile_results!(s::PrecompileSession)
         # otherwise the loader would load the package from source without a cache
         throw(PkgPrecompileError("Precompilation was canceled, so the package was not loaded."))
     end
-    return @lock s.cache_lock collect(String, Iterators.flatten((v for (pkgid, v) in s.cachepath_cache if pkgid in s.requested_pkgids)))
+    return requested_cachefiles(requested_pkgids, own_jobs)
 end
 
 # The actual precompilation implementation (mode-agnostic)
@@ -3223,23 +3265,22 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
     end
 
     # Initialize signalling
-    was_processed = Dict{PkgConfig,Base.Event}()
     jobs = Dict{PkgConfig,PrecompileJob}()
     for config in configs
         for pkgid in keys(graph.direct_deps)
-            pkg_config = (pkgid, config)
-            jobs[pkg_config] = PrecompileJob()
-            was_processed[pkg_config] = Base.Event()
+            jobs[(pkgid, config)] = PrecompileJob()
         end
     end
 
-    circular_deps = detect_circular_deps!(graph.direct_deps, graph.serial_deps, was_processed, io, graph.ext_to_parent)
+    circular_deps = detect_circular_deps!(graph.direct_deps, graph.serial_deps, jobs, io, graph.ext_to_parent)
 
     unforced = Set{PkgId}()
     if filter_dep_graph!(graph.direct_deps, pkg_names, graph.ext_to_parent, requested_pkgids, !_from_loading, unforced)
         @lock BG BG.result = ""
         return
     end
+    # no task is started for the other packages, so nothing may wait for a job of theirs
+    filter!(((pkg_config, _),) -> haskey(graph.direct_deps, first(pkg_config)), jobs)
 
     # When no specific packages were requested, treat project deps as the requested
     # set so direct-dep failures are reported and the returned paths cover the project.
@@ -3291,7 +3332,8 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         reasons=copy(_reasons),
         time_start, print_lock,
         parallel_limiter=WorkerLimiter(num_tasks, precompile_jobserver !== :none), num_tasks,
-        start_loaded_modules=Set{PkgId}(keys(Base.loaded_modules)), requested_pkgids, requested_all,
+        start_loaded_modules=Set{PkgId}(keys(Base.loaded_modules)),
+        requested_pkgids=copy(requested_pkgids), requested_all,
         direct_deps=graph.direct_deps,
         ext_to_parent=graph.ext_to_parent, parent_to_exts=graph.parent_to_exts,
         triggers=graph.triggers, loadable=graph.loadable, extensions=graph.extensions,
@@ -3299,7 +3341,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         serial_deps=graph.serial_deps, circular_deps, unforced,
         n_total=length(graph.direct_deps) * nconfigs,
         printloop_should_exit=!fancyprint, target,
-        jobs, was_processed,
+        jobs=copy(jobs), # merged requests add theirs
     )
 
     # Start print loop
@@ -3325,12 +3367,12 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
 
             # Initial pass
             initial_tasks = spawn_precompile_tasks!(s;
-                direct_deps=graph.direct_deps, was_processed, configs, circular_deps,
+                direct_deps=graph.direct_deps, jobs, new_jobs=jobs, configs, circular_deps,
                 requested_pkgids, pkg_names, requested_pkgs, from_loading=_from_loading)
             append!(s.tasks, initial_tasks)
 
-            # Concurrent drainer for injected requests
-            drainer = drain_work_channel!(s, work_channel)
+            # Concurrent drainer for injected requests, which can come from another environment
+            drainer = Base.ScopedValues.@with Base.SESSION_ENV_STACK => nothing drain_work_channel!(s, work_channel)
 
             waitall(initial_tasks; failfast=false, throw=false)
             @lock BG close(work_channel)
@@ -3344,7 +3386,7 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         s.interrupted_or_done = true
         notify(s.first_started) # unblock print loop if nothing ever started (no-op case)
         fancyprint && wait(t_print)
-        return report_precompile_results!(s)
+        return report_precompile_results!(s, requested_pkgids, jobs)
     finally
         # Ensure print loop exits even on exception
         s.interrupted_or_done = true
