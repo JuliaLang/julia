@@ -147,12 +147,15 @@ function ssavar(ctx::AbstractLoweringContext, srcref, name="tmp")
                                  is_ssa=true, is_internal=true))
 end
 
-# Create a new local mutable binding or lambda argument
+# Create a new local mutable binding or lambda argument. Variable analysis does
+# not see bindings that later passes create, so those have to be marked as read
+# (or not) here.
 function new_local_binding(ctx::AbstractLoweringContext, srcref, name;
-                           kind=:local, kws...)
+                           kind=:local, is_read::Bool=true, kws...)
     @jl_assert kind === :local || kind === :argument srcref
     nameref = newleaf(srcref, :identifier, name)
-    b = _new_binding(ctx.bindings, nameref, name, kind; is_internal=true, kws...)
+    b = _new_binding(ctx.bindings, nameref, name, kind;
+                     is_internal=true, is_read, kws...)
     lbindings = current_lambda_bindings(ctx)
     if !isnothing(lbindings)
         init_lambda_binding(lbindings, b, false)

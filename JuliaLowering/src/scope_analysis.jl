@@ -1012,6 +1012,10 @@ function analyze_variables!(ctx, ex)
     elseif k == :local || k == :global
         # Presence of BindingId within local/global is ignored.
         return
+    elseif k == :decl && head(ex[1]) == :bindingid &&
+            get_binding(ctx, ex[1]).kind in (:local, :argument)
+        # The declaration `x::T` reads `T`, but not `x`.
+        analyze_variables!(ctx, ex[2])
     elseif k == :(=)
         lhs = ex[1]
         if head(lhs) != :placeholder

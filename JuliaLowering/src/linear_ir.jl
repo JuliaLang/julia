@@ -619,8 +619,9 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
     ])
     push!(ctx.handler_token_stack, handler_token)
     if has_finally_block
-        finally_handler = FinallyHandler(new_local_binding(ctx, finally_block, ""),
-                                         JumpTarget(end_label, ctx))
+        # The tag is only read if there are exit actions to choose from
+        tagvar = new_local_binding(ctx, finally_block, ""; is_read=false)
+        finally_handler = FinallyHandler(tagvar, JumpTarget(end_label, ctx))
         push!(ctx.finally_handlers, finally_handler)
         emit(ctx, @ast ctx finally_block [:(=) finally_handler.tagvar (-1)::value])
     end
@@ -680,6 +681,7 @@ function compile_try(ctx::LinearIRContext, ex, needs_value, in_tail_pos)
             next_action_label = !in_tail_pos || tag != 1 || on_exit != :return ?
                 make_label(ctx, finally_block) : nothing
             if !isnothing(next_action_label)
+                get_binding(ctx, finally_handler.tagvar).is_read = true
                 tmp = ssavar(ctx, finally_block, "do_finally_action")
                 emit(ctx, @ast ctx finally_block [:(=) tmp
                     [:call
@@ -1682,7 +1684,8 @@ function compile_lambda(outer_ctx, ex)
         binfo = get_binding(ctx, arg)
         if binfo.is_assigned
             @jl_assert !haskey(ctx.argmap, binfo.id) ex arg
-            ctx.argmap[binfo.id] = syntax_id(new_local_binding(ctx, binding_ex(ctx, binfo), binfo.name))
+            ctx.argmap[binfo.id] = syntax_id(new_local_binding(
+                ctx, binding_ex(ctx, binfo), binfo.name; is_read=binfo.is_read))
         end
     end
     compile_body(ctx, ex[4])

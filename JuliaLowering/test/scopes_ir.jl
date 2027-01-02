@@ -478,7 +478,7 @@ end
 27  SourceLocation:3
 28  (call core.svec %₂₅ %₂₆ %₂₇)
 29  --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x]
     1   (captured_local 1)
     2   (call core.isdefined %₁ :contents)
     3   (gotoifnot %₂ label₅)
@@ -514,7 +514,7 @@ end
 12  SourceLocation:2
 13  (call core.svec %₁₀ %₁₁ %₁₂)
 14  --- code_info
-    slots: [slot₁/#self#(!read) slot₂/x(!read)]
+    slots: [slot₁/#self#(!read) slot₂/x]
     1   TestMod.+
     2   (captured_local 1)
     3   (call core.isdefined %₂ :contents)
