@@ -3898,7 +3898,7 @@ static jl_value_t *inst_datatype_region(jl_datatype_t *dt, jl_datatype_t *ndt, j
 
 // the supertype declaration of `primarydt`, the definition of `ndt`, at its parameters
 static jl_value_t *inst_declared_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                                       int check, int nothrow) JL_CANSAFEPOINT
+                                       int nothrow) JL_CANSAFEPOINT
 {
     size_t nparams = jl_svec_len(primarydt->parameters), pi;
     jl_typeenv_t *penv = (jl_typeenv_t*)alloca(nparams * sizeof(jl_typeenv_t));
@@ -3908,7 +3908,7 @@ static jl_value_t *inst_declared_super(jl_datatype_t *primarydt, jl_datatype_t *
         penv[pi].prev = pi == 0 ? NULL : &penv[pi - 1];
     }
     return inst_type_w_((jl_value_t*)jl_atomic_load_relaxed(&primarydt->super), nparams == 0 ? NULL : &penv[nparams - 1],
-                        stack, check, nothrow);
+                        stack, 1, nothrow);
 }
 
 // Whether computing the supertype of an instantiation of `dt` can begin a type with fields. It
@@ -3932,7 +3932,7 @@ static int super_applies_types(jl_datatype_t *dt) JL_CANSAFEPOINT
 // Compute the supertype of `ndt`, on top of `stack`, and set it. If it mentions an uncommitted
 // type, it waits for that in the region instead. Returns NULL for a `nothrow` failure
 static jl_value_t *inst_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_typestack_t *stack,
-                              int check, int nothrow) JL_CANSAFEPOINT
+                              int nothrow) JL_CANSAFEPOINT
 {
     JL_LOCK(&typecache_lock); // Might GC
     jl_deferred_typecache_t local, *r = typecache_region;
@@ -3948,7 +3948,7 @@ static jl_value_t *inst_super(jl_datatype_t *primarydt, jl_datatype_t *ndt, jl_t
     jl_value_t *super = NULL;
     JL_GC_PUSH1(&super);
     JL_TRY {
-        super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
+        super = inst_declared_super(primarydt, ndt, stack, nothrow);
         typecache_stack = saved;
         if (super != NULL && !region_hold_write(r, ndt, super)) {
             // concurrent first queries compute equal values; the compare-and-swap
@@ -4025,6 +4025,12 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
     if (istuple || isnamedtuple) {
         jl_atomic_store_relaxed(&ndt->super, jl_any_type);
     }
+    else if (!super_pending && !check) {
+        // Only the copies that `jl_rename_unionall` makes for subtyping and intersection get
+        // here without `check`. Their supertype is seldom needed, and making it looks up the
+        // types in it by comparing, which may rename again, without end. So leave it unset:
+        // `jl_datatype_compute_super` fills it in on demand.
+    }
     else if (!super_pending) {
         if (super_cycle_on_stack(stack->prev, tn, (jl_value_t*)jl_atomic_load_relaxed(&primarydt->super)) &&
                 typename_depth_on_stack(stack->prev, tn, 64) == 64 && definition_in_progress(primarydt, stack)) {
@@ -4036,11 +4042,11 @@ static jl_value_t *inst_datatype_complete(jl_datatype_t *dt, jl_datatype_t *ndt,
         // from the declaration, not from `dt`: it may be a template loaded from an
         // image, with its supertype unset
         if (!cacheable && super_applies_types(primarydt)) {
-            if (inst_super(primarydt, ndt, stack, check, nothrow) == NULL)
+            if (inst_super(primarydt, ndt, stack, nothrow) == NULL)
                 return NULL;
         }
         else {
-            jl_value_t *super = inst_declared_super(primarydt, ndt, stack, check, nothrow);
+            jl_value_t *super = inst_declared_super(primarydt, ndt, stack, nothrow);
             if (nothrow && super == NULL)
                 return NULL;
             // on the lent stack, a cacheable `ndt` is never given one lazily meanwhile
@@ -4744,7 +4750,7 @@ JL_DLLEXPORT jl_datatype_t *jl_datatype_compute_super(jl_datatype_t *ndt JL_PROP
     // and the computation begins again, without end
     jl_typestack_t stop = { ndt, stack };
     JL_GC_PUSH1(&super);
-    super = (jl_datatype_t*)inst_super(primarydt, ndt, &stop, 1, 0);
+    super = (jl_datatype_t*)inst_super(primarydt, ndt, &stop, 0);
     JL_UNLOCK(&typecache_lock);
     JL_GC_POP();
     return super;
@@ -4788,7 +4794,7 @@ void jl_reinstantiate_inner_types(jl_datatype_t *t) // can throw!
         // one computed lazily since step 3 set the declaration is kept: it
         // came from that declaration
         if (jl_atomic_load_relaxed(&ndt->super) == NULL) {
-            jl_value_t *super = inst_declared_super(t, ndt, &top, 1, 0);
+            jl_value_t *super = inst_declared_super(t, ndt, &top, 0);
             jl_datatype_t *unset = NULL;
             jl_gc_wb(ndt, (void*)&ndt->super, super);
             jl_atomic_cmpswap(&ndt->super, &unset, (jl_datatype_t*)super);
