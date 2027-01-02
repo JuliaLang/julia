@@ -7380,6 +7380,82 @@ end
     end
 end
 
+precompile_test_harness("code of a running session") do load_path
+    write(joinpath(load_path, "LiveImagePkg.jl"),
+        """
+        module LiveImagePkg
+        struct Wrapped{T}
+            x::T
+        end
+        offset(x) = 1
+        @noinline callee(w::Wrapped) = w.x + offset(w.x)
+        caller(x) = sum(callee, [Wrapped(x), Wrapped(x + 1)])
+        apply(f, x) = f(x)
+        end
+        """)
+    setup = """
+        using LiveImagePkg: LiveImagePkg, caller, apply
+        in_image(x) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0
+        const mods = Any[m for m in Base.loaded_modules_order if in_image(m)]
+        """
+    save_script = setup * raw"""
+        const owner = Module(:LiveImage, false, false)
+        # what a call was compiled to, and the new code that it calls
+        function save(f, args...)
+            cis = Any[Base.method_instance(f, Base.typesof(args...)).cache]
+            for ci in cis, e in ci.edges
+                e isa Core.CodeInstance && !in_image(e) && !(e in cis) && push!(cis, e)
+            end
+            return ccall(:jl_save_live_image, Any, (Any, Any, Any), owner, cis, mods)
+        end
+        struct Mine end
+        (::Mine)(x) = x
+        ccall(:jl_start_live_image, Cvoid, (Any,), owner)
+        @assert caller(3) == 9
+        @assert caller(3.0) == 9.0
+        @assert apply(Mine(), 3) == 3
+        ccall(:jl_stop_live_image, Cvoid, ())
+        # other threads that compile and allocate, and so take locks
+        done = Threads.Atomic{Bool}(false)
+        busy = map(1:2) do i
+            Threads.@spawn while !done[]
+                Core.eval(Module(), :(f(x) = [x, $i]; f(1)))
+            end
+        end
+        @assert save(apply, Mine(), 3) isa Core.SimpleVector # no other session has the type
+        for (file, x) in zip(ARGS, (3, 3.0))
+            write(file, save(caller, x)::Vector{UInt8})
+        end
+        done[] = true
+        foreach(wait, busy)
+        """
+    load_script = setup * raw"""
+        ARGS[1] == "redefine" && @eval LiveImagePkg offset(x) = 100
+        for file in ARGS[2:end]
+            data = read(file)
+            sv = ccall(:jl_restore_live_image, Any, (Ptr{UInt8}, Csize_t, Any, Cstring), data, length(data), mods, file)
+            sv isa Exception && throw(sv)
+            Base.ReinferUtils.insert_backedges_typeinf(sv[3])
+        end
+        inferred = Any[]
+        ccall(:jl_set_newly_inferred, Cvoid, (Any,), inferred)
+        results = (caller(3), caller(3.0))
+        ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+        print(results, " ", any(ci -> Base.get_ci_mi(ci).def.module === LiveImagePkg, inferred))
+        """
+    files = [joinpath(load_path, "live$i.ji") for i in 1:2]
+    exename = addenv(`$(Base.julia_cmd()) --startup-file=no --threads=4`,
+                     "JULIA_DEPOT_PATH" => join(DEPOT_PATH, Sys.iswindows() ? ';' : ':'),
+                     "JULIA_LOAD_PATH" => load_path)
+    @test success(pipeline(`$exename -e $save_script $files`; stderr))
+    @test readchomp(`$exename -e $load_script keep $files`) == "(9, 9.0) false"
+    @test readchomp(`$exename -e $load_script keep`) == "(9, 9.0) true"
+    # the edges reject what called the old method
+    @test readchomp(`$exename -e $load_script redefine $files`) == "(207, 207.0) true"
+    write(files[1], read(files[1])[1:end÷2])
+    @test !success(pipeline(`$exename -e $load_script keep $files`; stderr=devnull))
+end
+
 finish_precompile_test!()
 if original_num_precompile_tasks === nothing
     delete!(ENV, "JULIA_NUM_PRECOMPILE_TASKS")

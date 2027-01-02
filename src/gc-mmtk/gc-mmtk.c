@@ -287,8 +287,7 @@ JL_DLLEXPORT void jl_gc_enable_from_nonmutator(int on)
             } else if (result == MMTK_DISABLE_COLLECTION_RETRY) {
                 // This thread isn't a registered mutator, so there's no safepoint to cooperate with by
                 // stopping itself.
-                // pass NULL as a special token to indicate we are running on an unmanaged task
-                jl_safepoint_wait_gc(NULL);
+                jl_safepoint_wait_gc();
                 jl_cpu_pause();
             } else {
                 assert(result == MMTK_DISABLE_COLLECTION_WAIT_FOR_NEW_GC_EPOCH);
