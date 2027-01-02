@@ -2103,6 +2103,54 @@ end
     (isdefined(@__MODULE__, :f))
     """) == true
 
+    # The body function of a global method with keyword arguments stays in the loop
+    # with that method, because its signature has the same types (#36484)
+    @test JuliaLowering.include_string(@newmod(), """
+    struct S end
+    for T in (Int, String)
+        (::S)(x::T, y::T=x; k::Vector{T}=[x], kws...) = (T, y, k, (; kws...))
+        global f(x::T; k=1) = (T, k)                # `f` is new, too
+        global g(x::Vector{U}; k=1) where {U<:T} = (T, U, k)
+    end
+    (S()(1), S()("a", "b"; k=["c"], z=2), f(1), f("a", k=2), g([1]), g(["a"], k=2))
+    """) == ((Int, 1, [1], (;)), (String, "b", ["c"], (; z=2)),
+             (Int, 1), (String, 2), (Int, Int, 1), (String, String, 2))
+    # types that are defined or assigned in the loop
+    @test JuliaLowering.include_string(@newmod(), """
+    for i in 1:2
+        struct A end
+        local T = (Int, String)[i]      # captured and assigned twice, so it's boxed
+        T = Vector{T}
+        global U = (Int, String)[i]
+        global f(::A, x::T; k=i) = (T, k)
+        global f(::A, x::U; k=i) = k
+    end
+    (f(A(), [1]), f(A(), ["a"]), f(A(), 1), f(A(), "a"))
+    """) == ((Vector{Int}, 1), (Vector{String}, 2), 1, 2)
+    # The closures in the body are still lifted, but the typevars aren't
+    @test JuliaLowering.include_string(@newmod(), """
+    for F in (Float32, Float64)
+        global f(x::Vector{S}; k=2) where {S<:F} = [S(k)*y for y in x]
+        global g(x::V; k=1) where {S<:F, V<:AbstractVector{S}} =
+            (h(y::U; j=k) where {U<:S} = (() -> (F, S, U, V, j))(); h(x[1]))
+        global f(x::Vector{S}) where {S<:Complex{F}} = [S(2)*y for y in x]
+    end
+    (f(Float32[1]), f([1.0], k=3), f([1.0im]), g(Float32[1]), g([1.0], k=2))
+    """) == (Float32[2], [3.0], [2.0im],
+             (Float32, Float32, Float32, Vector{Float32}, 1),
+             (Float64, Float64, Float64, Vector{Float64}, 2))
+    @test length(methods(JuliaLowering.include_string(@newmod(), """
+    for i in 1:0
+        global f(; k=1) = k
+    end
+    for i in 1:2
+        global g(x::T; k=i) where {T} = (() -> (T, k))()
+    end
+    @assert !isdefined(@__MODULE__, :f)
+    @assert g(1) == (Int, 2)
+    g
+    """))) == 1
+
     # short-form (broken in flisp)
     @test JuliaLowering.include_string(@newmod(), """
     if false
@@ -2123,8 +2171,7 @@ end
     (isdefined(@__MODULE__, :f))
     """) == true
 
-    # The body of `f` is a closure's method.  Its signature and the type of `y` are
-    # evaluated in front of the loop, and need `f` and `g`.
+    # The type of `y` is evaluated in front of the loop, and needs `g`.
     @test JuliaLowering.include_string(@newmod(), """
     let i = 0
         while (global g() = i; (i += 1) < 3)
@@ -2135,12 +2182,13 @@ end
     f(k=y())
     """) == 3
     # must not declare the type `A` as a function
-    @test_throws UndefVarError JuliaLowering.include_string(@newmod(), """
+    @test JuliaLowering.include_string(@newmod(), """
     for i in 1:1
         struct A; x; end
         A(; x) = A(x)
     end
-    """)
+    A(x=1).x
+    """) == 1
 end
 
 # A function definition is treated as an assignment to a name

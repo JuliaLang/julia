@@ -2368,7 +2368,9 @@ static void method_overwrite(jl_typemap_entry_t *newentry, jl_method_t *oldvalue
     jl_typename_t *tn = jl_nth_argument_datatypename(oldvalue->sig, 1);
     if (jl_kwcall_type && tn == jl_kwcall_type->name)
         tn = jl_nth_argument_datatypename(oldvalue->sig, 3);
-    int anon = tn && is_anonfn_typename(jl_symbol_name(tn->name));
+    // The body function of a method with keyword arguments has such a name, too, but it
+    // is only overwritten together with that method.
+    int anon = tn && is_anonfn_typename(jl_symbol_name(tn->name)) && method->nkw == 0;
     if ((jl_options.warn_overwrite == JL_OPTIONS_WARN_OVERWRITE_ON) ||
         (jl_options.incremental && jl_generating_output()) || anon) {
         JL_STREAM *s = JL_STDERR;

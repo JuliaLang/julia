@@ -8,6 +8,9 @@ struct ClosureInfo
     # associated field in the closure type.
     field_inds::Dict{IdTag,Int}
     capt_sp::Vector{SyntaxTree}
+    # True for the keyword body function of a global function.  Its methods are
+    # defined where those of the global function are, and not lifted out of a loop.
+    is_global_kw_body::Bool
 end
 
 mutable struct ClosureConversionCtx <: AbstractLoweringContext
@@ -444,8 +447,10 @@ function convert_local_function_decl(ctx, ex)
         push!(ctx.toplevel_stmts, @ast ctx ex (::latestworld_if_toplevel))
         define_clstruct = nothing
     end
+    is_global_kw_body = numchildren(ex) == 2 && ex[2].value::Bool
     ctx.closure_infos[ck] =
-        ClosureInfo(ck, global_clstruct, field_syms, field_inds, capt_sp)
+        ClosureInfo(ck, global_clstruct, field_syms, field_inds, capt_sp,
+                    is_global_kw_body)
     type_params = mapsyntax(capt_sp) do sp
         is_self_captured(ctx, sp) ? captured_var_access(ctx, sp) : sp
     end
@@ -507,7 +512,9 @@ end
 # desugaring).  For top-level `st`, this means setting up a new `toplevel_stmts`
 # catcher for all children of `st` to add to.  Otherwise, expressions use their
 # parent's catcher.  An exception to "as little as necessary" is made for loops
-# for performance reasons.
+# for performance reasons: the types and methods of closures are lifted out of a
+# top-level loop.  Methods of global functions stay in the loop, together with those
+# of their keyword body functions, whose signatures contain the same types.
 function map_cl_convert(ctx::ClosureConversionCtx, ex)
     if !ctx.toplevel
         mapchildren(e->_convert_closures(ctx, e), ex)
@@ -672,8 +679,8 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             haskey(ctx.closure_bindings, closure_key(ctx, ex[1])) ?
             @ast(ctx, ex[1], (::nothing)) : _convert_closures(ctx, ex[1])
         sig = _convert_closures(ctx, ex[2])
-        if isnothing(cr) && !ctx.toplevel
-            # A global method in a loop stays there with its typevars, but the
+        if !ctx.toplevel && (isnothing(cr) || cr.is_global_kw_body)
+            # A method that stays in a loop does so with its typevars, but the
             # methods of the closures in its body are lifted out of the loop
             # (see `map_cl_convert`), so they can't use these typevars.
             foreach(sp->delete!(ctx.sp_typevars, syntax_id(sp)), sps)
@@ -709,15 +716,18 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
         name = ex[1]
         is_closure = head(name) == :bindingid && get_binding(ctx, name).kind === :local
         cap_rewrite = is_closure ? ctx.closure_infos[closure_key(ctx, name)] : nothing
-        # The signature of a local method is evaluated at top level (see below), so a
+        # The methods of a local function are moved to top level, but not those of the
+        # keyword body function of a global function, which stay with its methods.
+        is_lifted = is_closure && !cap_rewrite.is_global_kw_body
+        # The signature of a lifted method is evaluated at top level (see below), so a
         # method defined in it can stay in place, after the variables that it uses.
         ctx2 = ClosureConversionCtx(
             ctx.bindings, ctx.mod,
             ctx.closure_bindings, cap_rewrite,
             ctx.top_bindings, ctx.lambda_bindings, ctx.sp_typevars,
-            ctx.toplevel || is_closure, true, ctx.toplevel_pure, ctx.toplevel_stmts,
+            ctx.toplevel || is_lifted, true, ctx.toplevel_pure, ctx.toplevel_stmts,
             ctx.closure_infos, ctx.closure_structs,
-            ctx.moved || is_closure && !ctx.toplevel, ctx.loop_functions,
+            ctx.moved || is_lifted && !ctx.toplevel, ctx.loop_functions,
             ctx.declared_locals, ctx.early_locals, ctx.types_in_conversion)
         tvs = map_cl_convert(ctx2, ex[2])
         assign_fname = !is_closure ? nothing : let ck = closure_key(ctx, name)
@@ -729,7 +739,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
                 convert_assignment(ctx, @ast ctx ex [:(=) name cl_ssa])
             end
         end
-        if is_closure && !ctx.toplevel
+        if is_lifted && !ctx.toplevel
             push!(ctx2.toplevel_stmts, tvs)
             push!(ctx2.toplevel_stmts, map_cl_convert(ctx2, ex[3]))
             @ast ctx ex [:block assign_fname (::tombstone)]
@@ -758,7 +768,7 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             closure_type_fields(ctx, ex, closure_binds, true)
 
         capture_rewrites = ClosureInfo(
-            ck, ex #=unused=#, field_syms, field_inds, capt_sp)
+            ck, ex #=unused=#, field_syms, field_inds, capt_sp, false)
         # Collect the top-level code from the lambda here.  `map_cl_convert` does it for
         # other expressions, but isn't called for an opaque closure.
         toplevel_stmts = ctx.toplevel ? SyntaxList() : ctx.toplevel_stmts

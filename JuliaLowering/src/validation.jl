@@ -1331,6 +1331,9 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # Declare a zero-method generic function with global `name` or creates a
     # closure object and assigns it to the local `name`.
     [:function_decl x] -> vst2_ident(vcx, x)
+    # As above for the keyword body function `x` of a function.  `is_global` (an
+    # `:isglobal` form or a Bool) tells if that function is global.
+    [:function_decl x is_global] -> vst2_ident(vcx, x) & vst2(vcx, is_global)
     # Evaluates to the type of the function or closure with given `name`
     [:function_type x] -> vst2(vcx, x)
     [:method mtable argtypes lam] -> !vcx.in_method_defs ?
