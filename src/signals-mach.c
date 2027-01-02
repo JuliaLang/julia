@@ -303,8 +303,10 @@ int is_write_fault(host_exception_state_t exc_state) {
 
 static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread_state_t *state, jl_value_t *exception)
 {
-    if (ptls2->safe_restore) {
-        jl_longjmp_in_thread(thread, state, *ptls2->safe_restore, 1);
+    jl_jmp_buf *saferestore = ptls2->safe_restore;
+    if (saferestore) {
+        ptls2->safe_restore = NULL; // see `segv_handler` in signals-unix.c
+        jl_longjmp_in_thread(thread, state, *saferestore, 1);
     }
     else {
         assert(exception);
@@ -399,6 +401,7 @@ static void segv_handler(int sig, siginfo_t *info, void *context) JL_CANSAFEPOIN
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or jl_unwind_stepn
+        jl_set_safe_restore(NULL); // see `segv_handler` in signals-unix.c
         jl_longjmp_in_state((host_thread_state_t*)jl_to_bt_context(context), jl_to_float_state(context), *saferestore, 1);
         return;
     }

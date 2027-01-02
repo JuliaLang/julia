@@ -532,6 +532,8 @@ JL_NO_ASAN static void segv_handler(int sig, siginfo_t *info, void *context) JL_
     assert(sig == SIGSEGV || sig == SIGBUS);
     jl_jmp_buf *saferestore = jl_get_safe_restore();
     if (saferestore) { // restarting jl_ or profile
+        // The code there sets the previous value. If there is another fault before that, don't jump there again.
+        jl_set_safe_restore(NULL);
         jl_longjmp_in_ctx(sig, context, *saferestore, 1);
         return;
     }
