@@ -105,6 +105,16 @@ function _irrational_to_float(::Type{T}, x::AbstractIrrational, r::RoundingMode)
 end
 (::Type{T})(x::AbstractIrrational, r::RoundingMode) where {T<:Union{Float32,Float64}} = _irrational_to_float(T, x, r)
 
+# The definition of `x` may round more than once, and in either direction, so evaluating it with the
+# rounding mode `r` is not enough. Use extra bits, then round once. Constants that MPFR computes
+# have a more specific method.
+function Base.BigFloat(x::AbstractIrrational, r::MPFR.MPFRRoundingMode; precision::Integer=precision(BigFloat))
+    y = setprecision(BigFloat, precision + 64) do
+        BigFloat(x)::BigFloat
+    end
+    return BigFloat(y, r; precision)
+end
+
 float(::Type{<:AbstractIrrational}) = Float64
 
 # `x - T(x)` would be computed in the precision of `T`, where it is zero
