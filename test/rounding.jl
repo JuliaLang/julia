@@ -416,9 +416,10 @@ end
     end
 end
 
-@testset "rounding for F32/F64" begin
-    for T in [Float32, Float64]
+@testset "rounding for F16/F32/F64 (#55926)" begin
+    for T in [Float16, Float32, Float64]
         old = rounding(T)
+        @test old == RoundNearest
         Base.Rounding.setrounding_raw(T, Base.Rounding.JL_FE_TOWARDZERO)
         @test rounding(T) == RoundToZero
         @test round(T(2.7)) == T(2.0)
