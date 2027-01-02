@@ -1755,6 +1755,19 @@ module JSON54872_public
 public tryparse
 end # JSON54872_public
 
+# Modules that are accessed through a module that uses them (#56812)
+module Uses56812
+module SameName
+export SameName
+struct SameName end
+end # SameName
+
+using ..JSON54872.Parser
+module Inner
+using ..SameName
+end # Inner
+end # Uses56812
+
 @testset "warn_on_non_owning_accesses AST transform" begin
     @test REPL.has_ancestor(JSON54872.Parser, JSON54872)
     @test !REPL.has_ancestor(JSON54872, JSON54872.Parser)
@@ -1797,6 +1810,16 @@ end # JSON54872_public
     record = only(test_logger.logs)
     @test record.level == Warn
     @test record.message == "tryparse is defined in Base and is not public in $JSON54872"
+
+    # If the name is itself a module, the warning does not say that the module is defined in itself
+    for (ex, msg) in (
+            :(Uses56812.Parser) => "Parser is defined in $JSON54872 and is not public in $Uses56812",
+            :(JSON54872.Base) => "Base is a separate module and is not public in $JSON54872",
+            # a type with the name of its module is defined in that module
+            :(Uses56812.Inner.SameName) =>
+                "SameName is defined in $Uses56812.SameName and is not public in $Uses56812.Inner")
+        @test_logs (:warn, msg) REPL.warn_on_non_owning_accesses(@__MODULE__, Base.expr_to_syntax(ex))
+    end
 
     # However JSON54872_public has `tryparse` declared public
     warnings = REPL.collect_qualified_access_warnings(@__MODULE__, quote
