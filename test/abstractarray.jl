@@ -1202,6 +1202,15 @@ end
     # out-of-range indices are filled with the default
     @test get([1, 2, 3], 0:4, -1) == [-1, 1, 2, 3, -1]
     @test get([1 2; 3 4], 0:5, -1) == [-1, 1, 3, 2, 4, -1]
+    # also between valid indices, and if no index is valid
+    for A in ([10, 20], [10 20]), I in ([1, 9, 2], [9, 2, 0, 0, 1, 9], [8, 9], Int[])
+        @test get!(fill(7, length(I)), A, I, -1) == [get(A, i, -1) for i in I]
+    end
+    # the output may be the source or the vector of indices
+    X = [1, 2, 3, 4]
+    @test get!(X, X, 2:5, -1) === X == [2, 3, 4, -1]
+    @test get!(X, X, [3, 9, 1, 2], -2) === X == [4, -2, 2, 3]
+    @test get!(X, [10, 20, 30], X, 0) === X == [0, 0, 20, 30]
 end
 
 @testset "IndexStyle for various types" begin

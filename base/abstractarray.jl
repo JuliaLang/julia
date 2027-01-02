@@ -1669,23 +1669,11 @@ get(f::Callable, A::AbstractArray, i::Integer) = checkbounds(Bool, A, i) ? A[i] 
 get(f::Callable, A::AbstractArray, I::Tuple{}) = checkbounds(Bool, A) ? A[] : f()
 get(f::Callable, A::AbstractArray, I::Dims) = checkbounds(Bool, A, I...) ? A[I...] : f()
 
-function get!(X::AbstractVector{T}, A::AbstractVector, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
-    # 1d is not linear indexing
-    ind = findall(in(axes1(A)), I)
-    isempty(ind) && return fill!(X, default)
-    X[ind] = A[I[ind]]
-    Xind = axes1(X)
-    fill!(view(X, first(Xind):first(ind)-1), default)
-    fill!(view(X, last(ind)+1:last(Xind)), default)
-    X
-end
 function get!(X::AbstractArray{T}, A::AbstractArray, I::Union{AbstractRange,AbstractVector{Int}}, default::T) where T
-    # Linear indexing
-    ind = findall(in(1:length(A)), I)
-    isempty(ind) && return fill!(X, default)
-    X[ind] = A[I[ind]]
-    fill!(view(X, firstindex(X):first(ind)-1), default)
-    fill!(view(X, last(ind)+1:lastindex(X)), default)
+    ind = findall(in(eachindex(IndexLinear(), A)), I)
+    vals = A[I[ind]] # before `fill!`, because `X` may share memory with `A` or `I`
+    fill!(X, default)
+    X[ind] = vals
     X
 end
 
