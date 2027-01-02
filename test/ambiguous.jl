@@ -688,6 +688,7 @@ module BottomFixedArity
     k(::Type{Union{}}, ::Int) = 0
     k(::Type{<:X}, ::Float64) = "X"
     k(::Type{<:X}, ::Int, ::Int) = "XX"
+    struct A{T>:Int} end
     for i in 1:8
         Y = Symbol(:Y, i)
         @eval abstract type $Y end
@@ -699,6 +700,12 @@ end
     @test BottomFixedArity.k(Union{}, 1.0) == "X"
     ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{<:AbstractString}, Any}, -1, world)
     @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Float64)) in [m.method for m in ms]
+    # there are such calls even if a bound isn't valid for `T = Union{}`
+    ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{T}, S} where {T<:AbstractString, S>:BottomFixedArity.A{T}}, -1, world)
+    @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Float64)) in [m.method for m in ms]
+    # `S` isn't used, but its bound isn't valid for `T = Union{}`
+    @test_warn "declares type variable S but does not use it" @eval BottomFixedArity k(::Type{T}, ::Int) where {T, S<:A{T}} = "S"
+    @test BottomFixedArity.k(Int, 1) == "S"
     @test BottomFixedArity.k(Union{}, 1, 2) == "XX"
     ms = Base._methods_by_ftype(Tuple{typeof(BottomFixedArity.k), Type{<:AbstractString}, Int, Vararg{Any}}, -1, world)
     @test which(BottomFixedArity.k, (Type{<:BottomFixedArity.X}, Int, Int)) in [m.method for m in ms]

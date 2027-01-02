@@ -4194,3 +4194,33 @@ let A = Tuple{Vector, Vararg{XInvariantWhere{4,Tuple{X,X} where X>:Real}}},
     @test Tuple{Vector{Int}} <: typeintersect(A, B)
     @test Tuple{Vector{Int}} <: typeintersect(B, A)
 end
+
+# Calls that match a bound that isn't a valid type are in the intersection
+@test typeintersect(Tuple{Vector{T}, Ref{>:Complex{T}}} where T, Tuple{Vector{String}, Ref}) == Tuple{Vector{String}, Ref}
+@test typeintersect(Tuple{Val{N}, Ref{>:N}} where N, Tuple{Val{1}, Ref}) == Tuple{Val{1}, Ref}
+@test Tuple{Val{1}, Pair{1,1}} <: typeintersect(Tuple{Val{N}, Pair{N,<:N}} where N, Tuple{Val, Pair{1}})
+@test Tuple{Val{1}, Pair{1,1}} <: typeintersect(Tuple{Val{N}, Pair{S,T} where {S, T<:Union{N,Int}}} where N, Tuple{Val{1}, Pair})
+@test Tuple{Val{0}, Vector{Tuple{}}} <: typeintersect(Tuple{Val{N}, Vector{NTuple{N,S} where S<:N}} where N, Tuple{Val{0}, Vector})
+@test Tuple{Val{1}, 1} <: typeintersect(Tuple{Val{1}, T} where {S, T>:S}, Tuple{Val{N}, N} where N)
+@test intersection_env(Tuple{Type{3}}, Tuple{Type{Union{T,S}}} where {T, S})[1] == Tuple{Type{3}}
+let S = Tuple{Ref{X}, Val{-1}, Ref{X}} where X
+    @test Tuple{Ref{Any}, Val{-1}, Ref{Any}} <: typeintersect(S, Tuple{Ref{B}, Val{N}, Ref{B}} where {N, B>:NTuple{N,Int}})
+end
+# `Union{}` isn't above the invalid `Complex{String}`
+@test typeintersect(Tuple{Vector{T}, Ref{S}} where {T, Complex{T}<:S<:Union{Complex{T}, Vector{Complex{T}}}}, Tuple{Vector{String}, Ref}) === Union{}
+@test typeintersect(Tuple{Vector{T}, Val{N}, Ref{S}} where {N, T, Complex{T}<:S<:Complex{N}}, Tuple{Vector{String}, Val{1}, Ref}) != Tuple{Vector{String}, Val{1}, Ref{Union{}}}
+# Only `Union{}` is below an invalid bound, and `Tuple{Union{}}` has no instances
+@test typeintersect(Tuple{Val{N}, Ref{S}} where {N, Int<:S<:N}, Tuple{Val{1}, Ref}) === Union{}
+@test typeintersect(Tuple{Val{N}, NTuple{N,S} where S<:Complex{N}} where N, Tuple{Val{1}, Any}) === Union{}
+# A type without instances can still be the parameter of another type
+@test Tuple{Vector{Union{}}, Vector{Tuple{S} where S<:Union{}}} <: typeintersect(Tuple{Vector{T}, Vector{<:(Tuple{S} where S<:T)}} where T, Tuple{Vector{Union{}}, Vector})
+@test typeintersect(Tuple{Val{T}, Val{Tuple{S,Ref{S}} where S<:T}} where T, Tuple{Val{Union{}}, Val}) != Union{}
+# `XInvalidLower{String,Ref{Any}}` and `XInvalidUpper{String,Ref{Union{}}}` can't exist
+struct XInvalidLower{A, B<:(Ref{>:Complex{A}})} end
+struct XInvalidUpper{A, B<:(Ref{<:Complex{A}})} end
+@test typeintersect(Tuple{Vector{A}, XInvalidLower{A,Ref{Any}}} where A, Tuple{Vector{String}, XInvalidLower}) === Union{}
+@test typeintersect(Tuple{Vector{A}, XInvalidUpper{A,Ref{Union{}}}} where A, Tuple{Vector{String}, XInvalidUpper}) === Union{}
+
+# A value that isn't a type can't be in a `Union`
+@test typeintersect(Tuple{Any, Any, Val{:q}}, Tuple{Union{T,Int}, Union{T,Type}, Val{T}} where T) == Tuple{Int, Type, Val{:q}}
+@test _type_intersect(Tuple{Val{:q}, Union{T,S}} where {T, S}, Tuple{Val{T}, T} where T) == Tuple{Val{:q}, :q}
