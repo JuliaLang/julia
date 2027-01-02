@@ -3325,6 +3325,59 @@ let A = SMatrix62001{2,2,Float64,4}((1.0, 2.0, 3.0, 4.0))
         Tuple{typeof(StaticKernel62001{2,Float64}(A)),Int,Int})) === Float64
 end
 
+# A type parameter written as `Vector` can be the equal, but not identical type
+# `Vector{S} where S`, if a type with that parameter was made first.
+struct ParamSpelling{B,T} end
+abstract type AbstractParamSpelling{B,T} end
+struct SubParamSpelling{B,T} <: AbstractParamSpelling{B,T} end
+const EqualVector = Vector{S} where S
+@test EqualVector == Vector && EqualVector !== Vector
+ParamSpelling{Int,EqualVector}
+SubParamSpelling{Int,EqualVector}
+param_spelling_type(::Type{ParamSpelling{B,T}}) where {B,T} = T
+param_spelling_value(::ParamSpelling{B,T}) where {B,T} = T
+param_spelling_bound(::S) where {B,T,S<:ParamSpelling{B,T}} = T
+param_spelling_super(::AbstractParamSpelling{<:Any,T}) where {T} = T
+param_spelling_both(::Type{T}, ::ParamSpelling{B,T}) where {B,T} = T
+param_spelling_element(::Type{T}, ::T) where {T} = T
+param_spelling_vararg(::ParamSpelling{<:Any,T}...) where {T} = T
+param_spelling_union(::Union{Type{T},ParamSpelling{<:Any,T}}) where {T} = T
+param_spelling_union(::Union{Type{T},ParamSpelling{<:Any,T}}, ::Type{T}) where {T} = T
+param_spelling_types(::Type{T}, ::Type{T}, ::Type{T}) where {T} = T
+let x = ParamSpelling{Int,Vector}(), y = SubParamSpelling{Int,Vector}()
+    @test typeof(x).parameters[2] === EqualVector
+    f1(r) = param_spelling_type(ParamSpelling{typeof(r[]),Vector}) === Vector
+    @test f1(Ref{Any}(1)) === (param_spelling_type(ParamSpelling{Int,Vector}) === Vector) === false
+    f2(r) = param_spelling_value(r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f2(Ref{Any}(x))
+    f3(r) = param_spelling_bound(r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f3(Ref{Any}(x))
+    f4(r) = param_spelling_super(r[]::SubParamSpelling{<:Any,Vector}) === Vector
+    @test !f4(Ref{Any}(y))
+    f5(r) = param_spelling_both(Vector, r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f5(Ref{Any}(x))
+    f6(r) = param_spelling_element(r[]::Type{Vector}, [1]) === Vector
+    @test !f6(Ref{Any}(EqualVector))
+    f7(r) = param_spelling_vararg(r[]::ParamSpelling{<:Any,Vector}, r[]::ParamSpelling{<:Any,Vector}) === Vector
+    @test !f7(Ref{Any}(x))
+    f8(r) = param_spelling_union(r[]::Type{typeof(Union{})}) === typeof(Union{})
+    @test !f8(Ref{Any}(Type{Union{}}))
+    # an argument can be any spelling of a type, even one that is not kept as a parameter
+    A1, A2 = (Array{S,N} where {S,N}), (Array{R,N} where {R,N})
+    @test Array == A1 == A2 && Array !== A1 !== A2 !== Array
+    f9(r) = param_spelling_union(r[]::Type{Array}, Array) === Array
+    @test !f9(Ref{Any}(A1))
+    f10(r, s) = param_spelling_types(Array, r[]::Type{Array}, s[]::Type{Array}) === Array
+    @test f10(Ref{Any}(A1), Ref{Any}(A2)) === (param_spelling_types(Array, A1, A2) === Array)
+end
+# a parameter that has one usual spelling, and those of a closed type, stay constants
+for T in (Int, Any, Array, Vector{Int}, Tuple{Int,String}, Union{Int,Missing})
+    @test Base.infer_return_type(param_spelling_value, (ParamSpelling{B,T} where B,)) === Core.TypeEgal{T}
+    @test Base.infer_return_type(param_spelling_type, (Type{ParamSpelling{B,T}} where B,)) === Core.TypeEgal{T}
+end
+@test Base.infer_return_type(param_spelling_value, (ParamSpelling{Int,Vector},)) === Core.TypeEgal{EqualVector}
+@test Base.infer_return_type(param_spelling_value, (ParamSpelling{B,Vector} where B,)) === Type{Vector}
+
 # Test that Conditional doesn't get widened to Bool too quickly
 f25261() = (1, 1)
 f25261(s) = i == 1 ? (1, 2) : nothing
