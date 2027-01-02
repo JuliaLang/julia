@@ -889,9 +889,15 @@ static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size)
     host_thread_state_t state;
     // another thread may be about to change the state for a reset or an abandonment
     pthread_mutex_lock(&ctx_rewrite_lock);
-    if (!jl_thread_suspend_and_get_state2(0, &state)) {
-        // thread 0 is gone? just do the signal ourself
-        jl_raise(signo);
+    while (1) {
+        if (!jl_thread_suspend_and_get_state2(0, &state)) {
+            // thread 0 is gone? just do the signal ourself
+            jl_raise(signo);
+        }
+        if (!jl_thread0_waits_for_gc(ptls2))
+            break;
+        jl_thread_resume(0);
+        uv_sleep(1);
     }
 
     jl_exit_thread0_commit(ptls2);
