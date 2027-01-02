@@ -283,3 +283,19 @@ end
         end
     end
 end
+
+# Also if flisp lowers the call, as it does for JuliaLowering itself in the system image
+@testset "@mknode stores the location of the call" begin
+    loc = LineNumberNode(123, :myfile)
+    ex = Expr(:macrocall, var"@mknode", loc, @ast_ 1::value)
+    @test fl_eval(Module(), ex).jl_source == loc
+    @test jl_eval(Module(), ex).jl_source == loc
+    # A backtrace has the line of the call, too. This one fails, as 1 is no node.
+    ex = Expr(:tuple, 1, Expr(:macrocall, var"@mknode", loc, 1))
+    ex = Expr(:function, :(f()), Expr(:block, LineNumberNode(1, :myfile), ex))
+    for ev in (fl_eval, jl_eval)
+        f = ev(Module(), ex)
+        bt = try Base.invokelatest(f) catch; stacktrace(catch_backtrace()) end
+        @test any(fr -> fr.file === :myfile && fr.line == 123, bt)
+    end
+end

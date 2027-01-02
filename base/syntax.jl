@@ -249,7 +249,8 @@ macro mknode(attrs, old)
     end
     out_args = Vector(undef, fieldcount(Syntax))
     for (i, n) in enumerate(fieldnames(Syntax))
-        out_args[i] = (DEBUG_LOWERING && n === :jl_source) ? __source__ :
+        # flisp would turn an unquoted location into `nothing`
+        out_args[i] = (DEBUG_LOWERING && n === :jl_source) ? QuoteNode(__source__) :
             n === :source ? old_gs :
             Expr(:(.), old_gs, QuoteNode(n))
     end
@@ -271,7 +272,8 @@ macro mknode(attrs, old)
 
     out = Expr(:let,
                Expr(:block, Expr(:(=), old_gs, old)),
-               Expr(:block, Expr(:call, Syntax, out_args...)))
+               # flisp takes the line of the call, for backtraces, from the unquoted location
+               Expr(:block, __source__, Expr(:call, Syntax, out_args...)))
     DEBUG_LOWERING && (out.args[end] = Expr(:call, _debug_check_attrs, out.args[end]))
     esc(out)
 end
