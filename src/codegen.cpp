@@ -5885,7 +5885,7 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
         return emit_f_opfield(ctx, ret, f, argv, nargs, nullptr);
     }
 
-    else if (f == BUILTIN(_svec_len) && nargs == 1) {
+    else if (f == BUILTIN(_svec_len) && nargs == 1 && argv[1].typ == (jl_value_t*)jl_simplevector_type) {
         const jl_cgval_t &obj = argv[1];
         Value *len;
         if (obj.constant && jl_is_svec(obj.constant)) {
@@ -6237,9 +6237,13 @@ isdefined_unknown_idx:
     }
 
     else if (f == BUILTIN(compilerbarrier) && (nargs == 2)) {
-        emit_typecheck(ctx, argv[1], (jl_value_t*)jl_symbol_type, "compilerbarrier");
-        const jl_cgval_t &setting = argv[1];
-        if (setting.constant && setting.constant == (jl_value_t*)jl_symbol("blackbox")) {
+        jl_value_t *setting = argv[1].constant;
+        if (setting != (jl_value_t*)jl_symbol("type") &&
+            setting != (jl_value_t*)jl_symbol("const") &&
+            setting != (jl_value_t*)jl_symbol("conditional") &&
+            setting != (jl_value_t*)jl_symbol("blackbox"))
+            return false; // the runtime call throws the error for an invalid setting
+        if (setting == (jl_value_t*)jl_symbol("blackbox")) {
             const jl_cgval_t &obj = argv[2];
             if (obj.V) {
                 Value *V = obj.V;

@@ -2138,6 +2138,12 @@ loop_preserve_any_ea(10)
     @test Base.return_types() do; Base.blackbox(42); end |> only === Int
 end
 
+# invalid arguments of builtins that codegen inlines
+compilerbarrier_setting(setting) = Base.compilerbarrier(setting, 1)
+svec_len(x) = Core._svec_len(x)
+@test_throws ErrorException compilerbarrier_setting(:bogus)
+@test_throws TypeError svec_len("abc")
+
 # sret parameters must have an alignment attribute (required by LLVM LangRef).
 @testset "sret alignment attribute" begin
     struct SretAlignTest
