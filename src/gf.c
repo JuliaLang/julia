@@ -2592,7 +2592,9 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // since m2 was also a previous match over isect,
         // see if m was previously dominant over all m2
         // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
+        // (m2 can also be a method of the same signature that m replaced: it is still in the
+        // table, and m is more specific only because it is newer)
+        if (ambig && !jl_method_morespecific(m, m2)) {
             // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
             return 0;
         }
