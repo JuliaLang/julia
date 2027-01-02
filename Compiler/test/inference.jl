@@ -8537,6 +8537,15 @@ end === Union{}
 @test Base.infer_return_type((Symbol,Any,Any,Any)) do name, lb, ub, x
     TypeVar(name, lb, ub, x)
 end === Union{}
+@test Base.infer_exception_type((Symbol,Any,Any,Any)) do name, lb, ub, x
+    TypeVar(name, lb, ub, x)
+end === MethodError
+# unless somebody added a method that takes them
+struct TypeVarFourArgs end
+Core.TypeVar(::TypeVarFourArgs, a, b, c) = (a, b, c)
+@test Base.infer_return_type((TypeVarFourArgs,Int,Int,Int)) do x, a, b, c
+    TypeVar(x, a, b, c)
+end === Tuple{Int,Int,Int}
 
 @test Base.infer_return_type((Nothing,)) do x
     @atomic x.count += 1

@@ -3154,12 +3154,9 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
     # Improve some results with custom tfuncs,
     # now that we've inferred the target function to generate source code,
     # which might be needed for inlining / invoke / dispatch.
-    if f === TypeVar && !isvarargtype(argtypes[end])
+    if f === TypeVar && 2 ≤ la ≤ 4 && !isvarargtype(argtypes[end])
         # Manually look through the definition of TypeVar to
         # make sure to be able to get `PartialTypeVar`s out.
-        2 ≤ la ≤ 4 || return Future{CallMeta}(call, interp, sv) do _, _, _
-            return CallMeta(Bottom, Any, EFFECTS_THROWS, NoCallInfo())
-        end
         return Future{CallMeta}(call, interp, sv) do call, interp, sv
             local effects, exct
             n = argtypes[2]
