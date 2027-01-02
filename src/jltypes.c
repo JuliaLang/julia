@@ -4518,8 +4518,8 @@ static int inst_bounds(jl_value_t **lb, jl_value_t **ub, jl_typeenv_t *env, jl_t
             return 0;
         *lb = jl_bottom_type;
     }
-    if (nothrow == 2 && *lb == jl_bottom_type && has_value_member(*ub, env)) {
-        // The type variable can also have that value.
+    if (nothrow == 2 && (*lb == jl_bottom_type || jl_has_free_typevars(*lb)) && has_value_member(*ub, env)) {
+        // The type variable can also have that value, and so can a variable in the lower bound.
         *ub = (jl_value_t*)jl_any_type;
         return 1;
     }
