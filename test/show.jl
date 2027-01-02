@@ -3507,6 +3507,20 @@ let T = TypeVar(:T, Union{}, Integer), S = TypeVar(:S, Union{}, T)
         "$(curmod_prefix)MBoundedAlias2.U{T, S} where {T<:Integer, S<:T}"
 end
 
+# An alias isn't used if the type leaves a parameter open (`T` of `TupleA`), or if it can't be
+# applied to the parameters (`NestedA{Union{}, 0}`)
+module MUnusedAliasParam
+export A, TupleA, NestedA
+struct A{S, D} end
+const TupleA{T, N, D} = A{NTuple{N, T}, D}
+const NestedA{T, N} = A{NTuple{N, Tuple{T}}, Vector{T}}
+end
+let T = MUnusedAliasParam.A{Tuple{}, Vector{Union{}}},
+    str = "$(curmod_prefix)MUnusedAliasParam.A{Tuple{}, Vector{Union{}}}"
+    @test string(T) == str
+    @test string(Union{Nothing, T}) == "Union{Nothing, $str}"
+end
+
 for T in (Union{Int, Vector{Vector{C}} where C}, Union{Int, Vector{Vector{C}} where C<:Real},
           Union{Nothing, Matrix{Int}, Vector{Vector{C}} where C},
           Union{Nothing, Vector{Vector{C}} where C<:D} where D)
