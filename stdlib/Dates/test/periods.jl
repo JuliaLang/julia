@@ -554,6 +554,28 @@ end
     @test (h + ns < h -ms) == false
     @test (h  < h -ms) == false
     @test (h-ms  < h) == true
+    #Differences that are lost when the lengths are rounded to Float64
+    for long in (200d, 3000w, 100y, 1000y - 5q + 7m + 3w + h)
+        @test (long < long + ns) == true
+        @test (long + ns < long) == false
+        @test (-long < -long - ns) == false
+        @test (-long - ns < -long) == true
+    end
+    @test 834d + us + ns == 834d + 1001ns
+    @test (834d + us + ns < 834d + 1001ns) == false
+    @test (200d + ns < 4800h + ns) == false
+    @test (4800h + ns < 200d + ns) == false
+    @test (200d + ns < 4800h + 2ns) == true
+    @test maximum([200d + ns, Dates.CompoundPeriod(200d)]) == 200d + ns
+    @test sort([200d + ns, Dates.CompoundPeriod(200d)]) == [200d, 200d + ns]
+    #The largest lengths
+    periodtypes = (Year, Quarter, Month, Week, Day, Hour, Minute, Second, Millisecond, Microsecond, Nanosecond)
+    @test (sum(typemax, periodtypes) - ns < sum(typemax, periodtypes)) == true
+    @test (sum(typemin, periodtypes) < sum(typemin, periodtypes) + ns) == true
+    #Period types that are not from Dates
+    @test (Beat(1) + ns < d) == true
+    @test (d < Beat(1000) + ms) == true
+    @test (Beat(1000) + ms < d) == false
     #OtherPeriod
     @test (2y-m < 25m+1y) == true
     @test (2y < 25m+1y) == true
