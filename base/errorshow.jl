@@ -753,10 +753,21 @@ function show_shadowed_type_hint(io::IO, @nospecialize(f), san_arg_types_param::
             # don't print too many hints
             a_tn in reported && continue
             push!(reported, a_tn)
-            if !_resolves_to_self(e_tn) || !_resolves_to_self(a_tn)
+            if fullname(e_tn.module) == fullname(a_tn.module)
+                # The name can only refer to one of the two types. Look it up in the
+                # latest world, like `methods` does.
+                e_current = invokelatest(_resolves_to_self, e_tn)::Bool
+                a_current = invokelatest(_resolves_to_self, a_tn)::Bool
                 print(io, "\nHint: `")
                 show_unquoted(io, a_tn.module); print(io, ".", a_tn.name)
-                print(io, "` appears to have been redefined, and methods refer to the older definition.")
+                print(io, "` appears to have been redefined, and ")
+                if a_current && !e_current
+                    print(io, "methods refer to the older definition.")
+                elseif e_current && !a_current
+                    print(io, "an argument is an instance of the older definition.")
+                else
+                    print(io, "methods and an argument refer to different definitions.")
+                end
             else
                 print(io, "\nHint: You may have intended `")
                 show_unquoted(io, e_tn.module); print(io, ".", e_tn.name)

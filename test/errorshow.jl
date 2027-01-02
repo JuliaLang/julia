@@ -1509,6 +1509,29 @@ module TestShadowRedefB
     g(::Y) = 1
     struct Y end
 end
+module TestShadowRedefC
+    module Sub
+        struct X end
+    end
+    const x = Sub.X()
+    module Sub
+        struct X end
+    end
+    f(::Sub.X) = 1
+end
+module TestShadowRedefD
+    struct Z end
+    const z1 = Z()
+    const world1 = Base.get_world_counter()
+    struct Z; a; end
+    g2(::Z) = 1
+    struct Z; a; b; end
+    g3(::Z) = 1
+end
+# a module that its name doesn't refer to, though nothing was redefined
+const TestShadowUnbound = Module(:TestShadowSandbox)
+Core.eval(TestShadowUnbound, :(struct Foo end))
+Core.eval(TestShadowUnbound, :(f(::Foo) = 1))
 @testset "shadowed-type hint #41084" begin
     ex = try TestShadowedTypeHintA.f(TestShadowedTypeHintB.Foo()) catch e; e end
     s = sprint(Base.showerror, ex)
@@ -1527,13 +1550,37 @@ end
 
     ex = try TestShadowRedefA.f(TestShadowRedefA.Sub.X()) catch e; e end
     s = sprint(Base.showerror, ex)
-    @test occursin("appears to have been redefined", s)
+    @test occursin("appears to have been redefined, and methods refer to the older definition.", s)
     @test !occursin("rather than", s)
 
     ex = try TestShadowRedefB.g(TestShadowRedefB.Y()) catch e; e end
     s = sprint(Base.showerror, ex)
-    @test occursin("appears to have been redefined", s)
+    @test occursin("appears to have been redefined, and methods refer to the older definition.", s)
     @test !occursin("rather than", s)
+
+    # the argument has the older type
+    ex = try TestShadowRedefC.f(TestShadowRedefC.x) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Sub.X` appears to have been redefined, and an argument is an instance of the older definition.", s)
+    @test !occursin("methods refer to", s)
+
+    ex = try TestShadowRedefD.g3(TestShadowRedefD.z1) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Z` appears to have been redefined, and an argument is an instance of the older definition.", s)
+    # also if the error is shown in a world where that type was current
+    s = Base.invoke_in_world(TestShadowRedefD.world1, sprint, Base.showerror, ex)
+    @test occursin("an argument is an instance of the older definition.", s)
+
+    # neither type is current
+    ex = try TestShadowRedefD.g2(TestShadowRedefD.z1) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("Z` appears to have been redefined, and methods and an argument refer to different definitions.", s)
+
+    # nothing was redefined
+    ex = try TestShadowUnbound.f(TestShadowedTypeHintB.Foo()) catch e; e end
+    s = sprint(Base.showerror, ex)
+    @test occursin("You may have intended `Main.TestShadowSandbox.Foo` rather than", s)
+    @test !occursin("redefined", s)
 end
 
 # Test that implementation detail of include() is hidden from the user by default
