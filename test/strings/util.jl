@@ -831,3 +831,24 @@ end
     @test endswith(A, split(B, ' ')[end])
     @test endswith(A, 'g')
 end
+
+@testset "startswith(::IO, ::Base.Chars) EOF handling (#65803)" begin
+    io = IOBuffer("")
+    @test !startswith(io, 'a')
+    @test !ismarked(io)
+
+    io2 = IOBuffer("apple")
+    @test startswith(io2, 'a')
+    @test !ismarked(io2)
+    @test read(io2, String) == "apple"
+
+    io3 = IOBuffer("banana")
+    @test !startswith(io3, 'a')
+    @test !ismarked(io3)
+    @test read(io3, String) == "banana"
+
+    io4 = IOBuffer("xyz")
+    @test startswith(io4, ('x', 'y'))
+    @test !ismarked(io4)
+    @test read(io4, String) == "xyz"
+end

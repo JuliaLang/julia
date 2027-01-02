@@ -92,9 +92,13 @@ character, or a tuple/vector/set of characters.  See also [`peek`](@ref).
 """
 function startswith(io::IO, prefix::Base.Chars)
     mark(io)
-    c = read(io, Char)
-    reset(io)
-    return c in prefix
+    try
+        eof(io) && return false
+        c = read(io, Char)
+        return c in prefix
+    finally
+        reset(io)
+    end
 end
 function startswith(io::IO, prefix::UTF8String)
     mark(io)
