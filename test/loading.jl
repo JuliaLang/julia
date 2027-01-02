@@ -2422,7 +2422,7 @@ end
         write(joinpath(dir, "RetryParent", "src", "RetryParent.jl"), "module RetryParent end\n")
         extfile = joinpath(dir, "RetryParent", "ext", "RetryExt.jl")
         # fail before the module is created, so the retry reads the file again
-        write(extfile, "error(\"broken extension\")\nmodule RetryExt end\n")
+        write(extfile, "Base.cancel!(Main.source)\nerror(\"broken extension\")\nmodule RetryExt end\n")
         bodyextfile = joinpath(dir, "RetryParent", "ext", "RetryBodyExt.jl")
         write(bodyextfile, "module RetryBodyExt\nerror(\"broken extension body\")\nend\n")
         write(joinpath(dir, "RetryDep", "Project.toml"), """
@@ -2436,7 +2436,13 @@ end
             loads_broken() && error("broken package loaded")
             # a second load finds the partly defined module
             loads_broken() || error("the partly defined module was dropped")
-            using RetryParent, RetryDep
+            using RetryParent
+            # RetryExt cancels this task before it fails, and the error reports still have to work
+            source = Base.CancellationTokenSource()
+            push!(Base.package_callbacks, _ -> (sleep(0); error("broken callback")))
+            Base.ScopedValues.@with Base.CANCEL_TOKEN => Base.CancellationToken(source) Base.require(Main, :RetryDep)
+            empty!(Base.package_callbacks)
+            using RetryDep
             isext() = Base.get_extension(RetryParent, :RetryExt) isa Module
             isext() && error("extension loaded")
             write($(repr(bodyextfile)), "module RetryBodyExt\nfixed() = true\nend\n")
@@ -2466,6 +2472,7 @@ end
         @test ok
         @test count("Error during loading of extension RetryExt of RetryParent, use `Base.retry_load_extensions()` to retry", errtext) == 2
         @test occursin("broken extension", errtext)
+        @test occursin("broken callback", errtext)
         # the retry returns the partly defined module without reading the fixed file (#25720)
         @test_broken occursin("body extension reread: true", errtext)
         lines = split(String(take!(out)), '\n'; keepempty=false)
