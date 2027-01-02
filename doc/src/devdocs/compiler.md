@@ -13,11 +13,11 @@ It'll handle tracking the Julia value and the LLVM global,
 ensuring they are valid both for the current runtime and after deserialization.
 
 When emitted into the object file, these globals are stored as references
-in a large `gvals` table. This allows the deserializer to reference them by index,
+in a large `gvars` table. This allows the deserializer to reference them by index,
 and implement a custom manual mechanism similar to a Global Offset Table (GOT) to restore them.
 
 Function pointers are handled similarly.
-They are stored as values in a large `fvals` table.
+They are stored as values in a large `fvars` table.
 Like globals, this allows the deserializer to reference them by index.
 
 Note that `extern` functions are handled separately,

@@ -7,17 +7,17 @@ representing the data associated with a Julia object in memory. Absent any type 
 is simply an opaque pointer:
 
 ```c
-typedef struct jl_value_t* jl_pvalue_t;
+typedef struct _jl_value_t jl_value_t;
 ```
 
-Each `jl_value_t` struct is contained in a `jl_typetag_t` struct that contains metadata information
+Each `jl_value_t` struct is preceded by a `jl_taggedvalue_t` struct that contains metadata information
 about the Julia object, such as its type and garbage collector (gc) reachability:
 
 ```c
-typedef struct {
+struct _jl_taggedvalue_t {
     opaque metadata;
-    jl_value_t value;
-} jl_typetag_t;
+    // jl_value_t value;
+};
 ```
 
 The type of any Julia object is an instance of a leaf `jl_datatype_t` object. The `jl_typeof()`
@@ -32,14 +32,14 @@ A field can be accessed by calling one of the get-field methods:
 
 ```c
 jl_value_t *jl_get_nth_field_checked(jl_value_t *v, size_t i);
-jl_value_t *jl_get_field(jl_value_t *o, char *fld);
+jl_value_t *jl_get_field(jl_value_t *o, const char *fld);
 ```
 
 If the field types are known, a priori, to be all pointers, the values can also be extracted directly
 as an array access:
 
 ```c
-jl_value_t *v = value->fieldptr[n];
+jl_value_t *v = jl_data_ptr(value)[n];
 ```
 
 As an example, a "boxed" `uint16_t` is stored as follows:
@@ -70,10 +70,11 @@ on-demand, whenever a `jl_value_t` pointer is needed.
 
 Note that modification of a `jl_value_t` pointer in memory is permitted only if the object is
 mutable. Otherwise, modification of the value may corrupt the program and the result will be undefined.
-The mutability property of a value can be queried for with:
+The mutability property of a value can be queried for with the macro `jl_is_mutable`, which takes the type
+of the value:
 
 ```c
-int jl_is_mutable(jl_value_t *v);
+jl_is_mutable(jl_typeof(v))
 ```
 
 If the object being stored is a `jl_value_t`, the Julia garbage collector must be notified also.
@@ -101,7 +102,7 @@ The corresponding global `jl_datatype_t` objects are created by [`jl_init_types`
 
 ## Garbage collector mark bits
 
-The garbage collector uses several bits from the metadata portion of the `jl_typetag_t` to track
+The garbage collector uses several bits from the metadata portion of the `jl_taggedvalue_t` to track
 each object in the system. Further details about this algorithm can be found in the comments of
 the [garbage collector implementation in `gc-stock.c`](https://github.com/JuliaLang/julia/blob/master/src/gc-stock.c).
 
@@ -117,7 +118,7 @@ jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, uint32_t na);
 Although, [`isbits`](@ref) objects can be also constructed directly from memory:
 
 ```c
-jl_value_t *jl_new_bits(jl_value_t *bt, void *data)
+jl_value_t *jl_new_bits(jl_value_t *bt, const void *src);
 ```
 
 And some objects have special constructors that must be used instead of the above functions:
@@ -125,8 +126,9 @@ And some objects have special constructors that must be used instead of the abov
 Types:
 
 ```c
-jl_datatype_t *jl_apply_type(jl_datatype_t *tc, jl_tuple_t *params);
-jl_datatype_t *jl_apply_array_type(jl_datatype_t *type, size_t dim);
+jl_value_t *jl_apply_type(jl_value_t *tc, jl_value_t **params, size_t n);
+jl_value_t *jl_apply_array_type(jl_value_t *type, size_t dim);
+jl_value_t *jl_apply_tuple_type_v(jl_value_t **p, size_t np);
 ```
 
 While these are the most commonly used options, there are more low-level constructors too, which
@@ -136,26 +138,20 @@ of the Julia system image.
 
 Tuples:
 
+A tuple has no special representation: it is laid out like an immutable struct with the same field types.
+It can be created with `jl_new_structv()`, from its type and an array of its fields. The type is an instance of
+`jl_datatype_t` (for which `jl_tupletype_t` is another name) that is created by `jl_apply_tuple_type_v()`.
+
+As for any other immutable object, a tuple of an [`isbits`](@ref) type may be stored unboxed, or it may not
+be stored at all (if it is not being used in a generic context as a `jl_value_t*`).
+
+Simple vectors (`Core.SimpleVector`), which the runtime uses for lists such as the parameters of a type, are a
+length followed by an array of pointers to the elements:
+
 ```c
-jl_tuple_t *jl_tuple(size_t n, ...);
-jl_tuple_t *jl_tuplev(size_t n, jl_value_t **v);
-jl_tuple_t *jl_alloc_tuple(size_t n);
+jl_svec_t *jl_svec(size_t n, ...);
+jl_svec_t *jl_alloc_svec(size_t n);
 ```
-
-The representation of tuples is highly unique in the Julia object representation ecosystem. In
-some cases, a [`Base.tuple()`](@ref) object may be an array of pointers to the objects contained
-by the tuple equivalent to:
-
-```c
-typedef struct {
-    size_t length;
-    jl_value_t *data[length];
-} jl_tuple_t;
-```
-
-However, in other cases, the tuple may be converted to an anonymous [`isbits`](@ref) type and
-stored unboxed, or it may not be stored at all (if it is not being used in a generic context as a
-`jl_value_t*`).
 
 Symbols:
 

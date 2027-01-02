@@ -508,8 +508,8 @@ These symbols appear in the `head` field of [`Expr`](@ref)s in lowered form.
 
     Annotates the innermost loop that contains it. The optimizer moves it to the backward jump of
     that loop, and drops it together with that jump. Contains metadata that is passed to
-    `LowerSimdLoop` to either mark the inner loop of `@simd` expression, or to propagate information
-    to LLVM loop passes.
+    `LowerSIMDLoopPass` to either mark the inner loop of `@simd` expression, or to propagate
+    information to LLVM loop passes.
 
   * `gc_preserve_begin`
 
@@ -726,7 +726,7 @@ for important details on how to modify these fields safely.
 
   * `rettype`/`rettype_const`
 
-    The inferred return type for the `specFunctionObject` field, which (in most cases) is
+    The inferred return type for the `specptr` field, which (in most cases) is
     also the computed return type for the function in general.
 
   * `inferred`
@@ -734,19 +734,23 @@ for important details on how to modify these fields safely.
     May contain a cache of the inferred source for this function,
     or it could be set to `nothing` to just indicate `rettype` is inferred.
 
-  * `fptr`
+  * `invoke`
 
-    The generic jlcall entry point.
+    The generic entry point, a pointer to a function with the signature
+    `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs, jl_code_instance_t *codeinst)`.
+    Some significant values include:
 
-  * `jlcall_api`
+      * `NULL` - Not compiled yet
+      * `jl_fptr_args` - Calls `specptr`, which is a `JL_CALLABLE` `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
+      * `jl_fptr_const_return` - Constant (value stored in `rettype_const`)
+      * `jl_fptr_sparam` - Calls `specptr` with static parameters forwarded `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs, jl_svec_t *sparams)`
+      * `jl_fptr_interpret_call` - Run in interpreter
 
-    The ABI to use when calling `fptr`. Some significant ones include:
+    Any other value is usually a wrapper generated for this `CodeInstance`, which unboxes the arguments and calls `specptr`.
 
-      * 0 - Not compiled yet
-      * 1 - `JL_CALLABLE` `jl_value_t *(*)(jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
-      * 2 - Constant (value stored in `rettype_const`)
-      * 3 - With Static-parameters forwarded `jl_value_t *(*)(jl_svec_t *sparams, jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
-      * 4 - Run in interpreter `jl_value_t *(*)(jl_method_instance_t *meth, jl_value_t *f, jl_value_t *args[nargs], uint32_t nargs)`
+  * `specptr`
+
+    The compiled code that `invoke` calls, if any. Its signature depends on `invoke`.
 
   * `min_world` / `max_world`
 
