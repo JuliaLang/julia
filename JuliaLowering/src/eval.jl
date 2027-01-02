@@ -229,7 +229,8 @@ struct SourceByteTable
         @assert allunique(line_starts)
         @assert length(line_starts) > 0
         for s in spans
-            @assert 0 < s[2] "linenode provenance; expected SourceCode"
+            @assert s[2] != LINENODE_SPAN_END "linenode provenance; expected SourceCode"
+            # An empty span has `s[2] == s[1]-1`, which may be 0
             @assert 0 < s[1] <= s[2]+1
         end
         if !isempty(spans)
