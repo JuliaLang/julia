@@ -614,7 +614,8 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
     catch_entry_blocks = TryCatchRegion[]
     for idx in 1:length(code)
         stmt = code[idx]
-        if isa(stmt, EnterNode)
+        # an `enter` with `catch_dest == 0` has no catch block to pass values to
+        if isa(stmt, EnterNode) && stmt.catch_dest != 0
             push!(catch_entry_blocks, TryCatchRegion(
                 block_for_inst(cfg, idx),
                 block_for_inst(cfg, stmt.catch_dest)))
@@ -848,6 +849,7 @@ function construct_ssa!(ci::CodeInfo, ir::IRCode, sv::OptimizationState,
                     while (handler = gethandler(handler_info, enter_idx)) !== nothing
                         enter_idx = get_enter_idx(handler)
                         enter_node = code[enter_idx]::EnterNode
+                        enter_node.catch_dest == 0 && continue
                         leave_block = block_for_inst(cfg, enter_node.catch_dest)
                         cidx = findfirst((; slot)::NewPhiCNode2->slot_id(slot)==id,
                             new_phic_nodes[leave_block])

@@ -1445,6 +1445,36 @@ end
 @test catch_loop_header_undef(2) == 2
 @test_throws UndefVarError catch_loop_header_undef(0)
 
+# A `@with` whose body can't throw has an `enter` without a catch block (`catch_dest == 0`),
+# so there is nothing to pass values to
+const nothrow_scope = Base.ScopedValues.ScopedValue(0)
+function nothrow_scope_after_loop(x, r)
+    while r[]
+        try
+            r[] && return x
+        finally
+            r[]
+        end
+        break
+    end
+    Base.ScopedValues.@with nothrow_scope => 1 begin end
+    return nothing
+end
+let ir = first(only(Base.code_ircode(nothrow_scope_after_loop, (Float64, Base.RefValue{Bool}))))
+    @test any(stmt -> isa(stmt, Core.EnterNode) && stmt.catch_dest == 0, ir.stmts.stmt)
+    @test Compiler.verify_ir(ir) === nothing
+end
+# an enclosing `try` still gets the values assigned in such a `@with`
+function nothrow_scope_in_try(x)
+    try
+        Base.ScopedValues.@with nothrow_scope => 1 (x = 2)
+        error()
+    catch
+    end
+    return x
+end
+@test nothrow_scope_in_try(1) === 2
+
 global global_error_switch::Bool = true
 function gen_must_throw_phinode_edge(world::UInt, source, _)
     ci = make_codeinfo(Any[
