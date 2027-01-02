@@ -9663,4 +9663,8 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+# `PartialOpaque ⊑ PartialTask` ordering
+f_po_pt(cond::Bool) = cond ? (Base.Experimental.@opaque (y::Int) -> y + 1) : Task(() -> 1)
+@test only(code_typed(f_po_pt, (Bool,)))[2] == Union{Core.OpaqueClosure{Tuple{Int}}, Task}
+
 end # module inference

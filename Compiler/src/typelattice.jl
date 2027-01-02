@@ -521,7 +521,7 @@ end
             return (widenconst(a) <: widenconst(b)) &&
                 ⊑(lattice, a.env, b.env)
         end
-        return ⊑(widenlattice(lattice), widenconst(a), b)
+        a = widenconst(a)
     elseif isa(b, PartialOpaque)
         return a === Union{}
     end
@@ -529,7 +529,7 @@ end
         if isa(b, PartialTask)
             return ⊑(lattice, a.fetch_type, b.fetch_type)
         end
-        return ⊑(widenlattice(lattice), Task, b)
+        a = Task
     elseif isa(b, PartialTask)
         return a === Union{}
     end
