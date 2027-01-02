@@ -790,12 +790,12 @@ function expand_setindex(ctx, ex)
     rhs = emit_assign_tmp(sctx, ex[2])
     @ast ctx ex [:block
         sctx.stmts...
-        expand_forms_2(ctx, [:call
+        [:call
             "setindex!"::top
             arr
             rhs
             idxs...
-        ])
+        ]
         [:removable rhs]
     ]
 end
@@ -2565,7 +2565,9 @@ function method_def_sparams(ctx, src, tvs)
     out = SyntaxList()
     for tv in tvs
         @jl_assert head(tv) === :_typevar tv
-        push!(out, @ast ctx tv [:typevar tv[1] bounds_to_typevar(ctx, tv)])
+        # Needs to be done per method, not per function (may create ssavalues)
+        rhs = expand_forms_2(ctx, bounds_to_typevar(ctx, tv))
+        push!(out, @ast ctx tv [:typevar tv[1] rhs])
     end
     @ast ctx src [:block out...]
 end
@@ -3316,7 +3318,7 @@ end
 #-------------------------------------------------------------------------------
 # Expand type definitions
 
-# argument to where expression -> (_typevar name expanded_lb expanded_ub)
+# argument to where expression -> (_typevar name lb ub)
 # used, e.g. in all `sparams`, where flisp generally uses a list (name, lb, ub)
 function typevar_bounds(ex)
     any = @ast _ ex "Any"::core
@@ -3336,17 +3338,17 @@ function bounds_to_typevar(ctx, ex)
     _bounds_to_typevar(ctx, ex, ex[1], ex[2], ex[3])
 end
 
-# Generate call to `TypeVar(name[, lb, ub])`.  Note the resulting expression may
-# contain SSA assignments, so can't be copied.
+# Generate call to `TypeVar(name[, lb, ub])`.  The bounds are not desugared here;
+# callers must do it, and only once, as desugared code isn't always valid input.
 function _bounds_to_typevar(ctx, srcref, name, lb, ub)
     @ast ctx srcref [:call
         "TypeVar"::core
         name=>:symbol
         if !is_core_Any(lb)
-            expand_forms_2(ctx, lb)
+            lb
         end
         if !is_core_Any(lb) || !is_core_Any(ub)
-            expand_forms_2(ctx, ub)
+            ub
         end
     ]
 end
