@@ -3597,9 +3597,10 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                     for i = (nargs+1):fcount
                         ft = fieldtype(rt, i)
                         push!(ats, ft)
+                        uft = fieldtype(ut, i) # `ft` can be the upper bound of a type variable that is `Union{}` at runtime
                         if ft === Union{} # `Union{}`-typed field is never initialized
                             push!(undefs, true)
-                        elseif isconcretetype(ft) && allocatedinline(ft) && datatype_pointerfree(ft) # this check is probably incomplete
+                        elseif isconcretetype(uft) && allocatedinline(uft) && datatype_pointerfree(uft) # this check is probably incomplete
                             push!(undefs, false)
                         # TODO If we can implement the query such that it accurately
                         #      identifies fields that never be `#undef'd, we can make the
