@@ -3347,6 +3347,52 @@ precompile_test_harness("No package module") do load_path
     """)
     @test_throws r"Failed to precompile RequireStdlibInPackage" Base.compilecache(Base.identify_package("RequireStdlibInPackage"), io, io)
     @test occursin("package code should instead use it directly from that stdlib", String(take!(io)))
+
+    # a module with the wrong name can't load the dependencies of the package (issue #50952)
+    mkpath(joinpath(load_path, "WrongNameWithImport", "src"))
+    write(joinpath(load_path, "WrongNameWithImport", "Project.toml"), """
+    name = "WrongNameWithImport"
+    uuid = "c5e8c0f2-5d0a-4e0c-9b57-3c1d0c7d1f7e"
+    [deps]
+    Printf = "de0858da-6303-5e67-8744-51eddeeeb8d7"
+    """)
+    entryfile = joinpath(load_path, "WrongNameWithImport", "src", "WrongNameWithImport.jl")
+    message = "package `WrongNameWithImport` is expected to load its dependencies in the module `WrongNameWithImport`"
+    write(entryfile, """
+    module DifferentName
+    import Printf
+    end
+    """)
+    pkg = Base.identify_package("WrongNameWithImport")
+    @test_throws r"Failed to precompile WrongNameWithImport" Base.compilecache(pkg, io, io)
+    err = String(take!(io))
+    @test occursin("Cannot load (`using/import`) module Printf into module DifferentName\n", err)
+    @test occursin(message, err)
+    @test !occursin("in its dependencies", err)
+    # without precompilation, and in a submodule
+    write(entryfile, """
+    __precompile__(false)
+    module DifferentName
+    module Submodule
+    import Printf
+    end
+    end
+    """)
+    @test_throws message Base.require(pkg)
+    # outside of a module
+    write(entryfile, """
+    __precompile__(false)
+    import Printf
+    """)
+    @test_throws message Base.require(pkg)
+    # here the dependency is missing whatever the name of the module is
+    write(entryfile, """
+    module DifferentName
+    import NotADependency
+    end
+    """)
+    @test_throws r"Failed to precompile WrongNameWithImport" Base.compilecache(pkg, io, io)
+    @test occursin("because package WrongNameWithImport does not have NotADependency in its dependencies", String(take!(io)))
 end
 
 # If LLVM reports an error, the code it generated must not get into a package image.
