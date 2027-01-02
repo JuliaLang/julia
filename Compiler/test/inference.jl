@@ -9663,4 +9663,41 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+@testset "bitsizeof_tfunc" begin
+    # bitsizeof_tfunc must split Union arguments
+    @test Compiler.bitsizeof_tfunc(Compiler.fallback_lattice, Union{Type{Int64}, Int32}) === Int
+    @test Compiler.bitsizeof_tfunc(Compiler.fallback_lattice, Union{Type{Int64}, Int64}) === Core.Const(64)
+end
+
+@testset "sizeof tfunc and nothrow" begin
+    # sizeof_nothrow must return false for GenericMemory types (including Type{Memory{T}} where T)
+    @test !Compiler.is_nothrow(Base.infer_effects((Some{Type{Memory{T}} where T},)) do s
+        Core.sizeof(s.value)
+    end)
+    # sizeof_tfunc must not infer Union{} for non-inline Union reps on TypeEq arguments
+    for U in (Union{Tuple{T}, Tuple{Float64}} where Int<:T<:Int,
+              Union{Tuple{Union{Int, Float64}}, Tuple{Char}})
+        @test Base.infer_return_type((Some{Type{U}},)) do s
+            Core.sizeof(s.value)
+        end === Int
+    end
+end
+
+@testset "nfields_tfunc" begin
+    # nfields_tfunc must rewrap outer UnionAlls on Union arms
+    U = Union{NamedTuple{N, T}, Tuple{Int}} where {N, T<:Tuple{Int, Int}}
+    @test Base.infer_return_type((Some{U},)) do s
+        nfields(s.value)
+    end === Int
+end
+
+@testset "apply_type_tfunc TypeEq catch" begin
+    # _apply_type_tfunc must not return Union{} on catch when anyeq is true
+    let U = Union{Tuple{Int}, Tuple{Float64}}
+        @test Base.infer_return_type((Some{Type{U}},)) do s
+            NamedTuple{(:a,), s.value}
+        end !== Union{}
+    end
+end
+
 end # module inference

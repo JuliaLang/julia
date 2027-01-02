@@ -513,6 +513,7 @@ function sizeof_nothrow(@nospecialize(x))
     # instances are variable-sized, so the type itself has no definite size
     x === Core.CancellationTokenSource && return false
     x === Core.WaitEntryN && return false
+    isa(x, DataType) && x.name === GenericMemory.body.body.body.name && return false
     if isconcrete
         if isa(x, DataType) && x.layout != C_NULL
             # there's just a few concrete types with an opaque layout
@@ -586,7 +587,7 @@ end
         x = unwrap_unionall(t)
         if exact && isa(x, Union)
             isinline = uniontype_layout(x)[1]
-            return isinline ? Const(Int(Core.sizeof(x))) : Bottom
+            return isinline ? Const(Int(Core.sizeof(x))) : Int
         end
         isa(x, DataType) || return Int
         (isconcretetype(x) || isprimitivetype(x)) && return _const_sizeof(x)
@@ -602,6 +603,11 @@ end
     if isa(x, Const)
         bitsizeof_nothrow(x) || return Int
         return Const(Core.bitsizeof(x.val))
+    end
+    xu = unwrap_unionall(x)
+    if isa(xu, Union)
+        return tmerge(𝕃, bitsizeof_tfunc(𝕃, rewrap_unionall(xu.a, x)),
+                         bitsizeof_tfunc(𝕃, rewrap_unionall(xu.b, x)))
     end
     t, exact = instanceof_tfunc(x, false)
     if t === Bottom
@@ -638,9 +644,9 @@ add_tfunc(Core.bitsizeof, 1, 1, bitsizeof_tfunc, 1)
         return n === nothing ? Int : Const(n)
     end
     if isa(x, Union)
-        na = nfields_tfunc(𝕃, unwraptv(x.a))
+        na = nfields_tfunc(𝕃, rewrap_unionall(unwraptv(x.a), xt))
         na === Int && return Int
-        return tmerge(𝕃, na, nfields_tfunc(𝕃, unwraptv(x.b)))
+        return tmerge(𝕃, na, nfields_tfunc(𝕃, rewrap_unionall(unwraptv(x.b), xt)))
     end
     return Int
 end
@@ -2328,7 +2334,7 @@ end
         # type instantiation might fail if one of the type parameters doesn't
         # match, which could happen only if a type estimate is too coarse
         # and might guess a concrete value while the actual type for it is Bottom
-        if !uncertain
+        if !uncertain && !anyeq
             return Union{}
         end
         canconst = false
