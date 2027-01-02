@@ -3623,6 +3623,34 @@ end
     Union{Tuple{Int64,Ref{Int64}},Tuple{String,Ref{String}}})
 # ... and must not change the `∃` (right) side
 @test Vector{Union{Int64,String}} <: (Vector{T} where T<:Union{Int64,String})
+# ... and also applies to occurrences inside an inner `where`, so that the order of
+# independent variables doesn't matter (#48338)
+let A = Tuple{T,T,S,S} where {S<:Real, T<:Union{Int32,Int64}},
+    B = Tuple{T,T,S,S} where {T<:Union{Int32,Int64}, S<:Real},
+    U = Union{Tuple{Int32,Int32,S,S} where S<:Real, Tuple{Int64,Int64,S,S} where S<:Real}
+    @test A == U
+    @test B == U
+    @test A == B
+    @test Ref{B} === Ref{U}
+    @test !(B <: Tuple{Int32,Int32,S,S} where S<:Real)
+end
+@test (Tuple{S,S,Vararg{T}} where {T<:Union{Integer,AbstractString}, S<:Real}) <:
+    Union{Tuple{S,S,Vararg{Integer}} where S<:Real, Tuple{S,S,Vararg{AbstractString}} where S<:Real}
+@test (Tuple{T,Tuple{T,S,S} where S<:Real} where T<:Union{Int32,Int64}) <:
+    Union{Tuple{Int32,Tuple{Int32,S,S} where S<:Real}, Tuple{Int64,Tuple{Int64,S,S} where S<:Real}}
+@test (Tuple{T,T,S,S} where {T<:Union{Int32,Int64}, S<:Union{Float32,Float64}}) ==
+    Union{Tuple{Int32,Int32,Float32,Float32}, Tuple{Int32,Int32,Float64,Float64},
+          Tuple{Int64,Int64,Float32,Float32}, Tuple{Int64,Int64,Float64,Float64}}
+# an invariant occurrence, or one in a bound of the inner variable, lets `T` be the union
+@test !((Tuple{T,Ref{T},S,S} where {T<:Union{Int32,Int64}, S<:Real}) <:
+    Union{Tuple{Int32,Ref{Int32},S,S} where S<:Real, Tuple{Int64,Ref{Int64},S,S} where S<:Real})
+@test !((Tuple{T,S} where {T<:Union{Int32,Int64}, S<:T}) <: Union{Tuple{Int32,Int32},Tuple{Int64,Int64}})
+# variables that occur once are not split up front, which would take forever here
+let vs(ub) = Any[TypeVar(Symbol(:T, i), ub) for i = 1:50],
+    sig(vs) = foldr(UnionAll, vs; init=Tuple{vs...})
+    @test sig(vs(Union{Nothing,Int})) <: Tuple{Any,Vararg{Any}}
+    @test sig(vs(Union{Nothing,Int})) <: sig(vs(Union{Nothing,Integer}))
+end
 
 # obvious_subtype must definitively reject `X <: Type{T}` (Type{} is a TypeEq, not a DataType)
 let rejects(@nospecialize(x), @nospecialize(y)) =

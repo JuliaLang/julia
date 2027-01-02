@@ -2146,20 +2146,30 @@ static int has_env_typevar(jl_value_t *x, jl_stenv_t *e) JL_NOTSAFEPOINT
 
 // Helper for the hoisted union-split of a `∀` variable's upper bound in
 // `subtype_unionall` below.
-// Test whether every occurrence of `var` in `t` is covariant, where covariant
-// means reachable purely through Tuple parameters, Union components, and
-// Vararg element types. An occurrence under a non-Tuple datatype parameter,
-// in a Vararg length, or anywhere inside an inner UnionAll (bounds or body)
-// is not covariant. Returns 1 if `var` does not occur at all.
-static int var_occurs_noncovariant_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *var) JL_NOTSAFEPOINT
+typedef struct {
+    jl_tvar_t *var;
+    int count;    // covariant occurrences; one in a `Vararg` element counts as two
+    int in_inner; // whether one of them is in the body of an inner UnionAll
+} var_occurs_covariant_ctx_t;
+
+// Stop at an occurrence of the variable that is not covariant, and count the
+// others, where covariant means reachable purely through Tuple parameters,
+// Union components, Vararg element types, and UnionAll bodies. An occurrence
+// under a non-Tuple datatype parameter, in a Vararg length, or in a bound of an
+// inner variable is not covariant.
+static int var_occurs_noncovariant_visit(jl_value_t *t, int pos, jl_typeenv_t *binders, void *ctx_) JL_NOTSAFEPOINT
 {
-    if (t == (jl_value_t*)var)
-        return (pos & (JL_WALK_INVARIANT | JL_WALK_UNIONALL)) != 0;
-    if (jl_is_unionall(t) && ((jl_unionall_t*)t)->var == (jl_tvar_t*)var)
+    var_occurs_covariant_ctx_t *ctx = (var_occurs_covariant_ctx_t*)ctx_;
+    if (t == (jl_value_t*)ctx->var) {
+        ctx->count += (pos & JL_WALK_VARARG) ? 2 : 1;
+        ctx->in_inner |= (pos & JL_WALK_UNIONALL) != 0;
+        return (pos & (JL_WALK_INVARIANT | JL_WALK_LB | JL_WALK_UB)) != 0;
+    }
+    if (jl_is_unionall(t) && ((jl_unionall_t*)t)->var == ctx->var)
         return -1; // shadowed
     // conservative for internal nodes (TypeApp, Intersect)
     if (jl_is_typeapp(t) || jl_is_intersecttype(t))
-        return jl_has_typevar(t, (jl_tvar_t*)var) ? 1 : -1;
+        return jl_has_typevar(t, ctx->var) ? 1 : -1;
     if (jl_is_known_closed(t))
         return -1;
     return 0;
@@ -2167,9 +2177,19 @@ static int var_occurs_noncovariant_visit(jl_value_t *t, int pos, jl_typeenv_t *b
 
 JL_TYPE_WALKER(var_occurs_noncovariant, var_occurs_noncovariant_visit)
 
-static int var_occurs_covariant_only(jl_value_t *t, jl_tvar_t *var) JL_NOTSAFEPOINT
+// Test whether `t where var` may be split over the arms of a union upper bound
+// of `var`: every occurrence of `var` in `t` has to be covariant.
+static int var_ub_splits(jl_value_t *t, jl_tvar_t *var) JL_NOTSAFEPOINT
 {
-    return !var_occurs_noncovariant(t, 0, NULL, var);
+    var_occurs_covariant_ctx_t ctx = { var, 0, 0 };
+    if (var_occurs_noncovariant(t, 0, NULL, &ctx))
+        return 0;
+    // Each split multiplies the number of cases to check, and a signature may
+    // have many variables with a union bound that occur only once (such as that
+    // of a constructor for a struct with many parameters). So don't split those
+    // if they are used inside an inner UnionAll: they are not diagonal, and
+    // comparing one with a type splits its bound as needed.
+    return !ctx.in_inner || ctx.count > 1;
 }
 
 // A (closed) type value bound only through equality (`Type{X}`) positions is
@@ -2317,7 +2337,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
         // Split the bound here by registering one ordinary left-union decision
         // per Union node, so that the enclosing ∀∃ loop enumerates all arms.
         if (!e->intersection && vb.lb == jl_bottom_type && jl_is_uniontype(vb.ub) &&
-            !vb_body_occurs_inv(&vb) && var_occurs_covariant_only(u->body, u->var))
+            !vb_body_occurs_inv(&vb) && var_ub_splits(u->body, u->var))
             vb.ub = pick_union_element(vb.ub, e, 0);
         ans = subtype(u->body, t, e, param);
     }
