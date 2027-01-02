@@ -155,6 +155,29 @@ let
 end
 """) == 2
 
+# `outer` with a variable declared `global`
+@test JuliaLowering.include_string(test_mod, """
+outer_global = 0
+function assign_outer_global()
+    global outer_global
+    for outer outer_global = 1:2
+        nothing
+    end
+end
+assign_outer_global()
+outer_global
+""") == 2
+
+@test JuliaLowering.include_string(test_mod, """
+let
+    global outer_global
+    for i = 3:4, outer outer_global = 1:i
+        nothing
+    end
+end
+outer_global
+""") == 4
+
 # Fancy for loop left hand side - unpacking and scoping
 @test JuliaLowering.include_string(test_mod, """
 let
