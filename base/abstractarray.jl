@@ -1693,8 +1693,13 @@ get(A::AbstractArray, I::AbstractRange, default) = get!(similar(A, typeof(defaul
 
 function get!(X::AbstractArray{T}, A::AbstractArray, I::RangeVecIntList, default::T) where T
     fill!(X, default)
-    dst, src = indcopy(size(A), I)
-    X[dst...] = A[src...]
+    n = length(I)
+    # Except for a linear index, the dimensions without an index must have length 1.
+    # Otherwise everything is out of bounds, and `A[src...]` throws even if `src` is empty.
+    if n == 1 || all(i -> size(A, i) == 1, n+1:ndims(A))
+        dst, src = indcopy(A, I)
+        X[dst...] = A[src...]
+    end
     X
 end
 

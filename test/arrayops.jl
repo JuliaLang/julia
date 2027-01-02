@@ -3771,8 +3771,8 @@ end
         @test findall(in(y isa Vector ? mem(Float64, y) : y), mem(Int, x)) == findall(in(y), x)
     end
 
-    @test Base.indcopy((4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == Base.indcopy((4, 5), [2:6, 3:7])
-    @test Base.indcopy((4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == ([1:3, 1:3], [2:4, 3:5])
+    @test Base.indcopy(zeros(4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == Base.indcopy(zeros(4, 5), [2:6, 3:7])
+    @test Base.indcopy(zeros(4, 5), mem(UnitRange{Int}, [2:6, 3:7])) == ([1:3, 1:3], [2:4, 3:5])
 
     # copying between element types keeps unassigned entries unassigned
     s = Memory{String}(undef, 4)

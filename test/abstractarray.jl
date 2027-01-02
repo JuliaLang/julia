@@ -704,6 +704,15 @@ function test_get(::Type{TestAbstractArray})
     @test get(TSlow([1]), (), 0) == 1
     @test get(TSlow(fill(1)), (), 0) == 1
 
+    # the number of index ranges can differ from the number of dimensions
+    C = TSlow(reshape([1:12...], 4, 3, 1))
+    for X in (A, B, C), I in ((3:5, 2:4, 1:2), (3:5, 2:4, 1:2, 1:1), (3:5, 2:4, 1:2, 0:2),
+                              (3:5, 2:4), (1:2, 1:3), (1:2, 4:5), (10:26,))
+        R = [get(X, i, 0) for i in Iterators.product(I...)]
+        @test get(X, I, 0) == R
+        @test get(X, [I...], 0) == R
+    end
+
     global c = 0
     f() = (global c = c+1; 0)
     @test get(f, A, ()) == 0

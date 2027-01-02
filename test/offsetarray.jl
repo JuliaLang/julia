@@ -836,6 +836,18 @@ end
     end
 end
 
+@testset "get with a default for several index ranges" begin
+    v = OffsetArray([1:5;], -2:2)
+    A = OffsetArray(reshape([1:12;], 3, 4), 0:2, -3:0)
+    for (X, I) in ((v, (-3:1,)), (v, (0:4, 0:2)), (A, (0:2, -3:0)), (A, (-1:1, -1:3)),
+                   (A, (1:3, -5:-2, 1:2)), (A, (3:4, 1:2)), (A, (0:13,)))
+        R = [get(X, i, 0) for i in Iterators.product(I...)]
+        @test get(X, I, 0) == R
+        @test get(X, [I...], 0) == R
+        @test get(X, [[r;] for r in I], 0) == R
+    end
+end
+
 @testset "show OffsetMatrix" begin
     Y = reshape(1:25, 5, 5)
     X = OffsetArray(Y, -2:2, -4:0)
