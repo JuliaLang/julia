@@ -544,6 +544,28 @@ end
         @test (@inferred (()->any((missing, true, false)))()) === true
         @test (@inferred (()->any((missing, false, false)))()) === missing
     end
+
+    # Specialize tuple any/all on `f` so non-inlined calls don't box closures
+    @testset "any/all predicate specialization" begin
+        function make_pred(arr::Vector{Int})
+            x -> begin
+                s = false
+                for a in arr
+                    s |= (a == x)
+                end
+                s
+            end
+        end
+        f_any(t, a) = any(make_pred(a), t)
+        f_all(t, a) = all(make_pred(a), t)
+
+        t = (1, 2.0, Int32(3))
+        a = [1, 2, 3]
+        for fn in (f_any, f_all)
+            @test fn(t, a) === true
+            @test @allocated(fn(t, a)) == 0
+        end
+    end
 end
 
 @testset "accumulate" begin
