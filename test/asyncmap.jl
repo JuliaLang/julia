@@ -85,6 +85,10 @@ let buffer = Vector{Any}(undef, 5)
     @test buffer == [1, 4, 9, 16, 25]
 end
 @test asyncmap(batch -> map(x -> x[1]^2, batch), 1:5; batch_size=2) == [1, 4, 9, 16, 25]
+let lens = Int[], f = batch -> (push!(lens, length(batch)); map(x -> x[1]^2, batch))
+    @test collect(Base.AsyncGenerator(f, 1:5; ntasks=1, batch_size=2)) == [1, 4, 9, 16, 25]
+    @test lens == [2, 2, 1]
+end
 
 # issue #61441
 let buffer = Vector{Any}(undef, 5), N = Ref(0)

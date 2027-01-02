@@ -996,7 +996,7 @@ function relpath(path::String, startpath::String = ".")
     end
     return isempty(relpath_) ? curdir :  relpath_
 end
-relpath(path::AbstractString, startpath::AbstractString) =
+relpath(path::AbstractString, startpath::AbstractString = ".") =
     relpath(String(path)::String, String(startpath)::String)
 
 for f in (:isdirpath, :splitdir, :splitdrive, :splitext, :normpath, :abspath, :isabspath)
