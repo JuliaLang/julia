@@ -1823,6 +1823,41 @@ end
         @test EvenInteger(16) === @inferred EvenInteger(2)^EvenInteger(4)
     end
 
+    @testset "x that can't be converted to typeof(x*x), issue #24151" begin
+        isdefined(Main, :Furlongs) || @eval Main include("testhelpers/Furlongs.jl")
+        using .Main.Furlongs
+        A = [Furlong(1) Furlong(2); Furlong(3) Furlong(4)]
+        for B in (A, A', view(A, :, :))
+            @test B^0 == I
+            @test B^1 == B
+            @test B^2 == B*B
+            @test B^3 == B*B*B
+            @test B^4 == B*B*B*B
+            @test B^6 == B*B*B*B*B*B
+        end
+        @test A^1 !== A
+        @test eltype(A^3) == Furlong{3,Int}
+
+        # neither a `Number` nor an array
+        struct Issue24151
+            y::Float64
+        end
+        Base.copy(a::Issue24151) = a
+        Base.:(*)(a::Issue24151, b::Issue24151) = -(a.y*b.y)
+        Base.:(*)(a::Issue24151, b::Float64) = Issue24151(a.y*b)
+        x = Issue24151(2)
+        @test Base.power_by_squaring(x, 1) === x
+        @test Base.power_by_squaring(x, 2) === -4.0
+        @test Base.power_by_squaring(x, 3) === Issue24151(-8)
+        @test Base.power_by_squaring(x, 4) === 16.0
+
+        # an array that can be converted: the type does not depend on the exponent
+        C = [true false; true true]
+        for B in (C, C', view(C, :, :), BitMatrix(C)), p in 0:4
+            @test (@inferred B^p)::Matrix{Int} == Matrix{Int}(B)^p
+        end
+    end
+
     # issue #57464
     @test Float32(1.1)^typemin(Int) == Float32(0.0)
     @test Float16(1.1)^typemin(Int) == Float16(0.0)

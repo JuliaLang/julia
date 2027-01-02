@@ -399,22 +399,28 @@ end
 # The * keyword supports `*=checked_mul` for `checked_pow`
 @assume_effects :terminates_locally function power_by_squaring(x_, p::Integer; mul=*)
     x_squared_ = x_ * x_
-    x_squared_type = typeof(x_squared_)
-    T = if x_ isa Number
-        promote_type(typeof(x_), x_squared_type)
+    T = typeof(x_squared_)
+    # Convert `x_` to the type of its square, so that the type of the result does not depend
+    # on `p`, unless that type can't represent `x_`, for example because `x_` has a unit.
+    if x_ isa Number
+        T = promote_type(typeof(x_), T)
+        convert_x = true
+    elseif x_ isa AbstractArray
+        # there is no promotion rule for many pairs of array types, so compare the elements
+        convert_x = promote_type(eltype(x_), eltype(T)) === eltype(T)
     else
-        x_squared_type
+        convert_x = promote_type(typeof(x_), T) === T
     end
-    x = convert(T, x_)
     square_is_useful = mul === *
+    if p == 2 && square_is_useful  # avoid performing the same multiplication a second time when possible
+        return convert(T, x_squared_)
+    end
+    x = convert_x ? convert(T, x_) : x_
     if p == 1
         return copy(x)
     elseif p == 0
         return one(x)
     elseif p == 2
-        if square_is_useful  # avoid performing the same multiplication a second time when possible
-            return convert(T, x_squared_)
-        end
         return mul(x, x)
     elseif p < 0
         isone(x) && return copy(x)
