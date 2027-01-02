@@ -363,6 +363,41 @@ let oc_expr = Expr(:opaque_closure, Tuple{Int}, Union{}, Tuple{Type{T},T} where 
     @test_throws TypeError eval(:((() -> $oc_expr)()))(1)
 end
 
+# The declared types are also checked by a caller that knows the source of the closure
+oc_check_arg(r::Ref{Any}) = (@opaque (x::Int) -> x)(r[])
+oc_check_vararg(r::Ref{Any}) = (@opaque (x::Int...) -> x)(1, r[])
+oc_check_ret(x) = (@opaque Tuple{Any}->Int y -> y)(x)
+oc_check_ret_noinline(x) = (@opaque Tuple{Any}->Int y -> (@noinline; y))(x)
+oc_check_ret_captured(x) = (@opaque Tuple{}->Int () -> x)()
+oc_check_ret_const() = (@opaque Tuple{Bool}->Int b -> b ? 1 : "a")(true)
+# only an upper bound of the declared types is known
+oc_check_unknown_arg(T::Ref{Any}, x) = (@opaque Tuple{T[]}->_ y -> y)(x)
+oc_check_unknown_args(Ts::Vector{Any}, x) = (@opaque Tuple{Ts...}->_ (ys...) -> ys)(x)
+oc_check_unknown_ret(T::Ref{Any}, x) = (@opaque Tuple{Any}->(T[]) y -> y)(x)
+@testset "type checks where the closure is created" begin
+    @test oc_check_arg(Ref{Any}(1)) === 1
+    @test_throws TypeError oc_check_arg(Ref{Any}("a"))
+    @test oc_check_vararg(Ref{Any}(2)) === (1, 2)
+    @test_throws TypeError oc_check_vararg(Ref{Any}("a"))
+    for f in (oc_check_ret, oc_check_ret_noinline, oc_check_ret_captured)
+        @test f(1) === 1
+        @test_throws TypeError f("a")
+        @test Base.infer_return_type(f, (String,)) === Union{}
+        @test Base.infer_return_type(f, (Any,)) === Int
+    end
+    # there is nothing to check in this call, so it is still inlined
+    @test oc_check_ret_const() === 1
+    @test length(only(code_typed(oc_check_ret_const, ()))[1].code) == 1
+
+    @test oc_check_unknown_arg(Ref{Any}(Int), 1) === 1
+    @test_throws TypeError oc_check_unknown_arg(Ref{Any}(Int), "a")
+    @test oc_check_unknown_args(Any[Int], 1) === (1,)
+    @test_throws TypeError oc_check_unknown_args(Any[Int], "a")
+    @test_throws MethodError oc_check_unknown_args(Any[Int, Int], 1)
+    @test oc_check_unknown_ret(Ref{Any}(Int), 1) === 1
+    @test_throws TypeError oc_check_unknown_ret(Ref{Any}(Int), "a")
+end
+
 @testset "OC stacktraces" begin
     local oc = (@opaque (x::Bool, y::String)->throw(y))
     let buf = IOBuffer()

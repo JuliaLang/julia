@@ -695,16 +695,19 @@ getedge_impl(info::InvokeCallInfo, idx::Int) = (@assert idx == 1; info.edge)
 Represents a resolved call of opaque closure, carrying the `info.match::MethodMatch` of
 the method that has been processed.
 Optionally keeps a proof-carrying `info.result` with constant information.
+If `info.needs_typecheck`, the arguments or the return value may not have the types that the
+closure declares. The body does not check them, so this call must not be replaced with it.
 """
 struct OpaqueClosureCallInfo <: CallInfo
     edge::Union{Nothing,CodeInstance}
     match::MethodMatch
     result::Union{Nothing,InferredCallResult}
     needs_mi_edge::Bool # targetless body-derived facts require an invalidation target
+    needs_typecheck::Bool
 end
 OpaqueClosureCallInfo(edge::Union{Nothing,CodeInstance}, match::MethodMatch,
-                      result::Union{Nothing,InferredCallResult}) =
-    OpaqueClosureCallInfo(edge, match, result, false)
+                      result::Union{Nothing,InferredCallResult}, needs_mi_edge::Bool=false) =
+    OpaqueClosureCallInfo(edge, match, result, needs_mi_edge, false)
 function add_edges_impl(edges::Vector{Any}, info::OpaqueClosureCallInfo)
     edge = info.edge
     if edge === nothing && (info.needs_mi_edge || info.result !== nothing)
