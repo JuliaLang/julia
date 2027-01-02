@@ -1620,8 +1620,8 @@ function prepend!(a::Vector{T}, x::AbstractVector{<:T}, y::AbstractVector{<:T}, 
     return a
 end
 
-# growing at the front moves the data of `a`, so copy an array that shares it first
-prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), unalias(a, iter))
+# growing at the front moves the data of a `Vector`, so copy an array that shares it first
+prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), a isa Vector ? unalias(a, iter) : iter)
 pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
 function prepend!(a::AbstractVector, iter...)
     _any_shares_memory(a, iter) && return _add_copies!(prepend!, a, reverse(iter))
@@ -1650,6 +1650,17 @@ function _prepend!(a::Vector, ::IteratorSize, iter)
         pushfirst!(a, item)
     end
     reverse!(a, 1, n)
+    a
+end
+# for the types that have a method `pushfirst!(a, item)`
+function _prepend!(a::AbstractVector, ::IteratorSize, iter)
+    # `pushfirst!(a, item)` calls this if it has no method for the type of `a`. So this must
+    # throw, also for `prepend!(a, (item,))`, which cannot be told apart
+    iter isa Tuple{Any} && throw(MethodError(pushfirst!, (a, iter...)))
+    items = iter isa Tuple ? iter : collect(iter)
+    for i in length(items):-1:1
+        pushfirst!(a, items[i])
+    end
     a
 end
 

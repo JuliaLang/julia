@@ -1537,6 +1537,39 @@ end
         @test all(a[end-length(args)+1:end] .== args)
 end
 
+# a type with methods for one item only
+struct OneItemPushArray{T} <: AbstractVector{T}
+    els::Vector{T}
+end
+Base.size(a::OneItemPushArray) = size(a.els)
+Base.getindex(a::OneItemPushArray, i::Int) = a.els[i]
+Base.push!(a::OneItemPushArray, x) = (push!(a.els, x); a)
+Base.pushfirst!(a::OneItemPushArray, x) = (pushfirst!(a.els, x); a)
+
+@testset "several items for a type with methods for one item" begin
+    for items in ((), (1, 2), (1, 2, 3), (1, 2.0, 0x03, 4))
+        a = OneItemPushArray([5, 6])
+        @test pushfirst!(a, items...) === a
+        @test a.els == [items..., 5, 6]
+        @test push!(a, items...) === a
+        @test a.els == [items..., 5, 6, items...]
+    end
+    for items in ((1, 2, 3), [1, 2, 3], 1:3, (i for i in 1:3), (i for i in 1:3 if true), [1 2; 3 4])
+        a = OneItemPushArray([5, 6])
+        @test prepend!(a, items) === a
+        @test a.els == [items..., 5, 6]
+    end
+    a = OneItemPushArray([5, 6])
+    @test prepend!(a, a) == [5, 6, 5, 6]
+    # looks like `pushfirst!(a, 1)` for a type without such a method
+    @test_broken prepend!(OneItemPushArray([5, 6]), (1,)) == [1, 5, 6]
+    # without such a method, this is an error for any number of items
+    a = SimpleArray([5, 6])
+    @test_throws MethodError(pushfirst!, (a, 1)) pushfirst!(a, 1)
+    @test_throws MethodError(pushfirst!, (a, 2)) pushfirst!(a, 1, 2)
+    @test_throws MethodError(pushfirst!, (a, 2)) prepend!(a, [1, 2])
+end
+
 @testset "Check sizehint!($a)" for
     a in (["foo", "Bar"], SimpleArray(["foo", "Bar"]), SimpleArray{Any}(["foo", "Bar"]), OffsetVector(["foo", "Bar"], 0:1))
         @test sizehint!(a, 10) === a
