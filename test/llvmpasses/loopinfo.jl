@@ -3,6 +3,8 @@
 # RUN: julia --startup-file=no %s %t && llvm-link -S %t/* -o %t/module.ll
 # RUN: cat %t/module.ll | FileCheck %s
 # RUN: cat %t/module.ll | opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='loop(LowerSIMDLoop)' -S - | FileCheck %s -check-prefix=LOWER
+# RUN: julia --startup-file=no --math-mode=ieee %s %t && llvm-link -S %t/* -o %t/module.ll
+# RUN: cat %t/module.ll | opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='loop(LowerSIMDLoop)' -S - | FileCheck %s -check-prefix=IEEE
 # RUN: julia --startup-file=no %s %t -O && llvm-link -S %t/* -o %t/module.ll
 # RUN: cat %t/module.ll | FileCheck %s -check-prefix=FINAL
 
@@ -13,14 +15,16 @@
 # The order in which files are emitted and linked is important since `lit` will
 # process the test cases in order.
 #
-# There are three different test prefixes defined:
+# There are four different test prefixes defined:
 # - `CHECK`: Checks the result of codegen
 # - `LOWER`: Checks the result of -LowerSIMDLoop
+# - `IEEE`: Checks the result of -LowerSIMDLoop for code generated with `--math-mode=ieee`
 # - `FINAL`: Checks the result of running the entire pipeline
 include(joinpath("..", "testhelpers", "llvmpasses.jl"))
 
 # CHECK-LABEL: @julia_simdf_
 # LOWER-LABEL: @julia_simdf_
+# IEEE-LABEL: @julia_simdf_
 # FINAL-LABEL: @julia_simdf_
 function simdf(X)
     acc = zero(eltype(X))
@@ -30,6 +34,8 @@ function simdf(X)
         # LOWER-NOT: llvm.mem.parallel_loop_access
         # LOWER: fadd reassoc contract double
         # LOWER: br {{.*}}, !llvm.loop [[LOOPID:![0-9]+]]
+        # IEEE-NOT: llvm.mem.parallel_loop_access
+        # IEEE: fadd double
         # FINAL: fadd reassoc contract <{{(vscale x )?}}{{[0-9]+}} x double>
     end
     acc
@@ -37,6 +43,7 @@ end
 
 # CHECK-LABEL: @julia_simdf2_
 # LOWER-LABEL: @julia_simdf2_
+# IEEE-LABEL: @julia_simdf2_
 function simdf2(X)
     acc = zero(eltype(X))
     @simd ivdep for x in X
@@ -45,6 +52,9 @@ function simdf2(X)
         # LOWER: llvm.mem.parallel_loop_access
         # LOWER: fadd reassoc contract double
         # LOWER: br {{.*}}, !llvm.loop [[LOOPID2:![0-9]+]]
+        # `ivdep` still applies
+        # IEEE: llvm.mem.parallel_loop_access
+        # IEEE: fadd double
     end
     acc
 end

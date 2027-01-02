@@ -92,6 +92,9 @@ Command-line option changes
   via the new `Compiler.collect_and_infer_code` and `Compiler.write_image!` APIs and via JuliaC.jl
 * `--handle-signals=no` starts Julia with one thread by default, and is now an error if more are
   requested. Garbage collection crashed if another thread was running ([#59148]).
+* `--math-mode=ieee` now also stops `@simd` loops from reordering and fusing floating-point operations,
+  which could make their results depend on the CPU. This makes `sum`, `prod` and `mapreduce` of
+  floating-point arrays slower in this mode.
 
 Multi-threading changes
 -----------------------

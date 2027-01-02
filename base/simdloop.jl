@@ -101,6 +101,7 @@ By using `@simd`, you are asserting several properties of the loop:
 
 * It is safe to execute iterations in arbitrary or overlapping order, with special consideration for reduction variables.
 * Floating-point operations on reduction variables can be reordered or contracted, possibly causing different results than without `@simd`.
+  This does not happen if Julia is started with `--math-mode=ieee`.
 
 In many cases, Julia is able to automatically vectorize inner for loops without the use of `@simd`.
 Using `@simd` gives the compiler a little extra leeway to make it possible in more situations. In

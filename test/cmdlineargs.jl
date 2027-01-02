@@ -1688,6 +1688,22 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             "Int(Base.JLOptions().fast_math)"`)) == JL_OPTIONS_FAST_MATH_OFF
         @test parse(Int,readchomp(`$exename --math-mode=fast -E
             "Int(Base.JLOptions().fast_math)"`)) == JL_OPTIONS_FAST_MATH_DEFAULT
+        # With `ieee`, `@simd` does not allow reordering or fusing, which would make the result
+        # depend on the CPU (bounds checks would prevent vectorization, hiding this)
+        code = """
+            function simd_dot(x)
+                s = 0f0
+                @simd for i in eachindex(x)
+                    @inbounds s += x[i] * x[i]
+                end
+                return s
+            end
+            x = Float32[100 * sin(i) for i in 1:1000]
+            y = 1 .+ x ./ 1000
+            print((simd_dot(x) === foldl((s, v) -> s + v * v, x; init=0f0),
+                   sum(x) === foldl(+, x), prod(y) === foldl(*, y)))
+            """
+        @test readchomp(`$exename --check-bounds=auto --math-mode=ieee -e $code`) == "(true, true, true)"
     end
 
     let JL_OPTIONS_TASK_METRICS_OFF = 0, JL_OPTIONS_TASK_METRICS_ON = 1

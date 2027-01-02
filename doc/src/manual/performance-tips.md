@@ -1782,7 +1782,8 @@ $ julia --math-mode=ieee wave.jl;
 4.443986180758249
 ```
 
-Here, the option `--math-mode=ieee` disables the `@fastmath` macro, so that we can compare results.
+Here, the option `--math-mode=ieee` disables the `@fastmath` macro, and the reordering of floating-point
+reductions in `@simd` loops, so that we can compare results.
 
 In this case, the speedup due to `@fastmath` is a factor of about 3.7. This is unusually large
 – in general, the speedup will be smaller. (In this particular example, the working set of the
