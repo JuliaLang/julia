@@ -8059,15 +8059,16 @@ static jl_cgval_t emit_expr(jl_codectx_t &ctx, jl_value_t *expr, ssize_t ssaidx_
         return emit_isdefined(ctx, args[0], allow_import);
     }
     else if (head == jl_throw_undef_if_not_sym) {
-        assert(nargs == 2);
+        assert(nargs == 2 || nargs == 3);
         jl_sym_t *var = (jl_sym_t*)args[0];
+        jl_value_t *scope = nargs == 3 ? args[2] : (jl_value_t*)jl_local_sym;
         Value *cond = emit_unbox(ctx, getInt1Ty(ctx.builder.getContext()), update_julia_type(ctx, emit_expr(ctx, args[1]), (jl_value_t*)jl_bool_type));
         if (var == jl_getfield_undefref_sym) {
             raise_exception_unless(ctx, cond,
                 literal_pointer_val(ctx, jl_undefref_exception));
         }
         else {
-            undef_var_error_ifnot(ctx, cond, var, (jl_value_t*)jl_local_sym);
+            undef_var_error_ifnot(ctx, cond, var, scope);
         }
         return ghostValue(ctx, jl_nothing_type);
     }
