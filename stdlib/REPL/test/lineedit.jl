@@ -1094,6 +1094,7 @@ end
             "ab cd\e\x7f" => "ab ",
             "ab\e[H\x04" => "b", # ^D on a non-empty buffer
             "ab\e[H\e[3~" => "b",
+            "ab\e[H\e[P" => "b", # Delete in st (#27392)
             "ab cd\x17" => "ab ", # ^W
             "ab cd\x01\ed" => " cd",
             "ab cd\x02\x02\x0b" => "ab ", # ^K
