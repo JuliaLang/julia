@@ -1533,7 +1533,7 @@ function sendfile(src::AbstractString, dst::AbstractString; force::Bool=true)
     flags = force ? UV_FS_COPYFILE_FICLONE : UV_FS_COPYFILE_FICLONE | UV_FS_COPYFILE_EXCL
     result = ccall(:jl_fs_copyfile, Cint, (Cstring, Cstring, Cint),
                     src, dst, flags % Cint)
-    uv_error("copyfile", result)
+    result < 0 && uv_error("copyfile($(repr(src)), $(repr(dst)))", result)
     return nothing
 end
 
