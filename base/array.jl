@@ -3368,6 +3368,12 @@ intersect(r::AbstractRange, v::AbstractVector) = intersect(v, r)
         _getindex(v, i)
     end
 end
+# With trailing 1s. Unlike the generic method, this works if an `Int` cannot represent `i1`.
+@propagate_inbounds function getindex(v::AbstractRange, i1::Integer, i2::Integer, I::Integer...)
+    inds = _to_range_indices(v, (i1, i2, I...))
+    @boundscheck checkbounds(v, inds...)
+    return @inbounds v[inds[1]]
+end
 
 """
     wrap(Array, m::Union{Memory{T}, MemoryRef{T}}, dims)

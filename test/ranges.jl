@@ -3183,6 +3183,31 @@ end
 
 end
 
+@testset "trailing 1s when the index does not fit in an Int (#54786)" begin
+    n = big(10)^20
+    for (r, i) in ((1:n, n), (Base.OneTo(n), n), (n:-1:1, n), (1:big(2):n, n ÷ 2),
+                   (range(1.0, 2.0, length=n), n),
+                   (UInt128(1):UInt128(n), UInt128(n)),
+                   (UInt64(1):typemax(UInt64), typemax(UInt64)))
+        @test r[i, 1] == r[i, big(1), 0x1] == r[i] == last(r)
+        @test r[[i], 1] == [last(r)]
+        @test isassigned(r, i, 1)
+        @test isassigned(r, i, big(1), 0x1)
+        @test_throws BoundsError r[i, 2]
+        @test_throws BoundsError r[1, i]
+        @test_throws BoundsError r[big(i) + 1, 1]
+        @test !isassigned(r, i, 2)
+        @test !isassigned(r, 1, i)
+        @test !isassigned(r, big(i) + 1, 1)
+        @test_throws ArgumentError r[i, true]
+        @test_throws ArgumentError isassigned(r, i, true)
+    end
+    @test_throws BoundsError (1:3)[n, 1]
+    @test !isassigned(1:3, n, 1)
+    # an index that fits in an Int is still converted to one
+    @test (1:Int8(2):300)[Int8(100), 1] == 199
+end
+
 @testset "unsigned index #44895" begin
     x = range(-1,1,length=11)
     @test x[UInt(1)] == -1.0
