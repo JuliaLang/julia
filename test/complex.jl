@@ -869,6 +869,22 @@ end
     @test isequal(atan(complex( NaN, NaN)),complex( NaN, NaN))
 end
 
+# Numbers without a signed zero, unsigned ones, and ones where adding 1 overflows
+@testset "functions of $(Complex{T}) match those of its float, issue #46250" for T in
+        (Bool, Int8, Int, UInt8, UInt, Rational{Int})
+    x = T <: Union{Bool,Unsigned} ? T[0, 1] : T[-3, -1, 0, 1, 3]
+    T <: Base.BitInteger && append!(x, (typemin(T), typemax(T)))
+    @testset "$f" for f in (sin, cos, tan, asin, acos, atan, sinh, cosh, tanh,
+                            asinh, acosh, atanh, cis)
+        for z in complex.(x, permutedims(x))
+            @test isequal(f(z), f(float(z)))
+        end
+    end
+end
+@test acosh(-3 + 0im) ≈ acosh(3) + pi*im
+@test acosh(-3//1 + 0//1*im) ≈ acosh(3) + pi*im
+@test cosh(complex(0x01, 0x02)) ≈ cosh(1.0 + 2.0im)
+
 # misc.
 
 @test complex(1//2,1//3)^2 === complex(5//36, 1//3)

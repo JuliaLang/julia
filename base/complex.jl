@@ -594,6 +594,7 @@ function cis(theta::Real)
 end
 
 function cis(z::Complex)
+    z = float(z)
     v = exp(-imag(z))
     s, c = sincos(real(z))
     Complex(v * c, v * s)
@@ -945,12 +946,14 @@ end
 
 
 function tan(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     w = tanh(Complex(-zi, zr))
     Complex(imag(w), -real(w))
 end
 
 function asin(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     if isinf(zr) && isinf(zi)
         return Complex(copysign(oftype(zr,pi)/4, zr),zi)
@@ -988,6 +991,7 @@ function acos(z::Complex)
 end
 
 function atan(z::Complex)
+    z = float(z)
     w = atanh(Complex(-imag(z),real(z)))
     Complex(imag(w),-real(w))
 end
@@ -999,6 +1003,7 @@ function sinh(z::Complex)
 end
 
 function cosh(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     cos(Complex(zi,-zr))
 end
@@ -1026,11 +1031,13 @@ function tanh(z::Complex{T}) where T
 end
 
 function asinh(z::Complex)
+    z = float(z)
     w = asin(Complex(-imag(z),real(z)))
     Complex(imag(w),-real(w))
 end
 
 function acosh(z::Complex)
+    z = float(z)
     zr, zi = reim(z)
     if isnan(zr) || isnan(zi)
         if isinf(zr) || isinf(zi)
