@@ -521,6 +521,13 @@ let fails = @testset NoThrowTestSet begin
         @test_throws r"sqrt\([Cc]omplx" sqrt(-1)
         @test_throws str->occursin("a T", str) error("a test")
         @test_throws ["BoundsError", "acquire", "1-element", "at index [2]"] [1][2]
+        # 38 - 42 - Fail - isa
+        looks_like_vector = view([1, 2], :)
+        @test looks_like_vector isa Vector
+        @test isa(:sym, String)
+        @test Base.isa(1 + 2im, Real)
+        @test !(0x01 isa Unsigned)
+        @test 1 < length("ab") isa String
     end
     for fail in fails
         @test fail isa Test.Fail
@@ -710,6 +717,27 @@ let fails = @testset NoThrowTestSet begin
         @test occursin(r"Message: \"BoundsError.* 1-element.*at index \[2\]", str)
     end
 
+    # Test that the type of `x` is printed if `x isa T` fails
+    let str = sprint(show, fails[38])
+        @test occursin("Expression: looks_like_vector isa Vector", str)
+        @test occursin("Evaluated: [1, 2]::$(typeof(view([1, 2], :))) isa Vector", str)
+    end
+
+    let str = sprint(show, fails[39])
+        @test occursin("Evaluated: :sym::Symbol isa String", str)
+    end
+
+    let str = sprint(show, fails[40])
+        @test occursin("Evaluated: Base.isa((1 + 2im)::Complex{$Int}, Real)", str)
+    end
+
+    let str = sprint(show, fails[41])
+        @test occursin("Evaluated: !(0x01::UInt8 isa Unsigned)", str)
+    end
+
+    let str = sprint(show, fails[42])
+        @test occursin("Evaluated: 1 < 2::$Int isa String", str)
+    end
 end
 
 struct BadError <: Exception end
