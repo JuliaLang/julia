@@ -318,6 +318,7 @@ function finish_nocycle(interp::AbstractInterpreter, frame::InferenceState{I}, t
         # a self-recursive frame has called itself while in progress: a cycle of one
         converge_cycle_effects!(frame.callstack, frame.cycleid)
         narrow_cycle_call_flags!(frame)
+        narrow_cycle_finalizer_effects!(frame)
     end
     opt_cache = IdDict{MethodInstance,CodeInstance}()
     finishinfer!(frame, interp::I, frame.cycleid, opt_cache)
@@ -554,6 +555,7 @@ end
 function adjust_cycle_frame!(sv::InferenceState, world::UInt, cycle_valid_worlds::WorldRange)
     update_valid_age!(sv, world, cycle_valid_worlds)
     narrow_cycle_call_flags!(sv)
+    narrow_cycle_finalizer_effects!(sv)
     return nothing
 end
 
@@ -567,6 +569,33 @@ function narrow_cycle_call_flags!(sv::InferenceState)
         caller.ssaflags[pc] &= flags | ~IR_FLAGS_FOR_EFFECTS
     end
     return nothing
+end
+
+# A call to `Core.finalizer` has no effects of the finalizer itself, but its `FinalizerInfo`
+# has a copy of them, which allows the optimizer to remove or inline the finalizer. If the
+# finalizer was in progress, this copy is partial as well.
+function narrow_cycle_finalizer_effects!(sv::InferenceState)
+    for (caller, pc) in sv.cycle_backedges
+        effects = effects_for_cycle(sv)
+        if is_effect_overridden(body_effects_override(caller), :terminates_globally)
+            effects = Effects(effects; terminates=true)
+        end
+        caller.stmt_info[pc] = narrow_finalizer_effects(caller.stmt_info[pc], effects)
+    end
+    return nothing
+end
+
+function narrow_finalizer_effects(@nospecialize(info::CallInfo), effects::Effects)
+    if isa(info, FinalizerInfo)
+        return FinalizerInfo(info.info, merge_effects(info.effects, effects))
+    elseif isa(info, UnionSplitApplyCallInfo) # `Core.finalizer(args...)`
+        infos = info.infos
+        for i = 1:length(infos)
+            (; call, arginfo) = infos[i]
+            infos[i] = ApplyCallInfo(narrow_finalizer_effects(call, effects), arginfo)
+        end
+    end
+    return info
 end
 
 function get_debuginfo(src)

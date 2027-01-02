@@ -1378,6 +1378,54 @@ end
 
 @test f_finalizer_throws()
 
+# The registration of a finalizer must not be removed because of the effects that the finalizer
+# seemed to have while it was still being inferred
+mutable struct RecursiveFinalizer; n::Int; end
+mutable struct RecursiveSplatFinalizer; n::Int; end
+const recursive_finalizer_count = Ref(0)
+Base.@assume_effects :terminates_globally @noinline function recursive_finalizer(x)
+    x.n < 0 && return nothing
+    x.n > 0 && register_recursive_finalizer(typeof(x), x.n - 1)
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+@noinline function register_recursive_finalizer(::Type{RecursiveFinalizer}, n::Int)
+    Core.finalizer(recursive_finalizer, RecursiveFinalizer(n))
+    return nothing
+end
+@noinline function register_recursive_finalizer(::Type{RecursiveSplatFinalizer}, n::Int)
+    args = (recursive_finalizer, RecursiveSplatFinalizer(n))
+    Core.finalizer(args...)
+    return nothing
+end
+for T in (RecursiveFinalizer, RecursiveSplatFinalizer)
+    recursive_finalizer_count[] = 0
+    recursive_finalizer(T(1))
+    GC.gc()
+    @test recursive_finalizer_count[] == 2
+end
+# the same for a finalizer that registers itself, without another function in the cycle
+mutable struct SelfFinalizer; n::Int; end
+mutable struct SelfSplatFinalizer; n::Int; end
+Base.@assume_effects :terminates_globally @noinline function self_finalizer(x::SelfFinalizer)
+    x.n < 0 && return nothing
+    x.n > 0 && Core.finalizer(self_finalizer, SelfFinalizer(x.n - 1))
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+Base.@assume_effects :terminates_globally @noinline function self_finalizer(x::SelfSplatFinalizer)
+    x.n < 0 && return nothing
+    x.n > 0 && Core.finalizer((self_finalizer, SelfSplatFinalizer(x.n - 1))...)
+    recursive_finalizer_count[] += 1
+    return nothing
+end
+for T in (SelfFinalizer, SelfSplatFinalizer)
+    recursive_finalizer_count[] = 0
+    self_finalizer(T(1))
+    GC.gc()
+    @test recursive_finalizer_count[] == 2
+end
+
 # Test finalizers with static parameters
 mutable struct DoAllocNoEscapeSparam{T}
     x
