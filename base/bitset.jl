@@ -322,6 +322,8 @@ filter!(f, s::BitSet) = unsafe_filter!(f, s)
 
 @inline in(n::Int, s::BitSet) = _bits_getindex(s.bits, n, s.offset)
 @inline in(n::Integer, s::BitSet) = _is_convertible_Int(n) ? in(Int(n), s) : false
+# like the other sets, compare with `isequal`
+in(x, s::BitSet) = any(isequal(x), s)::Bool
 
 function iterate(s::BitSet, (word, idx) = (CHK0, 0))
     while word == 0

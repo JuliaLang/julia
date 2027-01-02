@@ -3354,7 +3354,7 @@ end
 
 function intersect(v::AbstractVector, r::AbstractRange)
     T = promote_eltype(v, r)
-    common = Iterators.filter(in(r), v)
+    common = Iterators.filter(_in_set(r), v)
     seen = Set{T}(common)
     return vectorfilter(T, _shrink_filter!(seen), common)
 end

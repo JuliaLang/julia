@@ -252,6 +252,8 @@ isequal(z::Complex, w::Real) = isequal(real(z),w)::Bool & isequal(imag(z),zero(w
 isequal(z::Real, w::Complex) = isequal(z,real(w))::Bool & isequal(zero(z),imag(w))::Bool
 
 in(x::Complex, r::AbstractRange{<:Real}) = isreal(x) && real(x) in r
+_in_set(x::Complex, r::AbstractRange{<:Real}) =
+    isequal(imag(x), zero(eltype(r))) && _in_set(real(x), r)
 
 const h_imag = 0x32a7a07f3e7cd1f9 % UInt
 const hash_0_imag = hash(0, h_imag)

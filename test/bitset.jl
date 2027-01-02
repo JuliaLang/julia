@@ -66,6 +66,12 @@ end
     @test hash(BitSet([1])) != hash(s)
 
     @test !(-1 in BitSet(1:10))
+    # compares with `isequal`, like other sets
+    for s in (BitSet(0:1), Set(0:1))
+        @test 0.0 in s
+        @test !(-0.0 in s)
+        @test (missing in s) === false
+    end
 end
 
 @testset "issue #8570" begin
