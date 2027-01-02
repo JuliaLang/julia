@@ -1884,7 +1884,11 @@ function show_block(io::IO, head, args::Vector, body, indent::Int, quote_level::
 end
 show_block(io::IO,head,    block,i::Int, quote_level::Int) = show_block(io,head, [], block,i, quote_level)
 function show_block(io::IO, head, arg, block, i::Int, quote_level::Int)
-    if is_expr(arg, :block) || is_expr(arg, :quote)
+    # A block is a list in `for i = a, j = b` and `let a = 1, b = 2`. The parser also wraps the
+    # condition of `elseif` in a block, to record its line. Any other block is code.
+    islist = is_expr(arg, :block) && (head === :for || head === :let ||
+        head === :elseif && count(x -> !isa(x, LineNumberNode), arg.args) == 1)
+    if islist
         show_block(io, head, arg.args, block, i, quote_level)
     else
         show_block(io, head, Any[arg], block, i, quote_level)
