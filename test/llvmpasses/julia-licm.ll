@@ -349,3 +349,121 @@ loop:
 exit:
   ret void
 }
+
+declare void @readonly_helper(ptr addrspace(10)) memory(read)
+declare void @llvm.assume(i1)
+declare void @throw_exit() noreturn
+
+; Non-safepoint calls (readonly helpers, LLVM intrinsics) and throwing exit
+; blocks outside the loop do not prevent hoisting write barriers.
+; CHECK-LABEL: @hoist_wb_with_nonsafepoint_calls
+; CHECK: preheader:
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK: br label %loop
+; CHECK: loop:
+; CHECK-NOT: call void {{.*}}write_barrier
+; CHECK: ret void
+define void @hoist_wb_with_nonsafepoint_calls(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %cond, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  call void @llvm.assume(i1 %cond)
+  call void @readonly_helper(ptr addrspace(10) %child)
+  br i1 %cond, label %body, label %oob
+body:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+oob:
+  call void @throw_exit()
+  unreachable
+exit:
+  ret void
+}
+
+; In a nested loop where only the outer loop contains a safepoint, the write
+; barrier hoists to the inner preheader but not out of the outer loop.
+; CHECK-LABEL: @hoist_wb_nested_outer_safepoint
+; CHECK: outer.preheader:
+; CHECK-NOT: write_barrier
+; CHECK: br label %outer
+; CHECK: outer:
+; CHECK: call void @use(
+; CHECK: inner.preheader:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK-NEXT: br label %inner
+; CHECK: inner:
+; CHECK-NOT: write_barrier
+; CHECK: ret void
+define void @hoist_wb_nested_outer_safepoint(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %inner_done, i1 %outer_done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %outer.preheader
+outer.preheader:
+  br label %outer
+outer:
+  call void @use(ptr addrspace(10) %parent)
+  br label %inner.preheader
+inner.preheader:
+  br label %inner
+inner:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br i1 %inner_done, label %outer.latch, label %inner
+outer.latch:
+  br i1 %outer_done, label %exit, label %outer
+exit:
+  ret void
+}
+
+; A conditional write barrier still hoists when its operands are known non-null
+; and non-poison in the preheader (including a constant null child).
+; CHECK-LABEL: @hoist_wb_conditional_safe_speculate
+; CHECK: preheader:
+; CHECK-NEXT: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NOT: write_barrier
+; CHECK: ret void
+define void @hoist_wb_conditional_safe_speculate(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %c, i1 %done) {
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  br i1 %c, label %do_wb, label %latch
+do_wb:
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child, ptr addrspace(11) %slot, ptr addrspace(10) null)
+  br label %latch
+latch:
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}
+
+; Hoisting a non-escaping allocation removes the only safepoint in the loop,
+; allowing a subsequent write barrier to hoist in the same pass.
+; CHECK-LABEL: @hoist_wb_after_hoisted_alloc
+; CHECK: preheader:
+; CHECK: call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(
+; CHECK: call void @llvm.memset
+; CHECK: call void {{.*}}@julia.field_write_barrier.p11
+; CHECK-NEXT: br label %loop
+; CHECK: loop:
+; CHECK-NOT: @julia.gc_alloc_obj
+; CHECK-NOT: write_barrier
+; CHECK: ret void
+define void @hoist_wb_after_hoisted_alloc(ptr addrspace(10) noundef nonnull %parent, ptr addrspace(10) noundef nonnull %child, i1 %done) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %slot = addrspacecast ptr addrspace(10) %parent to ptr addrspace(11)
+  br label %preheader
+preheader:
+  br label %loop
+loop:
+  %tmp = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(ptr nonnull %pgcstack, i64 8, ptr addrspace(10) @tag) #1
+  store i64 1, ptr addrspace(10) %tmp, align 8
+  call void (ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...) @julia.field_write_barrier.p11(ptr addrspace(10) %parent, ptr addrspace(11) %slot, ptr addrspace(10) %child)
+  br i1 %done, label %exit, label %loop
+exit:
+  ret void
+}

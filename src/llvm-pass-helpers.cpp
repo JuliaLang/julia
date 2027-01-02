@@ -10,6 +10,7 @@
 #include "llvm/IR/Attributes.h"
 #include "llvm/IR/DerivedTypes.h"
 #include <llvm/IR/Function.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Metadata.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Type.h>
@@ -114,6 +115,51 @@ std::optional<size_t> JuliaPassContext::getInlineMemorySize(const CallInst *call
     if (!nbytes || !jl_genericmemory_data_inline(nbytes->getZExtValue()))
         return std::nullopt;
     return JL_GENERICMEMORY_INLINE_DATA_OFFSET + nbytes->getZExtValue();
+}
+
+bool JuliaPassContext::maySafepoint(const Instruction &I) const
+{
+    const auto *CB = dyn_cast<CallBase>(&I);
+    if (!CB)
+        return false;
+    // Conservatively treat non-CallInst CallBases (e.g. InvokeInst) as safepoints.
+    const auto *CI = dyn_cast<CallInst>(CB);
+    if (!CI)
+        return true;
+    // Calls tagged "julia.safepoint" by codegen are Julia calls whose memory
+    // effects were narrowed from inferred effects, and "gc-transition" calls
+    // are bracketed with safepoints by LateLowerGCFrame::CleanupIR.
+    if (CI->canReturnTwice() || CI->hasFnAttr("julia.safepoint") ||
+        CI->getOperandBundle("gc-transition"))
+        return true;
+    const Function *callee = CI->getCalledFunction();
+    if (callee) {
+        if (callee == cancel_point_func)
+            return true;
+        // Known functions emitted in codegen that are not safepoints
+        if (callee == pointer_from_objref_func || callee == pointer_to_objref_func ||
+            callee == gc_preserve_begin_func || callee == gc_preserve_end_func ||
+            callee == typeof_func || callee == blackbox_func ||
+            callee == pgcstack_getter || callee->getName() == XSTR(jl_egal__unboxed) ||
+            callee->getName() == XSTR(jl_lock_value) || callee->getName() == XSTR(jl_unlock_value) ||
+            callee->getName() == XSTR(jl_lock_field) || callee->getName() == XSTR(jl_unlock_field) ||
+            isWriteBarrierFunc(callee) || callee == gc_loaded_func ||
+            callee == pop_handler_noexcept_func || callee->getName() == "memcmp") {
+            return false;
+        }
+        if (callee->getMemoryEffects().onlyReadsMemory() ||
+            callee->getMemoryEffects().onlyAccessesArgPointees()) {
+            return false;
+        }
+    }
+    if (isa<IntrinsicInst>(CI))
+        // Intrinsics are never safepoints.
+        return false;
+    auto effects = CI->getMemoryEffects();
+    if (effects.onlyAccessesArgPointees() || effects.onlyReadsMemory())
+        // Readonly functions and functions that cannot change GC state (which is inaccessiblemem) are not safepoints
+        return false;
+    return true;
 }
 
 llvm::Function *JuliaPassContext::getOrNull(

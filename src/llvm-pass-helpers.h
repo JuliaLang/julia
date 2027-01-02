@@ -139,6 +139,11 @@ struct JuliaPassContext {
     // returns the size of the whole object.
     std::optional<size_t> getInlineMemorySize(const llvm::CallInst *call) const;
 
+    // Whether `I` may reach a GC safepoint (conservatively returns true for
+    // calls/invokes that may change GC state, transition GC state, return twice,
+    // or are marked "julia.safepoint").
+    bool maySafepoint(const llvm::Instruction &I) const;
+
 private:
     llvm::Module *module;
 };

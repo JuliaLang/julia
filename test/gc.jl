@@ -370,3 +370,103 @@ GC.enable(true); GC.gc(false) # incremental collection
         Libc.free(p)
     end
 end
+
+# Issue #65995: JuliaLICM must not hoist write barriers across in-loop safepoints
+# or speculatively above null/undef guards.
+mutable struct LICMBox65995
+    v::Any
+end
+struct LICMMaybeParent65995
+    b::LICMBox65995
+    LICMMaybeParent65995() = new()
+end
+struct LICMMaybeChild65995
+    v::Any
+    LICMMaybeChild65995() = new()
+end
+@noinline licm_young_gc_65995() = GC.gc(false)
+@noinline licm_clear_box_65995!(box::LICMBox65995) = (box.v = nothing; nothing)
+@noinline function licm_store_after_gc_65995!(box::LICMBox65995, n::Int)
+    child = fill(1.5, 12)
+    weak = WeakRef(child)
+    for _ in 1:n
+        licm_young_gc_65995()
+        box.v = child
+    end
+    return weak
+end
+@noinline function licm_store_before_gc_65995!(box::LICMBox65995, n::Int)
+    child = fill(1.5, 12)
+    weak = WeakRef(child)
+    for i in 1:n
+        box.v = child
+        if i == 1
+            licm_clear_box_65995!(box)
+            licm_young_gc_65995()
+        end
+    end
+    return weak
+end
+@noinline function licm_undef_parent_65995!(mp::LICMMaybeParent65995, x, n::Int)
+    for _ in 1:n
+        if isdefined(mp, :b)
+            mp.b.v = x
+        end
+    end
+end
+@noinline function licm_undef_parent_while_65995!(mp::LICMMaybeParent65995, x)
+    i = 1
+    while isdefined(mp, :b) && i <= 5
+        mp.b.v = x
+        i += 1
+    end
+end
+@noinline function licm_undef_child_65995!(box::LICMBox65995, mc::LICMMaybeChild65995, n::Int)
+    for _ in 1:n
+        if isdefined(mc, :v)
+            box.v = mc.v
+        end
+    end
+end
+@noinline function licm_cond_local_child_65995!(box::LICMBox65995, flag::Bool, n::Int)
+    if flag
+        x = fill(1.5, 12)
+    end
+    for _ in 1:n
+        if flag
+            box.v = x
+        end
+    end
+end
+@testset "JuliaLICM write barrier hoisting (#65995)" begin
+    for ngc in (1, 2)
+        for _ in 1:5
+            box = LICMBox65995(nothing)
+            for _ in 1:ngc
+                GC.gc(false)
+            end
+            weak = licm_store_after_gc_65995!(box, 1)
+            GC.gc(false)
+            @test weak.value !== nothing
+            @test box.v isa Vector{Float64} && box.v == fill(1.5, 12)
+            box.v = nothing
+        end
+    end
+    for _ in 1:5
+        box = LICMBox65995(nothing)
+        GC.gc(false); GC.gc(false)
+        weak = licm_store_before_gc_65995!(box, 2)
+        GC.gc(false)
+        @test weak.value !== nothing
+        @test box.v isa Vector{Float64} && box.v == fill(1.5, 12)
+        box.v = nothing
+    end
+    mp = LICMMaybeParent65995()
+    licm_undef_parent_65995!(mp, [1.0], 5)
+    licm_undef_parent_while_65995!(mp, [1.0])
+    box = LICMBox65995(nothing)
+    GC.gc(false); GC.gc(false)
+    licm_undef_child_65995!(box, LICMMaybeChild65995(), 5)
+    licm_cond_local_child_65995!(box, false, 5)
+    @test box.v === nothing
+end
