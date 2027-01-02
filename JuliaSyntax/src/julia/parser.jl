@@ -2561,6 +2561,7 @@ end
 function parse_macro_name(ps::ParseState)
     # @! x   ==>  (macrocall @! x)
     # @.. x  ==>  (macrocall (macro_name ..) x)
+    # @... x ==>  (macrocall (macro_name (error (DotsIdentifier-3))) x)
     # @$ x   ==>  (macrocall (macro_name $) x)
     # @var"#" x   ==>  (macrocall (macro_name (var #)) x)
     bump_disallowed_space(ps)
@@ -2570,6 +2571,11 @@ function parse_macro_name(ps::ParseState)
     if b.kind == K"parens"
         emit_diagnostic(ps, mark,
             warning="parenthesizing macro names is unnecessary")
+        b = peek_behind(ps)
+        if b.kind == K"DotsIdentifier" && numeric_flags(b.flags) == 3
+            # @(...) x  ==>  (macrocall (macro_name (error (parens (DotsIdentifier-3)))) x)
+            emit(ps, mark, K"error", error="invalid macro name")
+        end
     elseif !_is_valid_macro_name(b)
         # @[x] y z  ==>  (macrocall (macro_name (error (vect x))) y z)
         emit(ps, mark, K"error", error="invalid macro name")

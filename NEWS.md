@@ -29,6 +29,8 @@ Language changes
   they could previously crash Julia with a duplicate symbol ([#66330]).
 * A static parameter can no longer have the name of the global function whose method declares it,
   as in `f(x::f) where f = x`. This used to add the method to `TypeVar` and not to `f` ([#32531]).
+* `...` is no longer accepted as the name of a macro, so `@...` is a syntax error, as `macro ...() end`
+  already was. A macro that was defined as `macro var"..."() end` can be called as `@var"..."` ([#58892]).
 
 Compiler/Runtime improvements
 -----------------------------
