@@ -3541,12 +3541,16 @@ function abstract_eval_new(interp::AbstractInterpreter, e::Expr, sstate::Stateme
                            sv::AbsIntState)
     𝕃ᵢ = typeinf_lattice(interp)
     argtype = abstract_eval_value(interp, e.args[1], sstate, sv)
-    rt, _... = instanceof_tfunc(argtype, true)
+    rt, isexact = instanceof_tfunc(argtype, true)
+    hasfree = has_free_typevars(rt)
+    # `:new` throws on a type with free type variables. An exact type is the value itself, while
+    # an inexact one may be `==` to a type without free type variables, which `:new` accepts.
+    hasfree && isexact && return RTEffects(Bottom, TypeError, EFFECTS_THROWS)
     ut = unwrap_unionall(rt)
     # only the runtime may allocate such a type (see `check_new_struct_type`)
     isa(ut, DataType) && datatype_hashiddenfields(ut) && return RTEffects(Bottom, ErrorException, EFFECTS_THROWS)
     exct = Union{ErrorException,TypeError}
-    if isa(ut, DataType) && !isabstracttype(ut)
+    if isa(ut, DataType) && !isabstracttype(ut) && !hasfree
         ismutable = ismutabletype(ut)
         fcount = datatype_fieldcount(ut)
         nargs = length(e.args) - 1
