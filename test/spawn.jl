@@ -8,6 +8,7 @@ using Random, Sockets, SHA
 using Downloads: Downloads, download
 isdefined(Main, :samepath) || @eval Main include("testhelpers/samepath.jl")
 using Main: samepath
+isdefined(Main, :FakePTYs) || @eval Main include("testhelpers/FakePTYs.jl")
 
 valgrind_off = ccall(:jl_running_on_valgrind, Cint, ()) == 0
 
@@ -300,6 +301,69 @@ end
     @test read(p.out, String) == "b"
     @test eof(p.out)
     close(p)
+end
+
+@testset "closewrite flushes the send buffer" begin
+    server = listen(ip"127.0.0.1", 0)
+    client = connect(ip"127.0.0.1", getsockname(server)[2])
+    conn = accept(server)
+    Base.buffer_writes(client, 64)
+    write(client, "hello")
+    @test bytesavailable(client.sendbuf) == 5
+    closewrite(client)
+    @test read(conn, String) == "hello"
+    write(conn, "bye")
+    close(conn)
+    @test read(client, String) == "bye"
+    close(client)
+    close(server)
+
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    if !isreadable(p.in) # see the next testset for duplex pipes
+        Base.buffer_writes(p.in, 64)
+        write(p.in, "hello")
+        closewrite(p.in)
+        @test read(p.out, String) == "hello"
+    end
+    close(p)
+end
+
+# Unix cannot half-close a stream that is not a socket. When closewrite fails for that
+# reason, both directions must stay open.
+Sys.iswindows() || @testset "closewrite of duplex streams that are not sockets (#65923)" begin
+    function test_closewrite_refused(s)
+        @test isreadable(s) && iswritable(s)
+        @test_throws Base._UVError("shutdown", Base.UV_ENOTSOCK) closewrite(s)
+        @test isopen(s) && isreadable(s) && iswritable(s)
+    end
+
+    pts, ptm = Main.FakePTYs.open_fake_pty()
+    tty = Base.TTY(pts)
+    test_closewrite_refused(tty)
+    close(tty)
+    Base.close_stdio(pts)
+    close(ptm)
+
+    p = Pipe()
+    Base.link_pipe!(p; reader_supports_async=true, writer_supports_async=true)
+    isreadable(p.in) && test_closewrite_refused(p.in) # e.g. on FreeBSD
+    close(p)
+
+    Sys.islinux() && mktempdir() do dir
+        path = Libc.mkfifo(joinpath(dir, "fifo"))
+        file = Base.Filesystem.open(path, Base.Filesystem.JL_O_RDWR | Base.Filesystem.JL_O_NONBLOCK)
+        s = Base.PipeEndpoint(Libc.dup(file.handle))
+        close(file)
+        test_closewrite_refused(s)
+        write(s, "unbuffered\n")
+        @test readline(s) == "unbuffered"
+        Base.buffer_writes(s, 64)
+        write(s, "buffered\n")
+        test_closewrite_refused(s)
+        @test readline(s) == "buffered"
+        close(s)
+    end
 end
 
 # issue #5904

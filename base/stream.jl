@@ -757,6 +757,14 @@ end
 
 function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     iolock_begin()
+    while iswritable(s)
+        buf = s.sendbuf
+        (buf === nothing || bytesavailable(buf) == 0) && break
+        # flush waits for the write, so it must be called without the iolock
+        iolock_end()
+        flush(s; cancel)
+        iolock_begin()
+    end
     if !iswritable(s)
         iolock_end()
         return
@@ -765,6 +773,21 @@ function closewrite(s::LibuvStream; cancel::CancelTokenArg=DEFAULT_CANCEL)
     src = cancel_source(tok)
     # entry check: throw before issuing the shutdown request
     _iolocked_checkcancel(src)
+    if !Sys.iswindows() && ccall(:uv_is_readable, Cint, (Ptr{Cvoid},), s.handle) != 0
+        # Only a socket can be half-closed, but a FIFO, a terminal, or any pipe on some
+        # systems (e.g. FreeBSD) can be duplex too. Reject those before calling libuv,
+        # which marks the stream as not writable before it finds out.
+        st = try
+            stat(_fd(s))
+        catch
+            iolock_end()
+            rethrow()
+        end
+        if !issocket(st)
+            iolock_end()
+            uv_error("shutdown", UV_ENOTSOCK)
+        end
+    end
     req = Libc.malloc(_sizeof_uv_shutdown)
     uv_req_set_data(req, C_NULL) # in case we get interrupted before arriving at the wait call
     err = ccall(:uv_shutdown, Int32, (Ptr{Cvoid}, Ptr{Cvoid}, Ptr{Cvoid}),
