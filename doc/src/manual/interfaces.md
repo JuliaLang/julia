@@ -479,7 +479,7 @@ V = view(A, [1,2,4], :)   # is not strided, as the spacing between rows is not f
 | `Base.broadcastable(x)` | Convert `x` to an object that has `axes` and supports indexing |
 | **Bypassing default machinery** | |
 | `Base.copy(bc::Broadcasted{DestStyle})` | Custom implementation of `broadcast` |
-| `Base.copyto!(dest, bc::Broadcasted{DestStyle})` | Custom implementation of `broadcast!`, specializing on `DestStyle` |
+| `Base.copyto!(dest::AbstractArray, bc::Broadcasted{DestStyle})` | Custom implementation of `broadcast!`, specializing on `DestStyle` |
 | `Base.copyto!(dest::DestType, bc::Broadcasted{Nothing})` | Custom implementation of `broadcast!`, specializing on `DestType` |
 | `Base.Broadcast.broadcasted(f, args...)` | Override the default lazy behavior within a fused expression |
 | `Base.Broadcast.instantiate(bc::Broadcasted{DestStyle})` | Override the computation of the lazy broadcast's axes |
@@ -683,9 +683,11 @@ to avoid ambiguities between packages we recommend the following convention.
 
 If you wish to specialize on a particular style `DestStyle`, define a method for
 ```julia
-copyto!(dest, bc::Broadcasted{DestStyle})
+copyto!(dest::AbstractArray, bc::Broadcasted{DestStyle})
 ```
-Optionally, with this form you can also specialize on the type of `dest`.
+Without a type for `dest`, this method would be ambiguous with the generic
+`copyto!(::AbstractArray, ::Broadcasted)`. You can also use a more specific type for `dest`,
+or the type of your own container if that is not an `AbstractArray`.
 
 If instead you want to specialize on the destination type `DestType` without specializing
 on `DestStyle`, then you should define a method with the following signature:
@@ -696,7 +698,8 @@ copyto!(dest::DestType, bc::Broadcasted{Nothing})
 
 This leverages a fallback implementation of `copyto!` that converts the wrapper into a
 `Broadcasted{Nothing}`. Consequently, specializing on `DestType` has lower precedence than
-methods that specialize on `DestStyle`.
+methods that specialize on `DestStyle`. The fallback exists only for `AbstractArray`
+destinations. For any other `DestType`, define `copyto!(dest::DestType, bc::Broadcasted)` instead.
 
 Similarly, you can completely override out-of-place broadcasting with a `copy(::Broadcasted)`
 method.
