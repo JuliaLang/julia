@@ -1071,6 +1071,7 @@ end
 end
 
 function set_ssl_cert_locations(cert_loc)
+    ensure_initialized() # no-op if this is called as part of the initialization
     cert_file = cert_dir = Cstring(C_NULL)
     if isdir(cert_loc) # directories
         cert_dir = cert_loc

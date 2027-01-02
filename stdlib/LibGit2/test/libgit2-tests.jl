@@ -196,6 +196,13 @@ end
     run(`$(Base.julia_cmd()) --startup-file=no -e $code`)
 end
 
+# This must work as the first call into libgit2, hence the separate processes (#17789)
+@testset "SSL certificate locations: $cert_loc" for cert_loc in ("bad_ca_roots.pem", ".")
+    code = "import LibGit2; LibGit2.set_ssl_cert_locations(only(ARGS))"
+    cmd = `$(Base.julia_cmd()) --startup-file=no -e $code $(joinpath(@__DIR__, cert_loc))`
+    @test success(pipeline(cmd; stdout, stderr))
+end
+
 # See #21872 and #21636
 LibGit2.version() >= v"0.26.0" && Sys.isunix() && @testset "Default config with symlink" begin
     with_libgit2_temp_home() do tmphome
