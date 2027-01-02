@@ -85,6 +85,10 @@ end
         ax = to_indices(r, (L,))[1]
         @test ax === L
     end
+    @testset "limits of $S" for S in (Base.Slice(r), Base.IdentityUnitRange(OneToInf{BigInt}()))
+        @test first(S) === 1
+        @test last(S) === Infinity()
+    end
 end
 
 @testset "vector indices" begin
