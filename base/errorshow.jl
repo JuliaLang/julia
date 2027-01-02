@@ -554,6 +554,27 @@ stacktrace_contract_userdir()::Bool = Base.get_bool_env("JULIA_STACKTRACE_CONTRA
 stacktrace_linebreaks()::Bool = Base.get_bool_env("JULIA_STACKTRACE_LINEBREAKS", false) === true
 stacktrace_full_loading()::Bool = Base.get_bool_env("JULIA_STACKTRACE_FULL_LOADING", false) === true
 
+# Whether there is a `Union` with a free type variable in `t`
+function has_typevar_union(@nospecialize(t))
+    if !has_free_typevars(t)
+        return false
+    elseif isa(t, Union)
+        return true
+    elseif isa(t, UnionAll)
+        return has_typevar_union(t.body)
+    elseif isa(t, TypeVar)
+        return has_typevar_union(t.lb) || has_typevar_union(t.ub)
+    elseif isType(t)
+        return has_typevar_union(type_parameter(t))
+    elseif isvarargtype(t)
+        return has_typevar_union(unwrapva(t))
+    end
+    for p in (t::DataType).parameters
+        has_typevar_union(p) && return true
+    end
+    return false
+end
+
 # Print `::<sig>` with structural framing (type names, braces) in the default
 # color, matching parameters and their separating commas in gray, and the
 # topmost differing subtree(s) in `error_color`.
@@ -859,8 +880,10 @@ function show_method_candidates(io::IO, ex::MethodError, kwargs=[])
                     end
                     # If there is no typeintersect then the type signature from the method is
                     # inserted in t_i this ensures if the type at the next i matches the type
-                    # signature then there will be a type intersect
-                    t_i[i] = sig[i]
+                    # signature then there will be a type intersect. `Any` does so too. It is
+                    # used only for unions with type variables, whose intersection with themselves
+                    # can take exponential time, because `typeintersect` is less exact with it.
+                    t_i[i] = has_typevar_union(sig[i]) ? Any : sig[i]
                 else
                     right_matches += j==i ? 1 : 0
                     if use_color
