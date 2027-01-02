@@ -382,7 +382,9 @@ end
 
 function convert_local_function_decl(ctx, ex)
     ck = closure_key(ctx, ex[1])
-    haskey(ctx.closure_infos, ck) && return @ast ctx ex (::tombstone)
+    if haskey(ctx.closure_infos, ck) || is_redundant_function_decl(ctx, ck, ex)
+        return @ast ctx ex (::tombstone)
+    end
 
     closure_binds = ctx.closure_bindings[ck]
     field_syms, field_orig_bindings, field_inds, field_is_box, capt_sp =
@@ -712,13 +714,14 @@ function _convert_closures(ctx::ClosureConversionCtx, ex)
             ck = closure_key(ctx, name)
             cl_ssa = get(ctx.closure_structs, ck, nothing)
             if cl_ssa === nothing
-                @ast ctx ex (::tombstone)
+                # `f` may not be defined yet
+                @ast ctx ex [:removable (::nothing)]
             else
                 delete!(ctx.closure_structs, ck)
                 convert_assignment(ctx, @ast ctx ex [:(=) name cl_ssa])
             end
         else
-            @ast ctx ex (::tombstone)
+            @ast ctx ex [:removable name]
         end
     elseif k == :_opaque_closure
         ck = closure_key(ctx, ex[1])
