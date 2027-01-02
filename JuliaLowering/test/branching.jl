@@ -611,3 +611,138 @@ end
     end
     """) == [1,2]
 end
+
+# `@goto` into a loop or call skips SSA values that the code after the label uses. More tests, for
+# both lowerings, are in test/syntax.jl
+@testset "(AI) symbolic goto skipping definitions" begin
+    # Skipped variables and names are read at the jump instead, and types are made when used
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_reads_names(skip, x::T) where {T}
+        y::Int = x
+        increment() = y += 1
+        increment()
+        skip && @goto inside
+        (x, y, Base.pi, Vector{T}, (1, Vector{T}), begin
+            @label inside
+            2
+        end)
+    end
+    """)
+    @test f(true, 1) == (1, 2, pi, Vector{Int}, (1, Vector{Int}), 2)
+
+    # ... but not if that can throw an error, since the value may not be needed
+    f = JuliaLowering.include_string(test_mod, """
+    struct NoProperties
+        x
+    end
+    Base.getproperty(::NoProperties, ::Symbol) = error()
+    const no_properties = NoProperties(1)
+    function goto_skips_errors(skip, N)
+        skip && @goto inside
+        (Array{Int,N}, Array{Int,"1"}, no_properties.x, begin
+            @label inside
+            return 2
+        end)
+    end
+    """)
+    @test f(true, "1") == 2
+
+    # The next iteration of a loop reads `s` again, also if the loop is made of `@goto`
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_into_update_in_goto_loop(n)
+        s = i = 0
+        @label next
+        i += 1
+        i > n && return s
+        @goto inside
+        s += begin
+            i = 0
+            @label inside
+            i
+        end
+        @goto next
+    end
+    """)
+    @test f(3) == 6
+
+    # ... or if it can be entered in the middle, and is left before the label
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_into_update_in_entered_loop(skip, n)
+        s = 0
+        skip && @goto start
+        while n > 0
+            n < 5 && @goto inside
+            @label start
+            s += begin
+                @goto outside
+                @label inside
+                n
+            end
+            n -= 1
+        end
+        @label outside
+        s
+    end
+    """)
+    @test f(false, 3) == 6
+
+    # ... or if only an error leads to it
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_into_update_after_error()
+        s = 0
+        for x in 1:2
+            again = true
+            try
+                x == 2 && @goto inside
+                while again
+                    s += begin
+                        error()
+                        @label inside
+                        again = false
+                        x
+                    end
+                end
+            catch
+                s = 10
+            end
+        end
+        s
+    end
+    """)
+    @test f() == 12
+
+    # `outside` doesn't start an iteration, so `n` is not read again
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_back_into_call_in_entered_loop()
+        r = []
+        n = 0
+        @goto inside
+        while n < 3
+            push!(r, (n, begin
+                @label inside
+                n += 1
+                n == 2 && @goto outside
+                n
+            end))
+            @label outside
+            n == 2 && @goto inside
+        end
+        r
+    end
+    """)
+    @test f() == [(0, 1), (1, 3)]
+
+    # The function ends with the `finally` block, since the `try` block never completes
+    f = JuliaLowering.include_string(test_mod, """
+    function goto_loop_in_try_finally(xs)
+        try
+            @label next
+            pop!(xs)
+            @goto next
+        finally
+            isempty(xs) && push!(xs, 1)
+        end
+    end
+    """)
+    @test_throws ArgumentError f([1])
+end
