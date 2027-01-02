@@ -427,9 +427,28 @@ AbstractFloat(x::BigInt) = BigFloat(x)
 float(::Type{BigInt}) = BigFloat
 
 BigFloat(x::Real, r::RoundingMode; precision::Integer=_precision_with_base_2(BigFloat)) =
-    BigFloat(x, convert(MPFRRoundingMode, r); precision=precision)::BigFloat
+    _bigfloat_rounding(x, r, precision)::BigFloat
 BigFloat(x::AbstractString, r::RoundingMode; precision::Integer=_precision_with_base_2(BigFloat)) =
-    BigFloat(x, convert(MPFRRoundingMode, r); precision=precision)
+    _bigfloat_rounding(x, r, precision)
+
+_bigfloat_rounding(x, r::RoundingMode, precision) =
+    BigFloat(x, convert(MPFRRoundingMode, r); precision)
+# MPFR has no ties-away or ties-up mode. With one more bit, all midpoints are exact, so rounding
+# to that first, away from the side that wins a tie, keeps `x` on its side of each midpoint.
+# If the result still has that bit, `x` is at or past a midpoint, and the winning side is right.
+_bigfloat_rounding(x, ::RoundingMode{:NearestTiesUp}, precision) =
+    BigFloat(BigFloat(x, MPFRRoundDown; precision=precision+1), MPFRRoundUp; precision)
+_bigfloat_rounding(x, ::RoundingMode{:NearestTiesAway}, precision) =
+    BigFloat(BigFloat(x, MPFRRoundToZero; precision=precision+1), MPFRRoundFromZero; precision)
+
+function Rounding._midpoint_from_zero(y::Union{Float64,BigFloat}, neg::Bool)
+    ulp = eps(y)
+    # exact, whatever the current precision is
+    setprecision(BigFloat, precision(y) + 1) do
+        half = BigFloat(ulp) / 2
+        neg ? BigFloat(y) - half : BigFloat(y) + half
+    end
+end
 
 ## BigFloat -> Integer
 _unchecked_cast(T, x::BigFloat, r::RoundingMode) = _unchecked_cast(T, x, convert(MPFRRoundingMode, r))

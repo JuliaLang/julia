@@ -1954,6 +1954,25 @@ Stacktrace:
 UndefRefError
 
 """
+    Float16(x [, mode::RoundingMode])
+
+Create a `Float16` from `x`. If `x` is not exactly representable then `mode` determines how
+`x` is rounded.
+
+# Examples
+```jldoctest
+julia> Float16(1/3, RoundDown)
+Float16(0.3333)
+
+julia> Float16(1/3, RoundUp)
+Float16(0.3335)
+```
+
+See [`RoundingMode`](@ref) for available rounding modes.
+"""
+Float16(x)
+
+"""
     Float32(x [, mode::RoundingMode])
 
 Create a `Float32` from `x`. If `x` is not exactly representable then `mode` determines how
