@@ -1095,6 +1095,9 @@ function test_allocs()
     @test 0 == @allocations sort!(i, rev=false)
     rand!(i)
     @test 0 == @allocations sort!(i, order=Base.Reverse)
+    p = [Pair(rand(1:5), k) for k in 1:16]
+    sort!(copy(p); by=first) # compile
+    @test 0 == @allocations sort!(p; by=first)
 end
 @testset "Small calls do not unnecessarily allocate" begin
     test_allocs()
@@ -1108,6 +1111,14 @@ end
             @test issorted(sort(x), by=x -> x+7)
             reverse!(x)
         end
+    end
+    # StableCheckSorted must preserve relative order of equal keys when reversing
+    for alg in (Base.DEFAULT_STABLE, Base.Sort.StableCheckSorted(InsertionSort))
+        @test sort([3 => 1, 2 => 2, 2 => 3, 1 => 4]; by=first, alg) == [1 => 4, 2 => 2, 2 => 3, 3 => 1]
+        @test sort([2 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 1, 2 => 2]
+        @test sort([3 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 2, 3 => 1]
+        o_hi = OffsetArray([3 => 1, 2 => 2, 1 => 3], typemax(Int)-3)
+        @test sort(o_hi; by=first, alg) == OffsetArray([1 => 3, 2 => 2, 3 => 1], typemax(Int)-3)
     end
 end
 

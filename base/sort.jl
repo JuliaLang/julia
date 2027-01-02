@@ -5,7 +5,7 @@ module Sort
 using Base.Order
 
 using Base: copymutable, midpoint, require_one_based_indexing, uinttype, tail,
-    sub_with_overflow, add_with_overflow, BitIntegerType, top_set_bit, uabs, maybe_unsigned
+    sub_with_overflow, add_with_overflow, BitIntegerType, BitUnsigned_types, top_set_bit, uabs, maybe_unsigned
 
 import Base:
     sort,
@@ -471,8 +471,13 @@ insorted(x, v::AbstractVector; kw...) = !isempty(searchsorted(v, x; kw...))
 ## Alternative keyword management
 
 macro getkw(syms...)
-    getters = (getproperty(Sort, Symbol(:_, sym)) for sym in syms)
-    Expr(:block, (:($(esc(:((kw, $sym) = $getter(v, o, kw))))) for (sym, getter) in zip(syms, getters))...)
+    block = Expr(:block)
+    for sym in syms
+        getter = getproperty(Sort, Symbol(:_, sym))
+        v = sym in (:scratch, :legacy_dispatch_entry) ? nothing : :v
+        push!(block.args, :((kw, $sym) = $getter($v, kw)))
+    end
+    esc(block)
 end
 
 for (sym, exp, type) in [
@@ -483,7 +488,7 @@ for (sym, exp, type) in [
         (:scratch, nothing, :(Union{Nothing, Vector})), # could have different eltype
         (:legacy_dispatch_entry, nothing, Union{Nothing, Algorithm})]
     usym = Symbol(:_, sym)
-    @eval function $usym(v, o, kw)
+    @eval @inline function $usym(v, kw)
         # using missing instead of nothing because scratch could === nothing.
         res = get(kw, $(Expr(:quote, sym)), missing)
         res !== missing && return kw, res::$type
@@ -526,7 +531,7 @@ end
 ## sorting algorithm components ##
 
 """
-    _sort!(v::AbstractVector, a::Base.Sort.Algorithm, o::Base.Order.Ordering, kw; t, offset)
+    _sort!(v::AbstractVector, a::Base.Sort.Algorithm, o::Base.Order.Ordering, kw)
 
 An internal function that sorts `v` using the algorithm `a` under the ordering `o`,
 subject to specifications provided in `kw` (such as `lo` and `hi` in which case it only
@@ -541,10 +546,6 @@ no scratch space is present.
 A returned scratch space will be a `Vector{T}` where `T` is usually the eltype of `v`. There
 are some exceptions, for example if `eltype(v) == Union{Missing, T}` then the scratch space
 may be a `Vector{T}` due to `MissingOptimization` changing the eltype of `v` to `T`.
-
-`t` is an appropriate scratch space for the algorithm at hand, to be accessed as
-`t[i + offset]`. `t` is used for an algorithm to pass a scratch space back to itself in
-internal or recursive calls.
 """
 function _sort! end
 
@@ -639,6 +640,17 @@ function send_to_end!(f::F, v::AbstractVector; lo=firstindex(v), hi=lastindex(v)
     end
     i - 1
 end
+function send_to_end_rev!(f::F, v::AbstractVector, lo::Integer, hi::Integer) where F <: Function
+    i = hi
+    @inbounds for j in hi:-1:lo
+        if !f(v[j])
+            i != j && ((v[i], v[j]) = (v[j], v[i]))
+            i -= 1
+        end
+    end
+    i + 1
+end
+
 """
     send_to_end!(f::Function, v::AbstractVector, o::Base.Order.DirectOrdering[, end_stable]; lo, hi)
 
@@ -650,9 +662,9 @@ If `end_stable` is set, the elements that are sent to the end are stable instead
 elements that are not
 """
 @inline send_to_end!(f::F, v::AbstractVector, ::ForwardOrdering, end_stable=false; lo, hi) where F <: Function =
-    end_stable ? (lo, hi-send_to_end!(!f, view(v, hi:-1:lo))) : (lo, send_to_end!(f, v; lo, hi))
+    end_stable ? (lo, send_to_end_rev!(!f, v, lo, hi) - 1) : (lo, send_to_end!(f, v; lo, hi))
 @inline send_to_end!(f::F, v::AbstractVector, ::ReverseOrdering, end_stable=false; lo, hi) where F <: Function =
-    end_stable ? (send_to_end!(!f, v; lo, hi)+1, hi) : (hi-send_to_end!(f, view(v, hi:-1:lo))+1, hi)
+    end_stable ? (send_to_end!(!f, v; lo, hi) + 1, hi) : (send_to_end_rev!(f, v, lo, hi), hi)
 
 
 function _sort!(v::AbstractVector, a::MissingOptimization, o::Ordering, kw)
@@ -839,8 +851,8 @@ to large arrays, unlike high-overhead recursive algorithms used for larger array
 """
 const SMALL_ALGORITHM = InsertionSortAlg()
 
-function _sort!(v::AbstractVector, ::InsertionSortAlg, o::Ordering, kw)
-    @getkw lo hi scratch
+function insertion_sort!(v::AbstractVector, lo::Integer, hi::Integer, o::Ordering)
+    lo < hi || return v
     lo_plus_1 = (lo + 1)::Integer
     @inbounds for i = lo_plus_1:hi
         j = i
@@ -855,6 +867,12 @@ function _sort!(v::AbstractVector, ::InsertionSortAlg, o::Ordering, kw)
         end
         v[j] = x
     end
+    v
+end
+
+@inline function _sort!(v::AbstractVector, ::InsertionSortAlg, o::Ordering, kw)
+    @getkw lo hi scratch
+    insertion_sort!(v, lo, hi, o)
     scratch
 end
 
@@ -1125,16 +1143,21 @@ function partition!(t::AbstractVector, lo::Integer, hi::Integer, offset::Integer
     pivot_index
 end
 
-function _sort!(v::AbstractVector, a::ScratchQuickSort, o::Ordering, kw;
-                t=nothing, offset=nothing, swap=false, rev=false)
+function _sort!(v::AbstractVector, a::ScratchQuickSort, o::Ordering, kw)
     @getkw lo hi scratch
+    hi < lo && return scratch
+    hi - lo <= SMALL_THRESHOLD && return _sort!(v, a.next, o, kw)
+    scratch, t = make_scratch(scratch, eltype(v), hi-lo+1)
+    offset = 1 - lo
+    sub_kw = a.next isa InsertionSortAlg ? (;) : (;kw..., scratch)
+    _scratch_quicksort!(v, lo, hi, a, o, t, offset, false, false, sub_kw)
+    scratch
+end
 
-    if t === nothing
-        scratch, t = make_scratch(scratch, eltype(v), hi-lo+1)
-        offset = 1-lo
-        kw = (;kw..., scratch)
-    end
-
+function _scratch_quicksort!(v::AbstractVector, lo::Integer, hi::Integer,
+                             a::ScratchQuickSort, o::Ordering,
+                             t::AbstractVector, offset::Integer,
+                             swap::Bool, rev::Bool, kw)
     while lo < hi && hi - lo > SMALL_THRESHOLD
         j = if swap
             partition!(v, lo+offset, hi+offset, offset, o, t, rev, v, 0)
@@ -1156,18 +1179,19 @@ function _sort!(v::AbstractVector, a::ScratchQuickSort, o::Ordering, kw;
         elseif j-lo < hi-j
             # Sort the lower part recursively because it is smaller. Recursing on the
             # smaller part guarantees O(log(n)) stack space even on pathological inputs.
-            _sort!(v, a, o, (;kw..., lo, hi=j-1); t, offset, swap, rev)
+            _scratch_quicksort!(v, lo, j-1, a, o, t, offset, swap, rev, kw)
             lo = j+1
             rev = !rev
         else # Sort the higher part recursively
-            _sort!(v, a, o, (;kw..., lo=j+1, hi); t, offset, swap, rev=!rev)
+            _scratch_quicksort!(v, j+1, hi, a, o, t, offset, swap, !rev, kw)
             hi = j-1
         end
     end
-    hi < lo && return scratch
+    hi < lo && return nothing
     swap && copyto!(v, lo, t, lo+offset, hi-lo+1)
     rev && reverse!(v, lo, hi)
     _sort!(v, a.next, o, (;kw..., lo, hi))
+    nothing
 end
 
 
@@ -1372,16 +1396,38 @@ of elements that compare equal.
 struct StableCheckSorted{T<:Algorithm} <: Algorithm
     next::T
 end
+function _stable_check_sorted!(v::AbstractVector, lo::Integer, hi::Integer, o::Ordering)
+    @boundscheck checkbounds(v, lo:hi)
+    lo < hi || return true
+    rev_sorted = false
+    @inbounds begin
+        i = lo + 1
+        prev = v[i]
+        if lt(o, prev, v[lo])::Bool
+            while i < hi
+                i += 1
+                curr = v[i]
+                (lt(o, curr, prev)::Bool) || return false
+                prev = curr
+            end
+            rev_sorted = true
+        else
+            while i < hi
+                i += 1
+                curr = v[i]
+                (lt(o, curr, prev)::Bool) && return false
+                prev = curr
+            end
+        end
+    end
+    # Reverse only if strictly decreasing. Using issorted(..., Reverse(o)) would violate stability.
+    rev_sorted && reverse!(v, lo, hi)
+    return true
+end
+
 function _sort!(v::AbstractVector, a::StableCheckSorted, o::Ordering, kw)
     @getkw lo hi scratch
-    if _issorted(v, lo, hi, o)
-        return scratch
-    elseif _issorted(v, lo, hi, Lt((x, y) -> !lt(o, x, y)))
-        # Reverse only if necessary. Using issorted(..., Reverse(o)) would violate stability.
-        reverse!(v, lo, hi)
-        return scratch
-    end
-
+    _stable_check_sorted!(v, lo, hi, o) && return scratch
     _sort!(v, a.next, o, kw)
 end
 
@@ -2240,7 +2286,7 @@ Return `typeof(uint_map(x::T, order))` if [`uint_map`](@ref) and
 
 If either is not implemented, return `nothing`.
 """
-UIntMappable(T::Type, order::Ordering) = nothing
+UIntMappable(@nospecialize(T::Type), @nospecialize(order::Ordering)) = nothing
 
 """
     uint_map(x, order::Base.Order.Ordering)::Unsigned
@@ -2465,8 +2511,7 @@ end
 function _quicksort!(v::AbstractVector, lo::Integer, hi::Integer, a::QuickSortAlg, o::Ordering)
     @inbounds while lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            _sort!(v, SMALL_ALGORITHM, o, (; lo, hi, scratch=nothing))
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
         j = partition!(v, lo, hi, o)
         if j-lo < hi-j
@@ -2488,22 +2533,23 @@ sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Orderi
 function sort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Ordering,
         t0::Union{AbstractVector{T}, Nothing}=nothing) where T
     checkbounds(v, lo:hi)
-    _mergesort!(v, lo, hi, a, o, t0)
+    lo < hi || return v
+    hi - lo <= SMALL_THRESHOLD && return insertion_sort!(v, lo, hi, o)
+    len = midpoint(lo, hi) - lo + 1
+    t = t0 === nothing ? similar(v, len) : t0
+    length(t) < len && resize!(t, len)
+    require_one_based_indexing(t)
+    return _mergesort!(v, lo, hi, a, o, t)
 end
 
 function _mergesort!(v::AbstractVector{T}, lo::Integer, hi::Integer, a::MergeSortAlg, o::Ordering,
-        t0::Union{AbstractVector{T}, Nothing}) where T
+        t::AbstractVector{T}) where T
     @inbounds if lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            _sort!(v, SMALL_ALGORITHM, o, (; lo, hi, scratch=nothing))
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
 
         m = midpoint(lo, hi)
-
-        t = t0 === nothing ? similar(v, m-lo+1) : t0
-        length(t) < m-lo+1 && resize!(t, m-lo+1)
-        Base.require_one_based_indexing(t)
 
         _mergesort!(v, lo,  m,  a, o, t)
         _mergesort!(v, m+1, hi, a, o, t)
@@ -2546,8 +2592,7 @@ function _partialquicksort!(v::AbstractVector, lo::Integer, hi::Integer, a::Part
                             o::Ordering)
     @inbounds while lo < hi
         if hi-lo <= SMALL_THRESHOLD
-            _sort!(v, SMALL_ALGORITHM, o, (; lo, hi, scratch=nothing))
-            return v
+            return insertion_sort!(v, lo, hi, o)
         end
         j = partition!(v, lo, hi, o)
 
