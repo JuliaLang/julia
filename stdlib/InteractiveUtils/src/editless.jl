@@ -364,7 +364,7 @@ function varloc(mod::Module, name::Symbol)
                 mm = docstr.data
                 if haskey(mm, :path) && haskey(mm, :linenumber)
                     p = mm[:path]
-                    return (something(find_source_file(p), p), mm[:linenumber])
+                    return (something(find_source_file(p, mod), p), mm[:linenumber])
                 end
             end
         end

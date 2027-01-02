@@ -910,6 +910,11 @@ end
             base_file = find_source("int.jl")
             @test isabspath(base_file) && isfile(base_file) && basename(base_file) == "int.jl"
             @test find_source(base_file) == base_file
+            # a file in the current directory comes first, but not for the location of a definition
+            foreach(touch, ("int.jl", "version.jl"))
+            @test find_source("int.jl") == "int.jl"
+            version_file, _ = InteractiveUtils.varloc(Base, :VERSION)
+            @test isabspath(version_file) && isfile(version_file) && basename(version_file) == "version.jl"
         end
     end
 end

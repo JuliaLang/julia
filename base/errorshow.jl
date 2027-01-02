@@ -1074,14 +1074,17 @@ function print_stackframe(io, i, frame::StackFrame, ndigits_max::Int, max_nested
     file = string(frame.file)
     fl = StackTraces.frame_location(frame)
 
+    inlined = getfield(frame, :inlined)
+    modul = parentmodule(frame)
+
     # Used by the REPL to make it possible to open
     # the location of a stackframe/method in the editor.
     if haskey(io, :last_shown_line_infos)
-        push!(io[:last_shown_line_infos], (string(frame.file), fl.line))
+        # The module of a macro expansion is unknown, but if its path is relative, then
+        # the macro is normally one of Base.
+        m = modul === nothing && inlined ? Base : modul
+        push!(io[:last_shown_line_infos], (something(find_source_file(file, m), file), fl.line))
     end
-
-    inlined = getfield(frame, :inlined)
-    modul = parentmodule(frame)
 
     digit_align_width = ndigits_max + 2 + max_nested_cycles - nactive_cycles
 
@@ -1125,7 +1128,7 @@ function print_module_path_file(io, modul, file, line, col = 0;
 
     # filepath
     file = fixup_stdlib_path(file)
-    stacktrace_expand_basepaths() && (file = something(find_source_file(file), file))
+    stacktrace_expand_basepaths() && (file = something(find_source_file(file, modul), file))
     stacktrace_contract_userdir() && (file = contractuser(file))
     print(io, " ")
     dir = dirname(file)

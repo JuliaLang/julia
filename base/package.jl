@@ -4,7 +4,29 @@
 
 function find_source_file(path::AbstractString)
     (isabspath(path) || isfile(path)) && return path
-    base_path = joinpath(Sys.BINDIR, DATAROOTDIR, "julia", "base", path)
+    return find_base_source_file(path)
+end
+
+# Locate the source file of a method or stack frame, given the `path` recorded for it and its
+# module `m`. The paths of Base and Core are relative to the `base` directory, and must not be
+# mistaken for files of the same name in the current directory.
+function find_source_file(path::AbstractString, m::Union{Module, Nothing})
+    if m !== nothing && !isabspath(path) && (inbase(m) || moduleroot(m) === Core)
+        file = find_base_source_file(path)
+        file === nothing || return file
+    end
+    return find_source_file(path)
+end
+
+function find_base_source_file(path::AbstractString)
+    share = joinpath(Sys.BINDIR, DATAROOTDIR, "julia")
+    base_path = joinpath(share, "base", path)
+    # The Compiler, JuliaSyntax and JuliaLowering are included from the data directory of the
+    # build tree, which is next to `base` only there.
+    build_share = normpath(DATAROOT, "julia", "")
+    if startswith(normpath(path), build_share)
+        base_path = joinpath(share, chopprefix(normpath(path), build_share))
+    end
     return isfile(base_path) ? normpath(base_path) : nothing
 end
 
