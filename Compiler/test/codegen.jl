@@ -1240,6 +1240,33 @@ end
     @test !(try; endless_loop_in_region(true, UInt(1)); catch freed; freed; end)
 end
 
+# A reference copied out of a boxed immutable must be rooted from the box, also if LLVM can
+# take it from an earlier copy that was made before a safepoint
+struct SmallFields # as large as an Int64 on 32-bit
+    o::PreservedObj
+    k::Int32
+end
+struct Wrapped{T}
+    x::T
+end
+@noinline wrapped_obj(::Type{PreservedObj}) = Ref{Any}(Wrapped(Wrapped(Wrapped(preserved_obj(1)))))
+@noinline wrapped_obj(::Type{SmallFields}) = Ref{Any}(Wrapped(Wrapped(Wrapped(SmallFields(preserved_obj(1), 2)))))
+@noinline take_wrapped!(r::Ref{Any}) = (x = r[]; r[] = nothing; x)
+@noinline wrapped_freed() = (GC.gc(); preserved_weakref[].value === nothing)
+@noinline function copy_boxed_reference(::Type{T}) where {T}
+    r = wrapped_obj(T)
+    outer = take_wrapped!(r)::Wrapped{Wrapped{Wrapped{T}}}
+    middle = (Base.inferencebarrier(Ref{Any}(outer.x))::Base.RefValue{Any})[]::Wrapped{Wrapped{T}}
+    freed = wrapped_freed()
+    Base.donotdelete(Base.inferencebarrier(Ref{Any}(middle.x)))
+    return freed
+end
+@test !copy_boxed_reference(PreservedObj)
+@test !copy_boxed_reference(SmallFields)
+# The reference is only there if the type check succeeds, so its load has to stay behind the check
+box_checked_field(r) = (x = r[]; x isa Wrapped{Wrapped{PreservedObj}} ? Base.inferencebarrier(x.x) : nothing)
+@test occursin("julia.objref_slot", get_llvm(box_checked_field, Tuple{Base.RefValue{Any}}, true, false, false))
+
 # issue #32843
 function f32843(vals0, v)
     (length(vals0) > 1) && (vals = v[1])
