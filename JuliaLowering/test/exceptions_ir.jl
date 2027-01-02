@@ -159,19 +159,20 @@ finally
     b
 end
 #---------------------
-1   (enter label₇)
+1   (enter label₈)
 2   (= slot₁/ -1)
-3   (= slot₂/ TestMod.a)
-4   (= slot₁/ 1)
-5   (leave %₁)
-6   (goto label₁₁)
-7   TestMod.b
-8   (call top.rethrow)
-9   (pop_exception %₁)
-10  (return core.nothing)
-11  TestMod.b
-12  slot₂/
-13  (return %₁₂)
+3   TestMod.a
+4   (= slot₂/ %₃)
+5   (= slot₁/ 1)
+6   (leave %₁)
+7   (goto label₁₂)
+8   TestMod.b
+9   (call top.rethrow)
+10  (pop_exception %₁)
+11  (return core.nothing)
+12  TestMod.b
+13  slot₂/
+14  (return %₁₃)
 
 ########################################
 # empty finally
@@ -297,7 +298,7 @@ finally
     c
 end
 #---------------------
-1   (enter label₁₅)
+1   (enter label₁₆)
 2   (= slot₁/ -1)
 3   (enter label₈)
 4   TestMod.a
@@ -307,17 +308,18 @@ end
 8   TestMod.b
 9   (= slot₂/ %₈)
 10  (pop_exception %₃)
-11  (= slot₃/ slot₂/)
-12  (= slot₁/ 1)
-13  (leave %₁)
-14  (goto label₁₉)
-15  TestMod.c
-16  (call top.rethrow)
-17  (pop_exception %₁)
-18  (return core.nothing)
-19  TestMod.c
-20  slot₃/
-21  (return %₂₀)
+11  slot₂/
+12  (= slot₃/ %₁₁)
+13  (= slot₁/ 1)
+14  (leave %₁)
+15  (goto label₂₀)
+16  TestMod.c
+17  (call top.rethrow)
+18  (pop_exception %₁)
+19  (return core.nothing)
+20  TestMod.c
+21  slot₃/
+22  (return %₂₁)
 
 ########################################
 # Nested finally blocks
@@ -334,51 +336,54 @@ finally
     d
 end
 #---------------------
-1   (enter label₃₂)
+1   (enter label₃₅)
 2   (= slot₁/ -1)
-3   (enter label₁₅)
+3   (enter label₁₆)
 4   (= slot₃/ -1)
 5   TestMod.x
-6   (gotoifnot %₅ label₁₁)
-7   (= slot₄/ TestMod.a)
-8   (= slot₃/ 1)
-9   (leave %₃)
-10  (goto label₂₁)
-11  TestMod.b
-12  (= slot₂/ %₁₁)
-13  (leave %₃)
-14  (goto label₂₁)
-15  TestMod.c
-16  (call top.rethrow)
-17  (= slot₁/ 1)
-18  (pop_exception %₃)
-19  (leave %₁)
-20  (goto label₃₆)
-21  TestMod.c
-22  (call core.=== slot₃/ 1)
-23  (gotoifnot %₂₂ label₂₈)
-24  (= slot₅/ slot₄/)
-25  (= slot₁/ 2)
-26  (leave %₁)
-27  (goto label₃₆)
-28  (= slot₆/ slot₂/)
-29  (= slot₁/ 3)
-30  (leave %₁)
-31  (goto label₃₆)
-32  TestMod.d
-33  (call top.rethrow)
-34  (pop_exception %₁)
-35  (return core.nothing)
-36  TestMod.d
-37  (call core.=== slot₁/ 3)
-38  (gotoifnot %₃₇ label₄₁)
-39  slot₆/
-40  (return %₃₉)
-41  (call core.=== slot₁/ 2)
-42  (gotoifnot %₄₁ label₄₅)
-43  slot₅/
-44  (return %₄₃)
-45  (return core.nothing)
+6   (gotoifnot %₅ label₁₂)
+7   TestMod.a
+8   (= slot₄/ %₇)
+9   (= slot₃/ 1)
+10  (leave %₃)
+11  (goto label₂₂)
+12  TestMod.b
+13  (= slot₂/ %₁₂)
+14  (leave %₃)
+15  (goto label₂₂)
+16  TestMod.c
+17  (call top.rethrow)
+18  (= slot₁/ 1)
+19  (pop_exception %₃)
+20  (leave %₁)
+21  (goto label₃₉)
+22  TestMod.c
+23  (call core.=== slot₃/ 1)
+24  (gotoifnot %₂₃ label₃₀)
+25  slot₄/
+26  (= slot₅/ %₂₅)
+27  (= slot₁/ 2)
+28  (leave %₁)
+29  (goto label₃₉)
+30  slot₂/
+31  (= slot₆/ %₃₀)
+32  (= slot₁/ 3)
+33  (leave %₁)
+34  (goto label₃₉)
+35  TestMod.d
+36  (call top.rethrow)
+37  (pop_exception %₁)
+38  (return core.nothing)
+39  TestMod.d
+40  (call core.=== slot₁/ 3)
+41  (gotoifnot %₄₀ label₄₄)
+42  slot₆/
+43  (return %₄₂)
+44  (call core.=== slot₁/ 2)
+45  (gotoifnot %₄₄ label₄₈)
+46  slot₅/
+47  (return %₄₆)
+48  (return core.nothing)
 
 ########################################
 # Access to the exception object

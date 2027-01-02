@@ -269,7 +269,7 @@ function emit_return(ctx, srcref, ex)
         # though we don't mutate it?
         # tmp = ssavar(ctx, srcref, "returnval_via_finally") # <- can we use this?
         tmp = new_local_binding(ctx, srcref, "")
-        emit(ctx, @ast ctx srcref [:(=) tmp ex])
+        emit_assignment(ctx, srcref, tmp, ex)
         tmp
     else
         emit_assign_tmp(ctx, ex, "returnval_via_finally")
