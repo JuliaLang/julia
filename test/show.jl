@@ -1506,6 +1506,17 @@ let x = [], y = [], z = Base.ImmutableDict(x => y)
     @test sum(Returns(1), eachmatch(r"circular reference", dz)) == 4
 end
 
+# issue #37522: a callable struct that contains itself
+struct Callable37522 <: Function
+    x::Any
+end
+let d = Dict{Any, Any}(), v = [], T = "$(curmod_prefix)Callable37522"
+    d[2] = Callable37522(d)
+    @test repr(d[2]) == "$T(Dict{Any, Any}(2 => $T(#= circular reference @-2 =#)))"
+    push!(v, sin ∘ Callable37522(v))
+    @test repr(v[1].inner) == "$T(Any[sin ∘ $T(#= circular reference @-2 =#)])"
+end
+
 # PR 16221
 # Printing of upper and lower bound of a TypeVar
 @test string(TypeVar(:V, Signed, Real)) == "Signed<:V<:Real"
