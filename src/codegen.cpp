@@ -10160,7 +10160,7 @@ static jl_llvm_functions_t
     // First go through and collect all branch targets, so we know where to
     // split basic blocks.
     std::set<int> branch_targets; // 1-indexed, sorted
-    // 1-indexed, with only phi nodes and deleted statements (`nothing`) from here to `i`
+    // 1-indexed, with only phi nodes and statements that may precede them from here to `i`
     size_t phis_start = 1;
     for (size_t i = 0; i < stmtslen; ++i) {
         jl_value_t *stmt = jl_array_ptr_ref(stmts, i);
@@ -10202,7 +10202,10 @@ static jl_llvm_functions_t
                     branch_targets.insert(edge + 1);
             }
         }
-        if (stmt != jl_nothing && !jl_is_phinode(stmt))
+        // Values may precede a phi node (see `is_valid_phiblock_stmt`), e.g. `nothing` for a
+        // deleted statement.
+        if (jl_is_expr(stmt) || jl_is_ssavalue(stmt) || jl_is_upsilonnode(stmt) || jl_is_phicnode(stmt) ||
+            jl_is_gotoifnot(stmt) || jl_is_gotonode(stmt) || jl_is_returnnode(stmt) || jl_is_enternode(stmt))
             phis_start = i + 2;
     }
 
