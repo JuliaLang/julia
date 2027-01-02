@@ -341,6 +341,7 @@ Base.@kwdef mutable struct PrecompileSession
     cache_lock::ReentrantLock                      = ReentrantLock()
 
     # Task tracking
+    run::Task                                      = current_task() # `BG.task` until this run ends
     tasks::Vector{Task}                            = Task[]
     injected_tasks::Vector{Task}                   = Task[]
     result_waiters::Vector{Task}                   = Task[]
@@ -375,8 +376,9 @@ mutable struct BackgroundPrecompileState
     foreground_monitors::Int  # number of foreground tasks currently monitoring the run
     key_controls::Bool  # whether the current monitor offers key controls, set before its listener starts
 end
-Base.lock(f, bg::BackgroundPrecompileState) = lock(f, bg.lock)
-Base.lock(bg::BackgroundPrecompileState) = lock(bg.lock)
+# not cancellable, as a cancelled task also has to update the state; the lock is only held briefly
+Base.lock(f, bg::BackgroundPrecompileState) = lock(f, bg.lock; cancel=nothing)
+Base.lock(bg::BackgroundPrecompileState) = lock(bg.lock; cancel=nothing)
 Base.unlock(bg::BackgroundPrecompileState) = unlock(bg.lock)
 
 const BG = BackgroundPrecompileState(nothing, false, false, false, nothing, nothing, ReentrantLock(), Threads.Condition(), Channel{Int32}[], Dict{PkgId, Int}(), Set{PkgId}(), Threads.Condition(), Channel{PrecompileRequest}(Inf), false, false, :none, 0.0, false, false, 0, false)
@@ -1794,26 +1796,30 @@ function launch_background_precompile(pkgs::Union{Vector{String}, Vector{PkgId}}
                     end
                 end
             finally
-                close(wc)
-                # Drain pending requests with error
-                while isready(wc)
-                    req = try; take!(wc); catch; break; end
-                    try; put!(req.result, InterruptException()); catch; end
-                end
-                @lock BG begin
-                    BG.task = nothing
-                    BG.interrupt_requested = false
-                    BG.cancel_requested = false
-                    BG.info_requested = false
-                    foreach(close, BG.signal_channels)
-                    empty!(BG.signal_channels)
-                    @lock BG.pkg_done begin
-                        empty!(BG.pending_pkgids)
-                        notify(BG.pkg_done)
+                # This task can be cancelled with the one that launched it. A `lock` that has to wait
+                # would then throw and skip the rest, but others may still wait for this run to end.
+                Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
+                    close(wc)
+                    # Drain pending requests with error
+                    while isready(wc)
+                        req = try; take!(wc); catch; break; end
+                        try; put!(req.result, InterruptException()); catch; end
                     end
-                    BG.monitoring = false
-                    BG.completed_at = time()
-                    @lock BG.task_done notify(BG.task_done)
+                    @lock BG begin
+                        BG.task = nothing
+                        BG.interrupt_requested = false
+                        BG.cancel_requested = false
+                        BG.info_requested = false
+                        foreach(close, BG.signal_channels)
+                        empty!(BG.signal_channels)
+                        @lock BG.pkg_done begin
+                            empty!(BG.pending_pkgids)
+                            notify(BG.pkg_done)
+                        end
+                        BG.monitoring = false
+                        BG.completed_at = time()
+                        @lock BG.task_done notify(BG.task_done)
+                    end
                 end
             end
         end
@@ -1866,7 +1872,8 @@ function _precompilepkgs(pkgs::Union{Vector{String}, Vector{PkgId}},
                     # Enable verbose before enqueueing, and only ever turn it on so a
                     # non-verbose merge doesn't disable an already-verbose run.
                     verbose && (BG.verbose = true)
-                    put!(BG.work_channel, req)
+                    # not cancellable: if this fails, the run is interrupted to start a new one
+                    put!(BG.work_channel, req; cancel=nothing)
                     # verbose output prints lines rather than a live display
                     live_display = BG.monitoring && !BG.verbose
                     true
@@ -2369,7 +2376,8 @@ function spawn_print_loop!(s::PrecompileSession)
             end
         finally
             t === nothing || close(t)
-            cursor_disabled && print(s.logio, ansi_enablecursor)
+            # printing to a terminal throws in a cancelled task, but the cursor has to come back
+            cursor_disabled && Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing print(s.logio, ansi_enablecursor)
         end
     end
 end
@@ -2626,7 +2634,8 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                 continue
             end
             @lock BG @lock BG.pkg_done begin
-                BG.pending_pkgids[pkg] = get(BG.pending_pkgids, pkg, 0) + 1
+                # tasks of a cancelled run can go on when the next one has started, which has its own counts
+                BG.task === s.run && (BG.pending_pkgids[pkg] = get(BG.pending_pkgids, pkg, 0) + 1)
                 notify(BG.pkg_done)
             end
             flags, cacheflags = config
@@ -2820,7 +2829,7 @@ function spawn_precompile_tasks!(s::PrecompileSession, packages::RequestedPackag
                     end
                 end
             finally
-                @lock BG @lock BG.pkg_done begin
+                @lock BG @lock BG.pkg_done if BG.task === s.run
                     n = get(BG.pending_pkgids, pkg, 0) - 1
                     if n <= 0
                         delete!(BG.pending_pkgids, pkg)
@@ -2954,7 +2963,7 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                         end
                         try; put!(request.result, paths); catch; end
                     finally
-                        isready(request.result) || try; put!(request.result, String[]); catch; end
+                        isready(request.result) || try; put!(request.result, String[]; cancel=nothing); catch; end
                     end
                 end
                 push!(s.result_waiters, waiter)
@@ -2965,7 +2974,7 @@ function drain_work_channel!(s::PrecompileSession, work_channel::Channel{Precomp
                 # Only write the fallback here if no waiter was spawned — the waiter
                 # has its own finally that writes a result after the tasks finish, if the call still waits.
                 if !waiter_spawned && !isready(request.result)
-                    try; put!(request.result, String[]); catch; end
+                    try; put!(request.result, String[]; cancel=nothing); catch; end
                 end
             end
         end
@@ -3431,11 +3440,14 @@ function do_precompile(pkgs::Union{Vector{String}, Vector{PkgId}},
         fancyprint && wait(t_print)
         return report_precompile_results!(s, requested_pkgids, jobs)
     finally
-        # Ensure print loop exits even on exception
-        s.interrupted_or_done = true
-        notify(s.first_started)
-        peak_rss_timer === nothing || close(peak_rss_timer)
-        precompile_jobserver === :created && teardown_precompile_jobserver!()
+        # `notify` throws in a cancelled task if it has to wait for the lock
+        Base.ScopedValues.@with Base.CANCEL_TOKEN => nothing begin
+            # Ensure print loop exits even on exception
+            s.interrupted_or_done = true
+            notify(s.first_started)
+            peak_rss_timer === nothing || close(peak_rss_timer)
+            precompile_jobserver === :created && teardown_precompile_jobserver!()
+        end
     end
 end
 
