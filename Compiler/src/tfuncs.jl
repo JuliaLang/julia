@@ -3071,6 +3071,20 @@ function is_lazy_datatype_field_argtype(@nospecialize(obj), @nospecialize(name),
         (!isset && (fidx == DATATYPE_SUPER_FIELDINDEX || fidx == DATATYPE_TYPES_FIELDINDEX))
 end
 
+# Whether `argtypes` (an object and a field name) may access a field of a `Core.TypeName` that is not `const`,
+# such as `max_methods`. Every value leads to its `TypeName` (`typeof(x).name`), including types and functions,
+# which are mutation free. So these fields are global state, although `TypeName` is marked as mutation free
+# too, and `:inaccessiblememonly` must not be refined to ignore an access to them.
+function is_typename_state_access(argtypes::Vector{Any})
+    isempty(argtypes) && return false
+    obj = unwrapva(argtypes[1])
+    hasintersect(widenconst_split(ignorelimited(obj)), Core.TypeName) || return false
+    name = length(argtypes) < 2 ? nothing : argtypes[2]
+    name isa Const || return true
+    fidx = _getfield_fieldindex(Core.TypeName, name)
+    return fidx !== nothing && !isconst(Core.TypeName, fidx)
+end
+
 function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
     # consistent if the first arg is immutable
     na = length(argtypes)
@@ -3091,7 +3105,7 @@ function isdefined_effects(𝕃::AbstractLattice, argtypes::Vector{Any})
         consistent = ALWAYS_FALSE
     end
     nothrow = isdefined_nothrow(𝕃, argtypes)
-    if hasintersect(widenconst(wobj), Module)
+    if hasintersect(widenconst(wobj), Module) || is_typename_state_access(argtypes)
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_mutation_free_argtype(wobj)
         inaccessiblememonly = ALWAYS_TRUE
@@ -3168,6 +3182,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     end
     bcheck = getfield_boundscheck(argtypes)
     nothrow = getfield_nothrow(𝕃, argtypes, bcheck)
+    # `singletonname` is only set while the type is being created, so reading it is `:consistent`
+    typename_state = is_typename_state_access(argtypes) && argtypes[2] !== Const(:singletonname)
     if is_relocatable_ptr_field(argtypes[1], argtypes[2])
         if !ismutabletype(widenconst_split(obj)) || is_mutation_free_argtype(obj)
             # access to immutable / mutation-free types is not modelled by `inaccessiblememonly`
@@ -3179,6 +3195,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
     elseif is_immutable_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # :consistent if the argtype is immutable or the field is const
         consistent = ALWAYS_TRUE
+    elseif typename_state
+        consistent = ALWAYS_FALSE
     elseif is_mutation_free_argtype(obj)
         # or if the object is mutation free, unless the field is set lazily
         consistent = is_lazy_datatype_field_argtype(obj, argtypes[2], nothrow) ? ALWAYS_FALSE : ALWAYS_TRUE
@@ -3201,6 +3219,8 @@ function getfield_effects(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospeci
         inaccessiblememonly = ALWAYS_FALSE
     elseif is_relocatable_ptr_field(argtypes[1], argtypes[2])
         inaccessiblememonly = INACCESSIBLEMEM_OR_ARGMEMONLY
+    elseif typename_state
+        inaccessiblememonly = ALWAYS_FALSE
     elseif is_immutable_argtype(obj) || is_mutation_free_argtype(obj) || is_const_field_argtype(obj, argtypes[2])
         # a field that never changes is not mutable memory
         inaccessiblememonly = ALWAYS_TRUE
@@ -3396,6 +3416,9 @@ function builtin_effects(𝕃::AbstractLattice, @nospecialize(f::Builtin), argty
         nothrow = builtin_nothrow(𝕃, f, argtypes, rt)
         if contains_is(_INACCESSIBLEMEM_BUILTINS, f)
             inaccessiblememonly = ALWAYS_TRUE
+        elseif (f === setfield! || f === swapfield! || f === modifyfield! || f === replacefield!) &&
+               is_typename_state_access(argtypes)
+            inaccessiblememonly = ALWAYS_FALSE
         elseif contains_is(_ARGMEM_BUILTINS, f)
             inaccessiblememonly = INACCESSIBLEMEM_OR_ARGMEMONLY
         else
