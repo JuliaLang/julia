@@ -134,7 +134,7 @@ macro sync(block)
     # token of a fresh cancellation source; on the fail-fast path (and on
     # cancellation from outside) the source is cancelled, reaching all
     # children through the token tree without awaiting them
-    scoped_block = Expr(:tryfinally, esc(block), nothing,
+    scoped_block = Expr(:tryfinally, Expr(:block, __source__, esc(block)), nothing,
         :(Base.Scope(Core.current_scope()::Union{Nothing, Base.Scope},
                      Base.CANCEL_TOKEN => Base.CancellationToken(var"#sync_src#"))))
     quote

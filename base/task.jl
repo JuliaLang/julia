@@ -975,7 +975,9 @@ macro sync(block)
     # `@with CANCEL_TOKEN => token ...` manually: the ScopedValues macro API
     # is not loaded yet when Base code containing `@sync` is compiled during
     # bootstrap.
-    scoped_block = Expr(:tryfinally, esc(block), nothing,
+    # `__source__` locates a block without line numbers of its own, as in
+    # `@sync f()`, which would otherwise get the line of `v = ...` below.
+    scoped_block = Expr(:tryfinally, Expr(:block, __source__, esc(block)), nothing,
         :(Scope(Core.current_scope()::Union{Nothing, Scope},
                 CANCEL_TOKEN => CancellationToken(var"#sync_src#"))))
     quote
