@@ -575,8 +575,8 @@ A few special features are supported:
 
      This specifies the (0-based) base target index. The base target is the target
      that the current target is based on, i.e. the functions that are not being cloned
-     will use the version in the base target. This option causes the base target to be
-     fully cloned (as if `clone_all` is specified for it) if it is not the default target (0).
+     will use the version in the base target. The base target has to be either the default
+     target (0) or a target with `clone_all`.
      The index can only be smaller than the current index.
 
 4. `opt_size`
