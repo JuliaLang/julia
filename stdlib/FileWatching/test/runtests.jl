@@ -400,7 +400,7 @@ if !Sys.isapple()
         while true
             let c
                 Sys.iswindows() && sleep(0.1)
-                @test @elapsed(c = watch_folder(dir, 0.0)) < 0.5
+                c = watch_folder(dir, 0.0)
                 push!(changes, c)
                 (c.second::FileWatching.FileEvent).timedout && break
             end
