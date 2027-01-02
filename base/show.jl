@@ -1227,10 +1227,11 @@ end
 # (compact) printing. In non-compact contexts (e.g. the REPL's `text/plain`
 # display) the canonical kind name `TypeEq{T}` is shown instead, so that a
 # concrete `Type{T}` renders as `Type{T} (alias for TypeEq{T})`.
-function show_typeeq(io::IO, @nospecialize(x::TypeEq))
-    print(io, get(io, :compact, true)::Bool ? "Type{" : "TypeEq{")
-    show_typeparam(io, type_parameter(x))
-    print(io, "}")
+function show_typeeq(io::IO, @nospecialize(x::TypeEq), wheres::Vector{TypeVar}=TypeVar[])
+    print(io, get(io, :compact, true)::Bool ? "Type" : "TypeEq")
+    # `nothing` instead of the variable of `Type`, so that `{T}` is never left
+    # out: the kind `TypeEq` is not the same as `TypeEq{T} where T`.
+    show_typeparams(io, Core.svec(type_parameter(x)), Core.svec(nothing), wheres)
 end
 function _show_type(io::IO, @nospecialize(x::Type))
     if x isa Core.TypeEgal
@@ -1269,6 +1270,8 @@ function _show_type(io::IO, @nospecialize(x::Type))
         end
         if x isa DataType
             show_datatype(io, x, wheres)
+        elseif x isa TypeEq
+            show_typeeq(io, x, wheres)
         else
             show(io, x)
         end

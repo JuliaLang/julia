@@ -2819,6 +2819,21 @@ is_juliarepr(x) = eval(Meta.parse(repr(x))) == x
     @test endswith(repr(TestTVUpper), "TestTVUpper")
     @test endswith(repr(TestTVUpper{<:Signed}), "TestTVUpper{<:Signed}")
 
+    # also for `Type`, whether or not the bound is from Base
+    tname = repr(TestTVUpper)
+    @test repr(Type{<:Number}) == "Type{<:Number}"
+    @test repr(Type{<:TestTVUpper}) == "Type{<:$tname}"
+    @test repr(Type{>:TestTVUpper}) == "Type{>:$tname}"
+    @test repr(Type{<:TestTVUpper{<:Signed}}) == "Type{<:$tname{<:Signed}}"
+    @test repr(Type{<:TestTVUpper{T}} where T<:Signed) == "Type{<:$tname{T}} where T<:Signed"
+    @test repr(Type{T} where T<:TestTVUpper) == "Type{T} where T<:$tname"
+    @test repr(Pair{Type{T}, T} where T<:TestTVUpper) == "Pair{Type{T}, T} where T<:$tname"
+    @test repr(Vector{Type{<:TestTVUpper}}) == "Vector{Type{<:$tname}}"
+    @test is_juliarepr(Type{<:TestTVUpper})
+    @test repr("text/plain", Type{<:Number}) == "Type{<:Number} (alias for TypeEq{<:Number})"
+    # `TypeEq` alone would be the kind
+    @test repr("text/plain", Type) == "Type (alias for TypeEq{T} where T)"
+
     # exception for tuples
     @test is_juliarepr(Tuple)
     @test is_juliarepr(Tuple{})
