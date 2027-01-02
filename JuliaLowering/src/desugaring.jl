@@ -2416,7 +2416,7 @@ end
 # type. Thus we might get false positives here but we shouldn't get false
 # negatives.
 function select_used_typevars(uses::Vector{SyntaxTree}, typevars::Vector{SyntaxTree})
-    used = BitVector(undef, length(typevars))
+    used = falses(length(typevars))
     for (i, tv) in enumerate(typevars)
         @jl_assert head(tv) === :_typevar tv
         for u in uses
