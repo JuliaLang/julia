@@ -679,6 +679,12 @@ function check_show_hint(s::MIState)
         lock_clear_hint()
         return
     end
+
+    # the user may edit the input while the hint is generated, so generate it from a copy
+    input = init_state(st.terminal, st.p)
+    input.input_buffer = copy(st.input_buffer)
+    active_module = s.active_module
+
     t_completion = Threads.@spawn :default begin
         named_completions, reg, should_complete = nothing, nothing, nothing
 
@@ -688,7 +694,7 @@ function check_show_hint(s::MIState)
         @lock s.hint_generation_lock begin
             next_key_pressed() && return
             named_completions, reg, should_complete = try
-                complete_line_named(st.p.complete, st, s.active_module; hint = true)
+                complete_line_named(input.p.complete, input, active_module; hint = true)
             catch
                 lock_clear_hint()
                 return
@@ -703,7 +709,7 @@ function check_show_hint(s::MIState)
         end
         # Don't complete for single chars, given e.g. `x` completes to `xor`. The hint is
         # shown at the cursor, so not for completions that also replace text after it.
-        if reg.second - reg.first > 1 && reg.second == position(st) && should_complete
+        if reg.second - reg.first > 1 && reg.second == position(input) && should_complete
             singlecompletion = length(completions) == 1
             p = singlecompletion ? completions[1] : common_prefix(completions)
             if singlecompletion || p in completions # i.e. complete `@time` even though `@time_imports` etc. exists
@@ -712,14 +718,13 @@ function check_show_hint(s::MIState)
                 # So, in general, make sure that the hint starts at the correct position by
                 # incrementing its starting position by as many characters as the input.
                 maxind = lastindex(p)
-                startind = sizeof(content(s, reg))
+                startind = sizeof(content(input, reg))
                 if startind ≤ maxind # completion on a complete name returns itself so check that there's something to hint
                     # index of p from which to start providing the hint
                     startind = nextind(p, startind)
                     hint = p[startind:end]
-                    next_key_pressed() && return
                     @lock s.line_modify_lock begin
-                        if !s.aborted
+                        if !next_key_pressed() && !s.aborted
                             state(s).hint = hint
                             refresh_line(s)
                         end

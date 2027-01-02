@@ -994,9 +994,12 @@ to_region(s, r) = first(r)-1 => (length(r) > 0 ? nextind(s, last(r))-1 : first(r
 
 function complete_line(c::REPLCompletionProvider, s::PromptState, mod::Module; hint::Bool=false)
     full = LineEdit.input_string(s)
-    ret, range, should_complete = completions(full, thisind(full, position(s)), mod, c.modifiers.shift, hint)
+    # the modifiers belong to the key that asked for completion, and a hint is generated
+    # on another task, so it must neither use nor reset them
+    shift = !hint && c.modifiers.shift
+    ret, range, should_complete = completions(full, thisind(full, position(s)), mod, shift, hint)
     range = to_region(full, range)
-    c.modifiers = LineEdit.Modifiers()
+    hint || (c.modifiers = LineEdit.Modifiers())
     return unique!(LineEdit.NamedCompletion[named_completion(x) for x in ret]), range, should_complete
 end
 

@@ -1428,6 +1428,42 @@ end
     @test complete("fo\x01\e[C|", ["foo"])[1] == "f|o"
 end
 
+# Reports the input that it gets, but not before the test lets it.
+struct DelayedCompletions <: LineEdit.CompletionProvider
+    started::Channel{Nothing}
+    resume::Channel{Nothing}
+    seen::Channel{Tuple{String,Int}}
+end
+function LineEdit.complete_line(c::DelayedCompletions, s; hint::Bool=false)
+    put!(c.started, nothing)
+    take!(c.resume)
+    put!(c.seen, (LineEdit.input_string(s), position(s)))
+    return LineEdit.NamedCompletion[], "", false
+end
+
+# A hint is generated on another task, which must not share state with the one that edits
+# the input (#58974).
+@testset "hints and later key presses" begin
+    c = DelayedCompletions(Channel{Nothing}(1), Channel{Nothing}(1), Channel{Tuple{String,Int}}(1))
+    term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer())
+    s = LineEdit.init_state(term, LineEdit.ModalInterface([LineEdit.Prompt("test> "; complete=c)]))
+    edit_insert(s, "ab")
+    LineEdit.check_show_hint(s)
+    take!(c.started)
+    edit_insert(s, "c")
+    put!(c.resume, nothing)
+    @test take!(c.seen) == ("ab", 2)
+    @test content(s) == "abc"
+
+    # shift is for the completion that the user asked for, not for a hint in the meantime
+    c = REPL.REPLCompletionProvider()
+    REPL.setmodifiers!(c, LineEdit.Modifiers(true))
+    LineEdit.complete_line(c, LineEdit.state(s), Main; hint=true)
+    @test c.modifiers.shift
+    LineEdit.complete_line(c, LineEdit.state(s), Main)
+    @test !c.modifiers.shift
+end
+
 @testset "beep" begin
     term = FakeTerminal(IOBuffer(), IOBuffer(), IOBuffer(), true)
     prompt = LineEdit.Prompt("test> "; prompt_prefix="\e[1m")
