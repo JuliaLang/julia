@@ -1765,9 +1765,8 @@ JL_DLLEXPORT jl_value_t *jl_new_struct(jl_datatype_t *type, ...) JL_ROOTED_VARAR
     return jv;
 }
 
-JL_DLLEXPORT jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, uint32_t na)
+STATIC_INLINE jl_value_t *new_structv(jl_task_t *ct, jl_datatype_t *type, jl_value_t **args, uint32_t na) JL_CANSAFEPOINT
 {
-    jl_task_t *ct = jl_current_task;
     check_new_struct_type(type);
     if (!jl_is_generic_new_nargs(type, na))
         jl_error("invalid struct allocation");
@@ -1797,6 +1796,17 @@ JL_DLLEXPORT jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, 
         JL_GC_POP();
     }
     return jv;
+}
+
+JL_DLLEXPORT jl_value_t *jl_new_structv(jl_datatype_t *type, jl_value_t **args, uint32_t na)
+{
+    return new_structv(jl_current_task, type, args, na);
+}
+
+// jl_new_structv for compiled code, with the type in place of the function
+JL_CALLABLE(jl_new_structv_jlcall)
+{
+    return new_structv(jl_pgcstack_task(pgcstack), (jl_datatype_t*)F, args, nargs);
 }
 
 JL_DLLEXPORT jl_value_t *jl_new_structt(jl_datatype_t *type, jl_value_t *tup)
@@ -2145,7 +2155,7 @@ inline jl_value_t *modify_value(jl_value_t *ty, _Atomic(jl_value_t*) *p, jl_valu
     args[0] = r;
     while (1) {
         args[1] = rhs;
-        jl_value_t *y = jl_apply_modifyop(op, args, op_target);
+        jl_value_t *y = jl_apply_modifyop(jl_get_pgcstack_inline(), op, args, op_target);
         args[1] = y;
         if (!jl_isa(y, ty))
             jl_type_error(jl_is_genericmemory(parent) ? "memoryrefmodify!" : "modifyfield!", ty, y);
@@ -2203,7 +2213,7 @@ inline jl_value_t *modify_bits(jl_value_t *ty, char *p, uint8_t *psel, jl_value_
             jl_throw(jl_undefref_exception);
         args[0] = r;
         args[1] = rhs;
-        jl_value_t *y = jl_apply_modifyop(op, args, op_target);
+        jl_value_t *y = jl_apply_modifyop(jl_get_pgcstack_inline(), op, args, op_target);
         args[1] = y;
         if (!jl_isa(y, ty)) {
             jl_type_error(jl_is_genericmemory(parent) ? "memoryrefmodify!" : "modifyfield!", ty, y);
@@ -2921,7 +2931,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
 {
     size_t n = jl_svec_len(typevars);
     if (n == 0)
-        return jl_f_tuple(NULL, NULL, 0);
+        return jl_f_tuple(jl_get_pgcstack_inline(), NULL, NULL, 0);
 
     // Allocate arrays for tracking
     jl_datatype_t **datatypes = (jl_datatype_t**)alloca(n * sizeof(jl_datatype_t*));
@@ -3308,7 +3318,7 @@ JL_DLLEXPORT jl_value_t *jl_resolve_typegroup(jl_module_t *module, jl_svec_t *ty
     jl_typecache_region_end(&dcache, 1);
 
     // Build result tuple
-    jl_value_t *result = jl_f_tuple(NULL, results, n);
+    jl_value_t *result = jl_f_tuple(jl_get_pgcstack_inline(), NULL, results, n);
     JL_GC_POP();
     return result;
 }

@@ -8,7 +8,7 @@ declare {} addrspace(10)* @jl_box_int64(i64)
 declare {}*** @julia.ptls_states()
 declare {}*** @julia.get_pgcstack()
 declare void @jl_safepoint()
-declare {} addrspace(10)* @jl_apply_generic({} addrspace(10)*, {} addrspace(10)**, i32)
+declare {} addrspace(10)* @jl_apply_generic_pgcstack({}***, {} addrspace(10)*, {} addrspace(10)**, i32)
 
 define void @simple(i64 %a, i64 %b) {
 top:

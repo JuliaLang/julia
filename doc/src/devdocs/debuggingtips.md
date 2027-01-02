@@ -105,7 +105,7 @@ Let's say the file is `sysimg.jl`:
 ### Calling a particular method
 
 ```
-(gdb) break jl_apply_generic if strcmp((char*)(jl_symbol_name)(jl_gf_mtable(F)->name), "method_to_break")==0
+(gdb) break jl_apply_generic_pgcstack if strcmp((char*)(jl_symbol_name)(jl_gf_mtable(F)->name), "method_to_break")==0
 ```
 
 Since this function is used for every call, you will make everything 1000x slower if you do this.

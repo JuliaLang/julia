@@ -28,11 +28,12 @@ typedef struct JL_GC_TRACKED_TYPE {
     size_t nslots, nssa; // the slots and SSA values of src (see frame_set_src)
     size_t world; // the world the frame runs in, which a method body cannot change, or 0
                   // for a top-level thunk, which moves to the latest world as it goes
+    jl_gcframe_t **pgcstack; // the current task's `&ct->gcstack`
 } interpreter_state;
 
 STATIC_INLINE size_t frame_world(interpreter_state *s) JL_NOTSAFEPOINT
 {
-    return s->world ? s->world : jl_current_task->world_age;
+    return s->world ? s->world : jl_pgcstack_task(s->pgcstack)->world_age;
 }
 
 
@@ -148,7 +149,7 @@ static jl_value_t *eval_methoddef(jl_expr_t *ex, interpreter_state *s) JL_CANSAF
 // application instead: svec(apply_type, arguments..., result). The type cache gives the
 // same type for the same arguments, so arguments identical to those make a hit, as in a
 // keyword call's NamedTuple{names}, which applies the same constant names every time.
-static jl_value_t *apply_type_cached(jl_value_t **argv, size_t nargs, jl_genericmemory_t *sites, size_t i) JL_CANSAFEPOINT
+static jl_value_t *apply_type_cached(jl_gcframe_t **pgcstack, jl_value_t **argv, size_t nargs, jl_genericmemory_t *sites, size_t i) JL_CANSAFEPOINT
 {
     _Atomic(jl_value_t*) *slot = &((_Atomic(jl_value_t*)*)jl_genericmemory_ptr_data(sites))[i];
     jl_svec_t *site = (jl_svec_t*)jl_atomic_load_acquire(slot);
@@ -161,7 +162,7 @@ static jl_value_t *apply_type_cached(jl_value_t **argv, size_t nargs, jl_generic
         if (j == nargs)
             return jl_svecref(site, nargs);
     }
-    jl_value_t *result = jl_f_apply_type(NULL, &argv[1], nargs - 1);
+    jl_value_t *result = jl_f_apply_type(pgcstack, NULL, &argv[1], nargs - 1);
     site = NULL;
     JL_GC_PUSH2(&result, &site);
     site = jl_alloc_svec(nargs + 1);
@@ -186,11 +187,11 @@ static jl_value_t *do_call(jl_value_t **args, size_t nargs, interpreter_state *s
     uint32_t callsite = jl_int32hash_fast((uint32_t)((uintptr_t)args >> 3));
     jl_value_t *result;
     if (s->sites == NULL || s->ip + 1 >= s->sites->length)
-        result = jl_apply_generic_site(argv[0], &argv[1], nargs - 1, callsite);
+        result = jl_apply_generic_site(s->pgcstack, argv[0], &argv[1], nargs - 1, callsite);
     else if (argv[0] == BUILTIN(apply_type) && nargs > 1)
-        result = apply_type_cached(argv, nargs, s->sites, s->ip);
+        result = apply_type_cached(s->pgcstack, argv, nargs, s->sites, s->ip);
     else
-        result = jl_apply_generic_cached(argv[0], &argv[1], nargs - 1, s->sites, s->ip, callsite, frame_world(s));
+        result = jl_apply_generic_cached(s->pgcstack, argv[0], &argv[1], nargs - 1, s->sites, s->ip, callsite, frame_world(s));
     JL_GC_POP();
     return result;
 }
@@ -203,7 +204,7 @@ static jl_value_t *do_invoke(jl_value_t **args, size_t nargs, interpreter_state 
     size_t i;
     for (i = 1; i < nargs; i++)
         argv[i-1] = eval_value(args[i], s);
-    jl_value_t *result = jl_invoke_target(argv[0], nargs == 2 ? NULL : &argv[1], nargs - 2, args[0]);
+    jl_value_t *result = jl_invoke_target(s->pgcstack, argv[0], nargs == 2 ? NULL : &argv[1], nargs - 2, args[0]);
     JL_GC_POP();
     return result;
 }
@@ -218,7 +219,7 @@ static jl_value_t *do_invoke_modify(jl_value_t **args, size_t nargs, interpreter
     size_t i;
     for (i = 1; i < nargs; i++)
         argv[i-1] = eval_value(args[i], s);
-    jl_value_t *result = jl_invoke_modify(argv[0], nargs == 2 ? NULL : &argv[1], nargs - 2, args[0]);
+    jl_value_t *result = jl_invoke_modify(s->pgcstack, argv[0], nargs == 2 ? NULL : &argv[1], nargs - 2, args[0]);
     JL_GC_POP();
     return result;
 }
@@ -275,7 +276,7 @@ static jl_value_t *eval_expr_tuple(jl_expr_t *ex, interpreter_state *s) JL_CANSA
     JL_GC_PUSHARGS(argv, nargs);
     for (size_t i = 0; i < nargs; i++)
         argv[i] = eval_value(args[i], s);
-    jl_value_t *v = jl_f_tuple(NULL, argv, nargs);
+    jl_value_t *v = jl_f_tuple(s->pgcstack, NULL, argv, nargs);
     JL_GC_POP();
     return v;
 }
@@ -1052,11 +1053,11 @@ static jl_genericmemory_t *call_sites(jl_method_t *m, jl_code_info_t *src, size_
 
 // interpreter entry points
 
-jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
+jl_value_t *NOINLINE jl_fptr_interpret_call(jl_gcframe_t **pgcstack, jl_value_t *f, jl_value_t **args, uint32_t nargs, jl_code_instance_t *codeinst)
 {
     interpreter_state *s;
     jl_method_instance_t *mi = jl_get_ci_mi(codeinst);
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     size_t world = ct->world_age;
     jl_code_info_t *src = NULL;
     // NOTE: from here until `code`/`src` are stored into the GC frame below,
@@ -1093,7 +1094,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
             s->locals[i] = args[i - 1];
         if (isva) {
             assert(defargs >= 2);
-            s->locals[defargs - 1] = jl_f_tuple(NULL, &args[defargs - 2], nargs + 2 - defargs);
+            s->locals[defargs - 1] = jl_f_tuple(pgcstack, NULL, &args[defargs - 2], nargs + 2 - defargs);
         }
     }
     s->sparam_vals = mi->sparam_vals;
@@ -1102,6 +1103,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
     s->mi = mi;
     s->ci = ci;
     s->world = world;
+    s->pgcstack = pgcstack;
     s->sites = call_sites(jl_is_method(mi->def.value) ? mi->def.method : NULL, src, jl_array_nrows(stmts));
     locals[2] = (jl_value_t*)s->sites;
     JL_GC_ENABLEFRAME(s);
@@ -1112,7 +1114,7 @@ jl_value_t *NOINLINE jl_fptr_interpret_call(jl_value_t *f, jl_value_t **args, ui
 
 JL_DLLEXPORT const jl_callptr_t jl_fptr_interpret_call_addr = &jl_fptr_interpret_call;
 
-jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **args, size_t nargs)
+jl_value_t *jl_interpret_opaque_closure(jl_gcframe_t **pgcstack, jl_opaque_closure_t *oc, jl_value_t **args, size_t nargs)
 {
     jl_method_t *source = oc->source;
     jl_code_info_t *code = NULL;
@@ -1136,7 +1138,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
     }
     interpreter_state *s;
     unsigned nroots = jl_source_nslots(code) + jl_source_nssavalues(code) + 2;
-    jl_task_t *ct = jl_current_task;
+    jl_task_t *ct = jl_pgcstack_task(pgcstack);
     size_t last_age = ct->world_age;
     ct->world_age = oc->world;
     jl_value_t **locals = NULL;
@@ -1156,6 +1158,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
     s->ci = NULL;
     s->sites = NULL;
     s->world = 0;
+    s->pgcstack = pgcstack;
     size_t defargs = source->nargs;
     int isva = source->isva;
     assert(isva ? nargs + 2 >= defargs : nargs + 1 == defargs);
@@ -1163,7 +1166,7 @@ jl_value_t *jl_interpret_opaque_closure(jl_opaque_closure_t *oc, jl_value_t **ar
         s->locals[i] = args[i - 1];
     if (isva) {
         assert(defargs >= 2);
-        s->locals[defargs - 1] = jl_f_tuple(NULL, &args[defargs - 2], nargs + 2 - defargs);
+        s->locals[defargs - 1] = jl_f_tuple(pgcstack, NULL, &args[defargs - 2], nargs + 2 - defargs);
     }
     JL_GC_ENABLEFRAME(s);
     jl_value_t *r = eval_body(code->code, s, 0, 0);
@@ -1190,6 +1193,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_thunk(jl_module_t *m, jl_code_info_t 
     s->ci = NULL;
     s->sites = NULL;
     s->world = 0;
+    s->pgcstack = jl_get_pgcstack_inline();
     JL_GC_ENABLEFRAME(s);
     jl_value_t *r = eval_body(stmts, s, 0, 1);
     JL_GC_POP();
@@ -1215,6 +1219,7 @@ jl_value_t *NOINLINE jl_interpret_toplevel_expr_in(jl_module_t *m, jl_value_t *e
     s->ci = NULL;
     s->sites = NULL;
     s->world = 0;
+    s->pgcstack = jl_get_pgcstack_inline();
     JL_GC_ENABLEFRAME(s);
     jl_value_t *v = eval_value(e, s);
     assert(v);

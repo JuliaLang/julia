@@ -135,3 +135,26 @@ f_nt4b(x, y) = ccall("llvm.sadd.with.overflow", llvmcall, Pair{NT4B, NT4B}, (NT4
 f_nt4i(x, y) = ccall("llvm.sadd.with.overflow", llvmcall, Pair{NT4I, NT4B}, (NT4I, NT4I), x, y)
 @test f_nt4b((false, true, false, true), (false, false, true, true)) === (NT4B((false, true, true, false)) => NT4B((false, false, false, true)))
 @test f_nt4i((typemin(Int), 0, typemax(Int), typemax(Int)), (-1, typemax(Int),-1, 1)) === (NT4I((typemax(Int), typemax(Int), typemax(Int)-1, typemin(Int))) => NT4B((true, false, false, true)))
+
+# An inlined lookup of the pgcstack must not replace the pgcstack argument of the function,
+# which its GC frame needs from the start
+let
+    @inline inlined_pgcstack() = Base.llvmcall(("""
+        declare ptr @julia.get_pgcstack()
+        define i64 @entry() alwaysinline {
+            %p = call ptr @julia.get_pgcstack()
+            %q = ptrtoint ptr %p to i64
+            ret i64 %q
+        }""", "entry"), UInt, Tuple{})
+    @noinline box_and_gc(x) = (GC.gc(false); Any[x])
+    function late_pgcstack(@nospecialize(x), @nospecialize(ys...))
+        a = Base.inferencebarrier(box_and_gc)(x)
+        b = Base.inferencebarrier(box_and_gc)(a)
+        p = inlined_pgcstack()
+        c = Base.inferencebarrier(box_and_gc)(b)
+        return (p, c)
+    end
+    p, c = Base.inferencebarrier(late_pgcstack)("q", 1, 2)
+    @test p == UInt(ccall(:jl_get_pgcstack, Ptr{Cvoid}, ()))
+    @test c[1][1][1] === "q"
+end

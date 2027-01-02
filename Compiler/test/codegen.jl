@@ -2055,3 +2055,19 @@ mutable struct ConstAtomicField
     const @atomic x::Int
 end
 @test occursin(r"load atomic .* acquire", get_llvm(r -> getfield(r, :x, :acquire), Tuple{ConstAtomicField}))
+
+# Functions with the jlcall ABI get the pgcstack as an argument, and pass it on to the functions
+# they call, rather than looking it up in thread-local storage.
+jlcall_pgcstack(@nospecialize(x), @nospecialize(y)) = x(y) # boxed specsig and its wrapper
+jlcall_pgcstack_va(f, @nospecialize(xs...)) = f(xs) # args1
+jlcall_pgcstack_sparam(x::Vector{T}, @nospecialize(f)) where {T} = f(T) # sparam
+for (f, t) in ((jlcall_pgcstack, Tuple{Any,Any}),
+               (jlcall_pgcstack_va, Tuple{Any,Vararg{Any}}),
+               (jlcall_pgcstack_sparam, Tuple{Vector,Any}))
+    ir = sprint() do io
+        code_llvm(io, f, t; raw=true, debuginfo=:none, dump_module=true)
+    end
+    @test !occursin("thread_ptr", ir)
+    @test !occursin("pgcstack_func_slot", ir)
+    @test occursin(r"@jl_apply_generic_pgcstack\(ptr [^,]*%pgcstack", ir)
+end

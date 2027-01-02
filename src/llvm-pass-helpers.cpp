@@ -85,6 +85,15 @@ void JuliaPassContext::initAll(Module &M)
 
 llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
 {
+    // Prefer the argument, which is available in the whole function. A call can come from code
+    // that was inlined, after the first uses of the pgcstack.
+    for (auto &arg : F.args()) {
+        // Check for the "gcstack" attribute
+        AttributeSet attrs = F.getAttributes().getParamAttrs(arg.getArgNo());
+        if (attrs.hasAttribute("gcstack")) {
+            return &arg;
+        }
+    }
     if (pgcstack_getter || adoptthread_func) {
         for (auto &I : F.getEntryBlock()) {
             if (CallInst *callInst = dyn_cast<CallInst>(&I)) {
@@ -94,13 +103,6 @@ llvm::Value *JuliaPassContext::getPGCstack(llvm::Function &F) const
                     return callInst;
                 }
             }
-        }
-    }
-    for (auto &arg : F.args()) {
-        // Check for the "gcstack" attribute
-        AttributeSet attrs = F.getAttributes().getParamAttrs(arg.getArgNo());
-        if (attrs.hasAttribute("gcstack")) {
-            return &arg;
         }
     }
     return nullptr;

@@ -337,9 +337,11 @@ void jl_debugcache_t::initialize(Module *m) {
                                                     __alignof__(jl_value_t**) * 8);
 
     diargs.push_back(jl_pvalue_dillvmt);    // Return Type (ret value)
-    diargs.push_back(jl_pvalue_dillvmt);    // First Argument (function)
-    diargs.push_back(jl_ppvalue_dillvmt);   // Second Argument (argv)
-    // Third argument (length(argv))
+    // First argument (pgcstack), as a void*
+    diargs.push_back(dbuilder.createPointerType(nullptr, sizeof(void*) * 8));
+    diargs.push_back(jl_pvalue_dillvmt);    // Second Argument (function)
+    diargs.push_back(jl_ppvalue_dillvmt);   // Third Argument (argv)
+    // Fourth argument (length(argv))
     diargs.push_back(_julia_type_to_di(NULL, *this, (jl_value_t*)jl_int32_type, &dbuilder, false));
 
     jl_di_func_sig = dbuilder.createSubroutineType(

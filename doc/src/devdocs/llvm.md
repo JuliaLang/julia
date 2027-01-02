@@ -205,10 +205,11 @@ The last step is labor intensive. Suggestions on a better way would be appreciat
 Julia has a generic calling convention for unoptimized code, which looks somewhat
 as follows:
 ```c
-jl_value_t *any_unoptimized_call(jl_value_t *, jl_value_t **, int);
+jl_value_t *any_unoptimized_call(jl_gcframe_t **, jl_value_t *, jl_value_t **, uint32_t);
 ```
-where the first argument is the boxed function object, the second argument is
-an on-stack array of arguments and the third is the number of arguments. Now,
+where the first argument is the GC frame stack of the current task, the second
+is the boxed function object, the third is an on-stack array of arguments and
+the fourth is the number of arguments. Now,
 we could perform a straightforward lowering and emit an alloca for the argument
 array. However, this would betray the SSA nature of the uses at the call site,
 making optimizations (including GC root placement), significantly harder.
@@ -218,7 +219,7 @@ call %jl_value_t *@julia.call(jl_value_t *(*)(...) @any_unoptimized_call, %jl_va
 ```
 This allows us to retain the SSA-ness of the
 uses throughout the optimizer. GC root placement will later lower this call to
-the original C ABI.
+the original C ABI, and passes the GC frame stack of the calling function.
 
 ## GC root placement
 

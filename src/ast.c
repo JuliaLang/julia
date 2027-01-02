@@ -1010,7 +1010,7 @@ static jl_value_t *jl_invoke_julia_macro(jl_array_t *args, jl_module_t *inmodule
         }
         jl_timing_show_macro(mfunc, margs[1], inmodule, JL_TIMING_DEFAULT_BLOCK);
         *ctx = mfunc->def.method->module;
-        result = jl_invoke_fromdispatch(margs[0], &margs[1], nargs - 1, mfunc);
+        result = jl_invoke_fromdispatch(&ct->gcstack, margs[0], &margs[1], nargs - 1, mfunc);
     }
     JL_CATCH {
         if ((jl_loaderror_type == NULL) || !throw_load_error) {
