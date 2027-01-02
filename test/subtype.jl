@@ -3941,6 +3941,23 @@ struct Q61645{T,S} end
         @test typeintersect(Y, X) === Union{}
     end
 end
+# `Tuple{Int,Ref{Int}}` isn't equal to `Tuple{X,Ref{X}} where X<:Int`
+let A = Tuple{Vector{Tuple{X,Ref{X}} where X<:Int},Vector},
+    B = Tuple{Vector{Tuple{X,Ref{X}} where X<:T},Vector{T}} where T
+    @test Tuple{Vector{Tuple{X,Ref{X}} where X<:Int},Vector{Int}} <: typeintersect(A, B)
+    @test Tuple{Vector{Tuple{X,Ref{X}} where X<:Int},Vector{Int}} <: typeintersect(B, A)
+end
+# `Vector{Int}` isn't the only type for the first element (`B` can be `Vector`), but it's one of them
+let A = Tuple{Vector{Union{Int,B}},Vector{A}} where {A,B<:A},
+    B = Tuple{A,Vector{B}} where {A,A<:B<:Vector}
+    @test Tuple{Vector{Int},Vector{Vector}} <: typeintersect(A, B)
+    @test Tuple{Vector{Int},Vector{Vector}} <: typeintersect(B, A)
+end
+# without its occurrence in the `Ref`, the diagonal rule would apply to `T`
+let U = Union{Int,Char}
+    @test Tuple{U,U,Ref{Union{Nothing,U}}} <:
+        typeintersect(Tuple{T,T,Ref{Union{Nothing,T}}} where T<:U, Tuple{Any,Any,Ref{Union{Nothing,U}}})
+end
 
 @testset "intersection requiring T == Tuple{T}" begin
     @test typeintersect(Tuple{Tuple{T},T} where T, Tuple{Vararg{T}} where T>:Int64) === Union{}
