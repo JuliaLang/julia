@@ -341,6 +341,33 @@ let y = [1]
 end
 """) === true
 
+# Closure in an opaque closure that is a statement, or the right-hand side of one
+for (body, result) in [
+        "(() -> 1)()" => 1
+        "[i for i in 1:3 if i > 1]" => [2, 3]
+        "(Base.Experimental.@opaque () -> (() -> 1)())()" => 1
+    ], code in [
+        "Base.Experimental.@opaque () -> $body"
+        "c = Base.Experimental.@opaque () -> $body"
+        "global c = Base.Experimental.@opaque () -> $body"
+        "const c = Base.Experimental.@opaque () -> $body"
+        "c::Any = Base.Experimental.@opaque () -> $body"
+        "let c = Base.Experimental.@opaque () -> $body; c; end"
+    ]
+    @test JuliaLowering.include_string(Module(), code)() == result
+end
+# It is defined in front of the statement, not of the block
+@test JuliaLowering.include_string(test_mod, """
+let
+    T = Int
+    c = Base.Experimental.@opaque () -> begin
+        f(x::T) = x
+        f(1)
+    end
+    c()
+end
+""") === 1
+
 # Opaque closure type-bound expressions can capture enclosing closure captures
 @test JuliaLowering.include_string(test_mod, """
 let T = Tuple{Int}
