@@ -2037,6 +2037,27 @@ end
     @test prepend!(A, OffsetArray(A, 0), A, [1]) == [1]
     A = [1, 2]
     @test append!(A, view(A, 2:-1:1), OffsetArray(A, 5)) == [1, 2, 2, 1, 1, 2]
+    # with a conversion, an iterator, or another type of vector, they are added one by one
+    A = [1.0, 2.0, 3.0]
+    @test append!(A, [1, 2], A) == [1, 2, 3, 1, 2, 1, 2, 3]
+    A = [1.0, 2.0, 3.0]
+    @test prepend!(A, A, [1, 2]) == [1, 2, 3, 1, 2, 1, 2, 3]
+    A = [1, 2, 3]
+    @test append!(A, A, (0 for _ in 1:2), A) == [1, 2, 3, 1, 2, 3, 0, 0, 1, 2, 3]
+    A = [1, 2, 3]
+    @test prepend!(A, view(A, 2:3), (0 for _ in 1:2)) == [2, 3, 0, 0, 1, 2, 3]
+    A = [1, 2, 3, 4] # the copy of the last argument has another type
+    @test append!(A, [0.0], OffsetArray(view(A, [1 2; 3 4]), 5, 5)) == [1, 2, 3, 4, 0, 1, 3, 2, 4]
+    A = Float64[]
+    @test append!(A, [1], A) == [1]
+    A = Float64[]
+    @test prepend!(A, A, [1]) == [1]
+    A = BitVector([1, 0, 0])
+    @test append!(A, A, A) == [1, 0, 0, 1, 0, 0, 1, 0, 0]
+    A = BitVector([1, 0, 0])
+    @test prepend!(A, view(A, 2:3), [true, true]) == [0, 0, 1, 1, 1, 0, 0]
+    A = OffsetVector([1, 2, 3], 0:2)
+    @test append!(A, A, A) == OffsetVector([1, 2, 3, 1, 2, 3, 1, 2, 3], 0:8)
 
     # offset array
     @test append!([1,2], OffsetArray([9,8], (-3,))) == [1,2,9,8]

@@ -1488,7 +1488,23 @@ end
 
 append!(a::AbstractVector, iter) = _append!(a, IteratorSize(iter), iter)
 push!(a::AbstractVector, iter...) = append!(a, iter)
-append!(a::AbstractVector, iter...) = (foreach(v -> append!(a, v), iter); a)
+function append!(a::AbstractVector, iter...)
+    _any_shares_memory(a, iter) && return _add_copies!(append!, a, iter)
+    foreach(v -> append!(a, v), iter)
+    return a
+end
+
+# Adding a collection to `a` can change those that share memory with `a` and are added later.
+# Unlike in `mightalias`, this includes empty arrays, since they may get longer together with
+# `a`, for example if they are `a` itself.
+_shares_memory(a::AbstractVector, v) =
+    v isa AbstractArray && !isbits(v) && !_isdisjoint(dataids(a), dataids(v))
+_any_shares_memory(a::AbstractVector, iter::Tuple) = (@noinline; any(v -> _shares_memory(a, v), iter))
+function _add_copies!(add!::F, a::AbstractVector, iter::Tuple) where {F}
+    @noinline
+    foreach(v -> add!(a, v), map(v -> _shares_memory(a, v) ? copy(v) : v, iter))
+    return a
+end
 
 function _append!(a::AbstractVector, ::Union{HasLength,HasShape}, iter)
     n = Int(length(iter))::Int
@@ -1566,7 +1582,11 @@ end
 
 prepend!(a::AbstractVector, iter) = _prepend!(a, IteratorSize(iter), iter)
 pushfirst!(a::AbstractVector, iter...) = prepend!(a, iter)
-prepend!(a::AbstractVector, iter...) = (for v = reverse(iter); prepend!(a, v); end; return a)
+function prepend!(a::AbstractVector, iter...)
+    _any_shares_memory(a, iter) && return _add_copies!(prepend!, a, reverse(iter))
+    for v = reverse(iter); prepend!(a, v); end
+    return a
+end
 
 function _prepend!(a::Vector, ::Union{HasLength,HasShape}, iter)
     @_terminates_locally_meta
