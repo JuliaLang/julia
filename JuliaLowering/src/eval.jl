@@ -139,6 +139,10 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
             throw(LoweringError(body, "module expression third argument must be a block"))
         end
         newmod_name = Symbol(syntax_name(mname))
+        if macro_prov(ex) !== nothing && surrounding_macrocall(ex) === macro_prov(ex)
+            # Macros given the whole module are not part of the code in it
+            body = trim_provenance(body, true)
+        end
         coverage_visit_line(mod, ex)
         loc = first_linenode(ex)
         push!(iter.todo, (body, true, 1))
@@ -381,149 +385,165 @@ const LINENODE_SPAN_END = Int32(-5)
 const _has_byte_precise_debuginfo =
     hasmethod(Core.DebugInfo, Tuple{Symbol, String, Core.SimpleVector, String})
 
-_di_pos(src::SourceRef) = (Int32(first_byte(src)), Int32(last_byte(src)))
-_di_pos(src::LineNumberNode) = (Int32(src.line), LINENODE_SPAN_END)
+# Byte range in a SourceCode, or (line, LINENODE_SPAN_END)
+const DISpan = Tuple{Int32,Int32}
 
-_di_sourcefile(src::SourceRef) = src.code
-_di_sourcefile(src::LineNumberNode) = something(src.file, :var"")
+_di_file(src::SourceRef) = src.code
+_di_file(src::LineNumberNode) = something(src.file, :var"")
+_di_span(src::SourceRef) = (Int32(first_byte(src)), Int32(last_byte(src)))
+_di_span(src::LineNumberNode) = (Int32(src.line), LINENODE_SPAN_END)
 
-# If `st` (before expansion) comes from an interpolated Expr, and is located at a
-# linenode in it, the syntax where the Expr was interpolated, otherwise nothing
+# Whether `st`, which went through `macrocall`, was written in its arguments and
+# doesn't come from the macro.  Only old-style macros show up in the provenance of
+# their arguments.  They leave just a line to go by, but a macro in the same file
+# must have been defined above its use.
+function _in_macro_args(st::SyntaxTree, macrocall::SyntaxTree)
+    src = sourceref(st)
+    msrc = first_linenode(macrocall)
+    src isa LineNumberNode && src.file === msrc.file && src.line >= msrc.line
+end
+
+# The innermost macrocall that was given all of the method or module `st` in its
+# arguments, e.g. `Core.@doc` if `st` has a docstring, or nothing.  This macrocall
+# and those around it are not part of the code in `st`.
+function surrounding_macrocall(st::SyntaxTree)
+    chain = SyntaxTree[st]
+    while (mp = macro_prov(chain[end])) !== nothing
+        push!(chain, mp)
+    end
+    i = lastindex(chain)
+    while i > 1
+        mc = chain[i]
+        # Outermost first: `st` may come from a macrocall in the arguments of `mc`
+        j = findprev(x->_in_macro_args(x, mc), chain, i-1)
+        j === nothing && break
+        i = j
+    end
+    i == lastindex(chain) ? nothing : chain[i+1]
+end
+
+# If `st` comes from an interpolated Expr, and is located at a linenode in it, the
+# syntax where the Expr was interpolated, otherwise nothing
 function _di_interpolated_at(st::SyntaxTree)
-    textref = prov_end(something(macro_prov_end(st), st))
+    textref = prov_end(st)
     head(textref) === :interpolated ? textref[1] : nothing
 end
 
-# The two locations to record for the statement `st` of the CodeInfo `ci`, which is
-# located in `ci_file`.  They are the same if there is only one.
-function _di_sourcerefs(st::SyntaxTree, ci::SyntaxTree, ci_file)
-    src, expanded_src = unexpanded_sourceref(st), sourceref(st)
-    at = _di_interpolated_at(st)
-    at === nothing && return src, expanded_src
-    at_src = sourceref(at)
-    if at === _di_interpolated_at(ci) || _di_sourcefile(at_src) !== ci_file
-        # All of `ci` was interpolated
-        return src, expanded_src
-    elseif first_linenode(at_src) == src
-        # Both on one line
-        return at_src, src === expanded_src ? at_src : expanded_src
-    else
-        return at_src, src
-    end
-end
-
-# A single pass over all IR to collect unique byte/line positions and CodeInfos.
+# Locations to record for the statement `st` of the CodeInfo `ci`, which is located
+# in `ci_file`, each inlined into the one before, not counting the macro call
+# `surrounding` and those around it.
 #
 # Macro provenance: The previous LineNumberNode-based system achieved a sane
 # amount of debuginfo by accidentally losing most of it (e.g. different
 # expansions but same provenance file name, or user-deleted line nodes, or lack
 # of macro-def line nodes).  Here, we have the problem that we need to omit some
-# information.  Only keep the pre-expansion provenance, as we always do, as well
-# as the latest-expansion provenance (if any) as a DebugInfo edge.
+# information.  Keep the pre-expansion provenance, as we always do, the macro
+# calls in the arguments of other macros, since the user wrote them too, and the
+# latest-expansion provenance.  Omit the macro calls that a macro body added,
+# unless it escaped them.
 #
 # An Expr that was interpolated (`@eval`) has linenodes, maybe of another file.  A
 # method in it is located there, as if the Expr had been evaluated directly.  If
-# the Expr is only a part of the method, the method is located at the
-# interpolation, and the linenode is the edge.
-function collect_locs(st::Syntax)
-    # CodeInfo, and the file to locate it in
-    codeinfos = Tuple{Syntax, Union{Symbol, SourceCode}}[]
-    files = Union{Symbol, SourceCode}[]
-    spansets = Set{Tuple{Int32, Int32}}[]
-    top_src = unexpanded_sourceref(st)
-    top_file = _di_sourcefile(top_src)
-    top_spanset = Set{Tuple{Int32, Int32}}()
-    push!(top_spanset, _di_pos(top_src))
-    _collect_locs!(st, codeinfos, top_file, top_spanset, files, spansets)
-    codeinfos, top_file, top_spanset, files, spansets
-end
-function _collect_locs!(st, codeinfos, top_file, top_spanset, files, spansets)
-    collect1(file, pos) = let i = findfirst(==(file), files)
-        if i === nothing
-            push!(files, file)
-            push!(spansets, let s = Set{Tuple{Int32, Int32}}(); push!(s, pos); end)
-        else
-            push!(spansets[i], pos)
+# the Expr is only a part of the method, record the interpolation too.
+function _di_sourcerefs(st::SyntaxTree, surrounding=nothing,
+                        ci::SyntaxTree=st, ci_file=nothing)
+    nodes = SyntaxTree[st]
+    mc = macro_prov(st)
+    while !isnothing(mc) && mc !== surrounding
+        push!(nodes, mc)
+        mc = macro_prov(mc)
+    end
+    out = Union{SourceRef,LineNumberNode}[]
+    # Another location on the same line would only add noise
+    add_line!(src) =
+        if isempty(out) || first_linenode(src) != first_linenode(out[end])
+            push!(out, src)
+        end
+    ci_mc = ci
+    while (mc = macro_prov(ci_mc)) !== nothing && mc !== surrounding
+        ci_mc = mc
+    end
+    last_at = _di_interpolated_at(ci_mc)
+    for x in Iterators.reverse(nodes)
+        is_first, is_last = x === nodes[end], x === st
+        is_first || is_last || is_base_layer(x.context) || continue
+        at = _di_interpolated_at(x)
+        if at !== nothing && at !== last_at
+            last_at = at
+            (!is_first || _di_file(sourceref(at)) === ci_file) && add_line!(sourceref(at))
+        end
+        if is_first || !is_last
+            add_line!(sourceref(x))
+        elseif sourceref(x) != out[end]
+            push!(out, sourceref(x))
         end
     end
+    out
+end
+
+# Location of a statement, or of an edge: a span in the file of its DebugInfo, and
+# the index of an edge of this DebugInfo and the pc there, or zeros
+struct DILoc
+    span::DISpan
+    edge::Int32
+    pc::Int32
+end
+
+# To be converted to a DebugInfo with `locs[pc]` at each pc
+struct DIEdge
+    file::Union{Symbol,SourceCode}
+    locs::Vector{DILoc}
+    pcs::Dict{DILoc,Int32} # inverse of `locs`
+    edges::Vector{DIEdge}
+end
+
+# Returns the (edge, pc) for `srcs[i:end]`, adding them to `edges` if necessary
+function _add_di_edge!(edges::Vector{DIEdge}, srcs, i)
+    i > length(srcs) && return (Int32(0), Int32(0))
+    file = _di_file(srcs[i])
+    edge_i = findfirst(e->e.file === file, edges)
+    if isnothing(edge_i)
+        push!(edges, DIEdge(file, DILoc[], Dict{DILoc,Int32}(), DIEdge[]))
+        edge_i = length(edges)
+    end
+    e = edges[edge_i]
+    loc = DILoc(_di_span(srcs[i]), _add_di_edge!(e.edges, srcs, i+1)...)
+    pc = get!(e.pcs, loc, Int32(length(e.locs) + 1))
+    pc > length(e.locs) && push!(e.locs, loc)
+    (Int32(edge_i), pc)
+end
+
+# A single pass over all IR to collect each CodeInfo with the locations of its
+# statements.  Their spans are in `file`, or for a method in an interpolated Expr
+# or given to a macro in the file of its linenodes.  `edges` is shared by all of them.
+function _collect_locs!(st, codeinfos, file, span::DISpan, edges)
     if head(st) === :code_info
-        ci_src = unexpanded_sourceref(st)
-        ci_file = ci_src isa SourceRef ? top_file : _di_sourcefile(ci_src)
-        push!(codeinfos, (st, ci_file))
+        # `span` is used for statements that are not from `file` (`@eval`,
+        # generated-func desugaring): that of the previous statement, or of the
+        # CodeInfo if there is none.
+        #
+        # Macros around the top-level thunk (the first one) are a part of it
+        surrounding = isempty(codeinfos) ? nothing : surrounding_macrocall(st)
+        ci_src = _di_sourcerefs(st, surrounding)[1]
+        ci_file = ci_src isa SourceRef ? file : _di_file(ci_src)
+        _di_file(ci_src) === ci_file && (span = _di_span(ci_src))
+        locs = DILoc[]
+        push!(codeinfos, (st, ci_file, locs))
         for c in children(st[2])
-            c_src, e_src = _di_sourcerefs(c, st, ci_file)
-            c_file = _di_sourcefile(c_src)
-            if c_file !== ci_file
-                # Either `c` or the code around it was interpolated, e.g. by
-                # `@eval`.  Any mix of files and `SourceCode`s is possible.
-                collect1(c_file, _di_pos(c_src))
-                # used if no statement before `c` is from `ci_file`
-                _di_sourcefile(ci_src) === top_file && push!(top_spanset, _di_pos(ci_src))
-            elseif ci_file === top_file
-                push!(top_spanset, _di_pos(c_src))
-            end
-            e_src === c_src || collect1(_di_sourcefile(e_src), _di_pos(e_src))
-            _collect_locs!(c, codeinfos, top_file, top_spanset, files, spansets)
+            srcs = _di_sourcerefs(c, surrounding, st, ci_file)
+            in_file = _di_file(srcs[1]) === ci_file
+            in_file && (span = _di_span(srcs[1]))
+            edge_i, pc = _add_di_edge!(edges, srcs, in_file ? 2 : 1)
+            push!(locs, DILoc(span, edge_i, pc))
+            _collect_locs!(c, codeinfos, file, span, edges)
         end
     elseif !is_leaf(st)
         # Non-toplevel codeinfo can contain nested codeinfo (opaque closures)
         for c in children(st)
-            _collect_locs!(c, codeinfos, top_file, top_spanset, files, spansets)
+            _collect_locs!(c, codeinfos, file, span, edges)
         end
     end
     nothing
-end
-
-function add_ci_debuginfo!(st::SyntaxTree,
-                           top_file::Union{SourceCode, Symbol},
-                           top_sbt::Union{String, Nothing},
-                           top_spans::Vector{Tuple{Int32, Int32}},
-                           edge_files::Vector{Union{Symbol, SourceCode}},
-                           edge_spans::Vector{Vector{Tuple{Int32, Int32}}},
-                           edges::Core.SimpleVector)
-    @jl_assert head(st) === :code_info && head(st[2]) === :block st
-    top_loc(pos) = top_file isa SourceCode ? # precise provenance
-        Int32(searchsortedfirst(top_spans, pos)) : pos[1]
-    locs = let a = sizehint!(Vector{Int32}(), 3*numchildren(st[2]))
-        ci_src = unexpanded_sourceref(st)
-        local out_1 = _di_sourcefile(ci_src) === top_file ?
-            top_loc(_di_pos(ci_src)) : Int32(0)
-        for c in children(st[2])
-            # Need (top_spans_i, edge_i, edge_spans[edge_i]_i)
-            out_2, out_3 = Int32(0), Int32(0)
-            usrc, esrc = _di_sourcerefs(c, st, top_file)
-            ufile = _di_sourcefile(usrc)
-            upos = _di_pos(usrc)
-            foreign_linenode = false
-            # false due to trim_provenance (`@eval`, generated-func desugaring)
-            # @jl_assert typeof(top_file) === typeof(ufile) c st
-            if ufile === top_file
-                out_1 = top_loc(upos)
-            end
-            if ufile !== top_file
-                # this loc must be from Expr translation or interpolation, so
-                # assume this is more useful than the expanded provenance (which
-                # is almost(?) certainly the same as the unexpanded provenance),
-                # and use out_1 from the previous iteration
-                out_2 = edge_i = findfirst(==(ufile), edge_files)
-                @jl_assert out_2 !== nothing (st, "macro loc not collected?")
-                out_3 = Int32(searchsortedfirst(edge_spans[edge_i], upos))
-            elseif esrc !== usrc
-                out_2 = edge_i = findfirst(==(_di_sourcefile(esrc)), edge_files)
-                @jl_assert out_2 !== nothing (st, "macro loc not collected?")
-                out_3 = Int32(searchsortedfirst(edge_spans[edge_i], _di_pos(esrc)))
-            end
-            push!(a, out_1)
-            push!(a, out_2)
-            push!(a, out_3)
-        end
-        a
-    end
-    top_filename = top_file isa SourceCode ? top_file.filename : top_file
-    setmeta!(st, :debuginfo, Core.DebugInfo(
-        # We don't trim edges (this svec is likely to not need it, and small in
-        # the first place.)  We'd also need to re-calculate indices if we did.
-        top_filename, top_sbt, Core.svec(edges...), compress_codelocs(locs)))
 end
 
 function compress_codelocs(locs::Vector{Int32})
@@ -532,42 +552,61 @@ function compress_codelocs(locs::Vector{Int32})
     @ccall(jl_compress_codelocs((-1)::Int32, locs::Any, div(l, 3)::Csize_t)::String)
 end
 
-function mk_edge_debuginfo(file::Union{SourceCode, Symbol}, spans)
-    if file isa SourceCode
-        locs = compress_codelocs(
-            Int32[x for j in eachindex(spans) for x in (j, 0, 0)])
-        Core.DebugInfo(
-            file.filename,
-            compress_sbt(SourceByteTable(file, spans)), Core.svec(), locs)
-    else
-        locs = compress_codelocs(Int32[x for s in spans for x in (s[1], 0, 0)])
-        Core.DebugInfo(file, nothing, Core.svec(), locs)
+# `spans` must be the sorted spans of `linetable`, unless that is `nothing`
+function mk_debuginfo(file::Union{Symbol,SourceCode}, linetable, spans,
+                      edges::Core.SimpleVector, locs::Vector{DILoc})
+    codelocs = sizehint!(Int32[], 3*length(locs))
+    for l in locs
+        push!(codelocs, file isa SourceCode ?
+            Int32(searchsortedfirst(spans, l.span)) : l.span[1])
+        push!(codelocs, l.edge)
+        push!(codelocs, l.pc)
     end
+    Core.DebugInfo(file isa SourceCode ? file.filename : file,
+                   linetable, edges, compress_codelocs(codelocs))
+end
+
+# Returns the linetable and the sorted spans in it
+function mk_linetable(file::Union{Symbol,SourceCode}, spanset::Set{DISpan})
+    spans = sort!(collect(spanset))
+    linetable = file isa SourceCode ?
+        compress_sbt(SourceByteTable(file, spans)) : nothing
+    linetable, spans
+end
+
+function mk_edge_debuginfos(edges::Vector{DIEdge})
+    out = Core.DebugInfo[]
+    for e in edges
+        linetable, spans = mk_linetable(e.file, Set{DISpan}(l.span for l in e.locs))
+        push!(out, mk_debuginfo(
+            e.file, linetable, spans, mk_edge_debuginfos(e.edges), e.locs))
+    end
+    Core.svec(out...)
 end
 
 # Populate `.debuginfo` on all :code_info in `st`
 function add_debuginfo!(st::SyntaxTree)
     @jl_assert head(st) === :code_info st
-    codeinfos, top_file, top_spanset, e_files, e_spansets = collect_locs(st)
+    codeinfos = Tuple{SyntaxTree,Union{Symbol,SourceCode},Vector{DILoc}}[]
+    edges = DIEdge[]
+    src = _di_sourcerefs(st)[1]
+    file = _di_file(src)
+    _collect_locs!(st, codeinfos, file, _di_span(src), edges)
     if !_has_byte_precise_debuginfo # lowered code isn't executable
-        for (ci, _) in codeinfos
+        for (ci, _, _) in codeinfos
             setmeta!(ci, :debuginfo, Core.NullDebugInfo)
         end
         return
     end
-    e_spans = Vector{Tuple{Int32, Int32}}[]
-    e_debuginfos = Core.DebugInfo[]
-    for (file, spanset) in zip(e_files, e_spansets)
-        spans = sort!(collect(spanset))
-        push!(e_spans, spans)
-        push!(e_debuginfos, mk_edge_debuginfo(file, spans))
-    end
-    top_spans = sort!(collect(top_spanset))
-    di1 = mk_edge_debuginfo(top_file, top_spans)
-    for (ci, ci_file) in codeinfos
-        add_ci_debuginfo!(
-            ci, ci_file, ci_file === top_file ? di1.linetable : nothing,
-            top_spans, e_files, e_spans, Core.svec(e_debuginfos...))
+    linetable, spans = mk_linetable(
+        file, Set{DISpan}(
+            l.span for (_, f, locs) in codeinfos if f === file for l in locs))
+    # We don't trim edges per CodeInfo (this svec is likely to not need it, and
+    # small in the first place.)  We'd also need to re-calculate indices if we did.
+    di_edges = mk_edge_debuginfos(edges)
+    for (ci, f, locs) in codeinfos
+        setmeta!(ci, :debuginfo, mk_debuginfo(
+            f, f === file ? linetable : nothing, spans, di_edges, locs))
     end
 end
 
