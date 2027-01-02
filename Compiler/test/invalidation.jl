@@ -484,6 +484,22 @@ let mi = Base.method_instance(co_caller, (COBox,))
     @test ci.max_world == typemax(UInt)
 end
 
+# the same for a function whose methods all have concrete signatures
+function co_callee_sigs end
+typeof(co_callee_sigs).name.concrete_only = true
+co_callee_sigs(::Int) = 1
+co_callee_sigs(::String) = "a"
+co_caller_sigs(b::COBox) = co_callee_sigs(b.x)
+@test Base.return_types((COBox,); interp=InvalidationTester()) do b
+    co_caller_sigs(b)
+end |> only === Any
+co_callee_sigs(::Bool) = :a
+let mi = Base.method_instance(co_caller_sigs, (COBox,))
+    ci = mi.cache
+    @test ci.owner === InvalidationTesterToken()
+    @test ci.max_world == typemax(UInt)
+end
+
 # Unit tests for `Compiler.ReinferUtils`
 # --------------------------------------------------------
 

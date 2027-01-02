@@ -6980,6 +6980,19 @@ f_concrete_only(x) = 1
 g_concrete_only(x) = f_concrete_only(x)
 @test only(Base.return_types(g_concrete_only, Tuple{Int})) === Int
 @test only(Base.return_types(g_concrete_only, Tuple{Integer})) === Any
+# also if the signatures of all matching methods are concrete, or no method matches
+function f_concrete_only_sigs end
+typeof(f_concrete_only_sigs).name.concrete_only = true
+f_concrete_only_sigs(::Int) = 1
+f_concrete_only_sigs(::String) = "a"
+g_concrete_only_sigs(xs...) = f_concrete_only_sigs(xs...)
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Int})) === Int
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Union{Int,String}})) === Union{Int,String}
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Any})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Union{Int,AbstractString}})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Vararg{Int}})) === Any
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{Float64})) === Union{}
+@test only(Base.return_types(g_concrete_only_sigs, Tuple{AbstractFloat})) === Any
 
 # Test that a module-wise `@max_methods` works as expected
 module Test43370
