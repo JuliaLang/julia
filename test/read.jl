@@ -805,6 +805,76 @@ end
     Sys.iswindows() || @test_throws "invalid stdio type" open(Base.INVALID_OS_HANDLE)
 end
 
+# A read above `SZ_UNBUFFERED_IO` puts the data directly into the array of its caller.
+@testset "a failed read leaves the data in the stream" for nb in Base.SZ_UNBUFFERED_IO .+ (0, 1),
+        marked in (false, true)
+    read_nb(s) = read(s, nb)
+    read_nb!(s) = read!(s, Vector{UInt8}(undef, nb))
+    # Start `f(p)` when some data have arrived, and return its task when there are more.
+    function start(f, p)
+        Base.link_pipe!(p, reader_supports_async=true, writer_supports_async=true)
+        write(p, "ab")
+        @test read(p, UInt8) == UInt8('a')
+        marked && mark(p)
+        t = @async f(p)
+        while isempty(p.out.cond) && !istaskdone(t)
+            yield()
+        end
+        write(p, "cd")
+        while bytesavailable(p) < 3 && !istaskdone(t)
+            yield()
+        end
+        return t
+    end
+    function check_data(p)
+        write(p, "ef")
+        closewrite(p)
+        if marked
+            @test read(p, 2) == b"bc"
+            reset(p)
+        end
+        @test read(p) == b"bcdef"
+        close(p)
+    end
+
+    @testset "cancellation" for f in (read_nb, read_nb!)
+        p = Pipe()
+        src = Base.CancellationTokenSource()
+        token = Base.CancellationToken(src)
+        t = start(p -> Base.ScopedValues.with(() -> f(p), Base.CANCEL_TOKEN => token), p)
+        Base.cancel!(src)
+        @test_throws TaskFailedException wait(t)
+        @test t.result isa Base.CancellationRequest
+        check_data(p)
+    end
+
+    @testset "exception from another task" for f in (read_nb, read_nb!)
+        p = Pipe()
+        t = start(f, p)
+        for again in (true, false)
+            schedule(t, InterruptException(); error=true)
+            @test_throws TaskFailedException wait(t)
+            @test t.result isa InterruptException
+            again || break
+            t = @async f(p)
+            while isempty(p.out.cond) && !istaskdone(t)
+                yield()
+            end
+        end
+        check_data(p)
+    end
+
+    @testset "end of the data" begin
+        p = Pipe()
+        t = start(read_nb!, p)
+        closewrite(p)
+        @test_throws TaskFailedException wait(t)
+        @test t.result isa EOFError
+        @test read(p) == b"bcd"
+        close(p)
+    end
+end
+
 @testset "stream status strings" begin
     p = Pipe()
     @test occursin(" init,", sprint(show, p.out))
