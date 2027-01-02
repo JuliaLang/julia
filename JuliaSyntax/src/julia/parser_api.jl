@@ -24,6 +24,10 @@ function Base.showerror(io::IO, err::ParseError)
         level_info = " some warnings detected:"
     else
         level_info = ""
+        # Include the notes which belong to this error
+        while i < lastindex(err.diagnostics) && is_note(err.diagnostics[i+1])
+            i += 1
+        end
     end
     println(io, "ParseError:", level_info)
     show_diagnostics(io, err.diagnostics[1:i], err.source)
