@@ -340,10 +340,13 @@ vst1(vcx::Validation1Context, st::SyntaxTree)::ValidationResult = @stm st begin
     [:the_exception] -> pass()
     # (throw_undef_if_not var_name cond)
     [:throw_undef_if_not [:identifier] cond] -> vst1(vcx, cond)
-    [:opaque_closure argt lb ub bool [:function [:tuple _...] body]] ->
+    ([:opaque_closure argt lb ub bool [:function sig _]],
+     when=!is_eventually_call(sig)) ->
         allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_function(vcx, st[end])
-    [:opaque_closure argt lb ub bool lam] ->
-        allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_lam(vcx, lam)
+    [:opaque_closure argt lb ub bool [:-> _ _]] ->
+        allv(vst1, vcx, [argt, lb, ub, bool]) & vst1_lam(vcx, st[end])
+    [:opaque_closure _ _ _ _ lam] ->
+        @fail(lam, "expected `->` expression or anonymous `function`")
     # huge mess: pre-lowered OC
     [:new_opaque_closure argt lb ub bool
      [:opaque_closure_method _ [:value] [:value] [:value] [:value]] idk...] ->

@@ -660,6 +660,24 @@ Base.Experimental.@opaque (x; y=1)->2x
 #                         └──────┘
 
 ########################################
+# Error: Opaque closure with default args in a `function` with `where`
+Base.Experimental.@opaque function (x::T=1) where {T}; 2x; end
+#---------------------
+syntax: opaque closure cannot have optional or keyword arguments
+@ :1
+Base.Experimental.@opaque function (x::T=1) where {T}; 2x; end
+#                                   └────┘
+
+########################################
+# Error: Opaque closure from a named function
+Base.Experimental.@opaque function f(x); 2x; end
+#---------------------
+syntax: expected `->` expression or anonymous `function`
+@ :1
+Base.Experimental.@opaque function f(x); 2x; end
+#                         └────────────────────┘
+
+########################################
 # Mutually recursive closures
 let
     function recursive_a()

@@ -273,9 +273,33 @@ let
 end
 """) == 6
 
+# Opaque closure from an anonymous `function` (the signature `(xs...)` is parsed
+# as a bare `...` without a `tuple`)
+@test JuliaLowering.include_string(test_mod, """
+let y = 1
+    oc = Base.Experimental.@opaque function (x)
+        return 2x + y
+    end
+    oc(3)
+end
+""") == 7
+@test JuliaLowering.include_string(test_mod, """
+let
+    oc = Base.Experimental.@opaque function (xs...)
+        return xs
+    end
+    oc(3,4,5)
+end
+""") == (3,4,5)
+
 # `where` makes the argument type a UnionAll, rejected at runtime as in flisp
 @test_throws "must be a tuple type" JuliaLowering.include_string(test_mod, """
 Base.Experimental.@opaque ((x::T,y::T) where {T}) -> 123
+""")
+@test_throws "must be a tuple type" JuliaLowering.include_string(test_mod, """
+Base.Experimental.@opaque function (x::T,y::T) where {T}
+    123
+end
 """)
 @test_throws LoweringError JuliaLowering.include_string(test_mod, """
 Base.Experimental.@opaque Tuple{Int}->_ ((x,) where {T}) -> 123
