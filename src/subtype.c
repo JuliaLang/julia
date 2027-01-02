@@ -266,6 +266,11 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     // variable, although a single value could be right for all values of that.
     int8_t other_choices;
     int8_t merge_choices;     // should the checks in this intersection merge the bounds for all choices? See `intersect_outermost`
+    unsigned nchoices; // how often a union was intersected, or Varargs were taken as empty
+    // Two Varargs in a parameter have elements in common, but were not taken as empty
+    int8_t nonempty_varargs;
+    // Take them as empty if `<:` doesn't find that their elements can be equal
+    int8_t empty_varargs;
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -4360,6 +4365,8 @@ static void init_stenv(jl_stenv_t *e, jl_value_t *x, jl_value_t *y, jl_value_t *
     e->Loffset = 0;
     e->vararg_elements = 0;
     e->optional_element = 0;
+    e->nchoices = 0;
+    e->nonempty_varargs = e->empty_varargs = 0;
     e->Lunions.depth = 0;      e->Runions.depth = 0;
     e->Lunions.more = 0;       e->Runions.more = 0;
     e->Lunions.used = 0;       e->Runions.used = 0;
@@ -5187,6 +5194,7 @@ static jl_value_t *intersect_aside(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, 
 
 static jl_value_t *intersect_union(jl_value_t *x, jl_uniontype_t *u, jl_stenv_t *e, int8_t R, jl_param_pos_t param) JL_CANSAFEPOINT
 {
+    e->nchoices++;
     int no_free = !jl_has_free_typevars(x) && !jl_has_free_typevars((jl_value_t*)u);
     if (param == PARAM_INVARIANT || no_free) {
         jl_value_t *a=NULL, *b=NULL;
@@ -6601,6 +6609,19 @@ static jl_value_t *intersect_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_
                 if (!narrowed)
                     vb.ub = vb.var->ub;
             }
+            if (vb.max_offset > 0 && vb.lb == vb.ub && jl_is_typevar(vb.lb) &&
+                u->var->lb == jl_bottom_type && u->var->ub == (jl_value_t*)jl_any_type) {
+                // The second intersection takes the variable as the length without the first `max_offset`
+                // elements. But if the first one equated it with a variable that has a value, this is the
+                // whole length, so start without it. (With other bounds, `intersect` can't use an offset.)
+                jl_varbinding_t *eq = lookup(e, (jl_tvar_t*)vb.lb);
+                while (eq != NULL && eq->lb == eq->ub && jl_is_typevar(eq->lb))
+                    eq = lookup(e, (jl_tvar_t*)eq->lb);
+                if (eq != NULL && jl_is_long(eq->lb)) {
+                    vb.lb = u->var->lb;
+                    vb.ub = u->var->ub;
+                }
+            }
             restore_env(e, &se, vb.constraintkind == 1 ? 1 : 0);
             vb.occurs = vb.occurs_cov = vb.occurs_inv = vb.cov_diag = 0;
             res = intersect_unionall_(t, u, e, R, param, &vb);
@@ -6652,19 +6673,85 @@ static int intersect_vararg_length(jl_value_t *v, ssize_t n, jl_stenv_t *e, int8
     return 1;
 }
 
+// Set the length `N` of a Vararg to `n`. Return 0 if `N` already has another value.
+static int set_vararg_length(jl_varbinding_t *N, ssize_t n, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    assert(e->Loffset == 0);
+    // Leave a length open if its bound is another variable: a variable below the length would get the
+    // value as its own bound. The result is wider then.
+    if (!jl_has_free_typevars(N->ub) &&
+        set_var_to_const(N, jl_box_long(n), e, 0, PARAM_INVARIANT) != jl_bottom_type)
+        return 1;
+    // `N` can also be equal to another variable, or have one as a bound, as in `N<:S`
+    while (N != NULL && N->lb == N->ub && jl_is_typevar(N->lb))
+        N = lookup(e, (jl_tvar_t*)N->lb);
+    return N == NULL || !jl_is_long(N->lb) || jl_unbox_long(N->lb) == n;
+}
+
+static int equal_in_env_existential(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int eq = subtype_in_env_existential(x, y, e);
+    if (eq) {
+        restore_env(e, &se, 1);
+        flip_offset(e);
+        eq = subtype_in_env_existential(y, x, e);
+        flip_offset(e);
+    }
+    restore_env(e, &se, 1);
+    free_env(&se);
+    return eq;
+}
+
 static jl_value_t *intersect_varargs(jl_vararg_t *vmx, jl_vararg_t *vmy, ssize_t offset, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
 {
     // Vararg: covariant in first parameter, invariant in second
     jl_value_t *xp1=jl_unwrap_vararg(vmx), *xp2=jl_unwrap_vararg_num(vmx),
                 *yp1=jl_unwrap_vararg(vmy), *yp2=jl_unwrap_vararg_num(vmy);
+    unsigned nchoices = e->nchoices;
+    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param);
     // in Vararg{T1} <: Vararg{T2}, need to check subtype twice to
     // simulate the possibility of multiple arguments, which is needed
-    // to implement the diagonal rule correctly.
-    if (intersect(xp1, yp1, e, param == PARAM_NONE ? PARAM_COVARIANT : param) == jl_bottom_type)
-        return jl_bottom_type;
-    jl_value_t *i2=NULL, *ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+    // to implement the diagonal rule correctly. This includes the Varargs
+    // in T1 and T2, so doing it again for them would only take exponential time,
+    // unless there was a choice: two arguments of the same inner Vararg can be of
+    // different members of a union, and each of the two calls only takes one. If
+    // Varargs were taken as empty, their lengths are known the second time.
+    if (ii != jl_bottom_type && (e->vararg_elements == 1 || e->nchoices != nchoices)) {
+        int i = 0;
+        int8_t *occurs = (int8_t*)alloca(2 * current_env_length(e));
+        for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+            occurs[i++] = v->occurs;
+            occurs[i++] = v->occurs_inv;
+        }
+        ii = intersect(xp1, yp1, e, PARAM_COVARIANT);
+        // Without a choice, the lengths in T1 and T2 are the same ones as before. If they were
+        // counted twice, `intersect_unionall` would repeat the intersection for each of them.
+        i = 0;
+        for (jl_varbinding_t *v = e->vars; v != NULL && e->nchoices == nchoices; v = v->prev, i += 2) {
+            if (v->intvalued) {
+                v->occurs = occurs[i];
+                v->occurs_inv = occurs[i + 1];
+            }
+        }
+    }
     if (ii == jl_bottom_type)
         return jl_bottom_type;
+    // In an invariant parameter, both tuples have to be the same type. If the element types can't be
+    // equal, the Varargs have to be empty. As in `subtype`, `Tuple{Vararg{T}}` is not taken as the
+    // type `Tuple{}` there, so a Vararg without a length is not empty.
+    if (param == PARAM_INVARIANT && xp2 && yp2) {
+        e->nonempty_varargs = 1;
+        if (e->empty_varargs) {
+            JL_GC_PUSH1(&ii);
+            if (!equal_in_env_existential(xp1, yp1, e))
+                ii = jl_bottom_type;
+            JL_GC_POP();
+            if (ii == jl_bottom_type)
+                return jl_bottom_type;
+        }
+    }
     if (!xp2 && !yp2) {
         if (obviously_egal(xp1, ii))
             ii = (jl_value_t*)vmx;
@@ -6860,18 +6947,12 @@ static jl_value_t *intersect_tuple(jl_datatype_t *xd, jl_datatype_t *yd, jl_sten
                 assert(ylen == NULL || jl_is_typevar(ylen));
                 if (ylen) yb = lookup(e, (jl_tvar_t*)ylen);
                 int len = i > j ? i : j;
-                if ((xb && jl_is_long(xb->lb) && llx-1+jl_unbox_long(xb->lb) != len) ||
-                    (yb && jl_is_long(yb->lb) && lly-1+jl_unbox_long(yb->lb) != len)) {
+                if ((xb && !set_vararg_length(xb, len-llx+1, e)) ||
+                    (yb && !set_vararg_length(yb, len-lly+1, e))) {
                     res = jl_bottom_type;
                 }
                 else {
-                    assert(e->Loffset == 0);
-                    // Leave a length open if its bound is another variable: a variable below the
-                    // length would get the value as its own bound. The result is wider then.
-                    if (xb && !jl_has_free_typevars(xb->ub))
-                        set_var_to_const(xb, jl_box_long(len-llx+1), e, 0, PARAM_INVARIANT);
-                    if (yb && !jl_has_free_typevars(yb->ub))
-                        set_var_to_const(yb, jl_box_long(len-lly+1), e, 1, PARAM_INVARIANT);
+                    e->nchoices++;
                     np = len;
                     p = NULL;
                 }
@@ -6949,7 +7030,7 @@ static jl_value_t *intersect_sub_datatype(jl_datatype_t *xd, jl_datatype_t *yd, 
     return (jl_value_t*)xd;
 }
 
-static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+static jl_value_t *intersect_invariant_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     if (e->Loffset == 0 && !jl_has_free_typevars(x) && !jl_has_free_typevars(y)) {
         return (jl_subtype(x,y) && jl_subtype(y,x)) ? y : NULL;
@@ -6970,20 +7051,9 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         flip_vars(e); flip_offset(e);
         return jl_bottom_type;
     }
-    jl_savedenv_t se;
     JL_GC_PUSH1(&ii);
-    save_env(e, &se, 1);
-    if (!subtype_in_env_existential(x, y, e))
+    if (!equal_in_env_existential(x, y, e))
         ii = NULL;
-    else {
-        restore_env(e, &se, 1);
-        flip_offset(e);
-        if (!subtype_in_env_existential(y, x, e))
-            ii = NULL;
-        flip_offset(e);
-    }
-    restore_env(e, &se, 1);
-    free_env(&se);
     if (ii != NULL && e->Loffset == 0 && !e->in_bound && !jl_has_free_typevars(ii)) {
         // `x` and `y` can be equal, so if one of them has no free variables, the intersection can
         // only be that type. Keep an `ii` with free variables: this could be the only invariant
@@ -6996,6 +7066,28 @@ static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t 
             ii = y;
     }
     JL_GC_POP();
+    return ii;
+}
+
+// Return NULL if `x` and `y` can't be equal
+static jl_value_t *intersect_invariant(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
+{
+    if (e->empty_varargs || !jl_is_tuple_type(jl_unwrap_unionall(x)) || !jl_is_tuple_type(jl_unwrap_unionall(y)))
+        return intersect_invariant_(x, y, e);
+    int8_t nonempty = e->nonempty_varargs;
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    e->nonempty_varargs = 0;
+    jl_value_t *ii = intersect_invariant_(x, y, e);
+    if (ii == NULL && e->nonempty_varargs) {
+        // Only do this now, since `<:` can also miss that the elements of Varargs can be equal
+        restore_env(e, &se, 1);
+        e->empty_varargs = 1;
+        ii = intersect_invariant_(x, y, e);
+        e->empty_varargs = 0;
+    }
+    e->nonempty_varargs |= nonempty;
+    free_env(&se);
     return ii;
 }
 
