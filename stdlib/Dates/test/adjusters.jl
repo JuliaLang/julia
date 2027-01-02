@@ -230,6 +230,21 @@ end
     @test Dates.DateTime(x->Dates.second(x)==30, 2014, 5, 21, 12, 30) == Dates.DateTime(2014, 5, 21, 12, 30, 30)
     @test Dates.DateTime(x->Dates.millisecond(x)==500, 2014, 5, 21, 12, 30, 30) == Dates.DateTime(2014, 5, 21, 12, 30, 30, 500)
 end
+# The predicate should only receive dates at or after the requested start.
+@testset "DateTime adjuster start" begin
+    for args in ((2024, 2, 29), (2024, 2, 29, 12), (2024, 2, 29, 12, 30),
+                 (2024, 2, 29, 12, 30, 45))
+        start = DateTime(args...)
+        seen = DateTime[]
+        predicate = dt -> (push!(seen, dt); true)
+        @test DateTime(predicate, args...; limit=1) == start
+        @test !isempty(seen)
+        @test all(dt -> dt == start, seen)
+        target = start + Hour(2)
+        guarded = dt -> dt < start ? error("Unexpected date: $dt") : dt >= target
+        @test DateTime(guarded, args...; step=Hour(1), limit=3) == target
+    end
+end
 @testset "tonext, toprev, tofirst, tolast" begin
     dt = Dates.Date(2014, 5, 21)
     @test Dates.tonext(dt, Dates.Wed) == Dates.Date(2014, 5, 28)
