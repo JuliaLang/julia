@@ -139,10 +139,10 @@ end
 
 function tryparsenext(::DatePart{'p'}, str, i, len)
     i+1 > len && return nothing
-    c, ii = iterate(str, i)::Tuple{Char, Int}
+    c, ii = iterate(str, i)::Tuple{AbstractChar, Int}
     ap = lowercase(c)
     (ap == 'a' || ap == 'p') || return nothing
-    c, ii = iterate(str, ii)::Tuple{Char, Int}
+    c, ii = iterate(str, ii)::Tuple{AbstractChar, Int}
     lowercase(c) == 'm' || return nothing
     return ap == 'a' ? AM : PM, ii
 end
@@ -166,7 +166,7 @@ end
     frac = Int64(0)
     max_digits = max_width(d)
     @inbounds while i <= len && (max_digits == 0 || ndigits < max_digits)
-        c, ii = iterate(str, i)::Tuple{Char, Int}
+        c, ii = iterate(str, i)::Tuple{AbstractChar, Int}
         '0' <= c <= '9' || break
         digit = Int64(c - '0')
         ndigits += 1

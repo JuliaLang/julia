@@ -183,7 +183,7 @@ end
 
 @inline function tryparsenext_sign(str::AbstractString, i::Int, len::Int)
     i > len && return nothing
-    c, ii = iterate(str, i)::Tuple{Char, Int}
+    c, ii = iterate(str, i)::Tuple{AbstractChar, Int}
     if c == '+'
         return 1, ii
     elseif c == '-'
@@ -199,7 +199,7 @@ end
     max_pos = max_width <= 0 ? len : min(i + max_width - 1, len)
     d::Int64 = 0
     @inbounds while i <= max_pos
-        c, ii = iterate(str, i)::Tuple{Char, Int}
+        c, ii = iterate(str, i)::Tuple{AbstractChar, Int}
         if '0' <= c <= '9'
             digit = Int64(c - '0')
             d > div(typemax(Int64) - digit, 10) && return nothing
@@ -220,7 +220,7 @@ end
     word_start, word_end = i, 0
     max_pos = maxchars <= 0 ? len : min(len, nextind(str, i, maxchars-1))
     @inbounds while i <= max_pos
-        c, ii = iterate(str, i)::Tuple{Char, Int}
+        c, ii = iterate(str, i)::Tuple{AbstractChar, Int}
         if isletter(c)
             word_end = i
         else
@@ -258,7 +258,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != '-' && break error
             i > end_pos && break done
 
@@ -268,7 +268,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != '-' && break error
             i > end_pos && break done
 
@@ -278,7 +278,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != 'T' && break error
             i > end_pos && break done
 
@@ -288,7 +288,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != ':' && break error
             i > end_pos && break done
 
@@ -298,7 +298,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != ':' && break error
             i > end_pos && break done
 
@@ -308,7 +308,7 @@ function Base.parse(::Type{DateTime}, s::AbstractString, ::typeof(ISODateTimeFor
                 i > end_pos && break done
             end
 
-            c, i = iterate(s, i)::Tuple{Char, Int}
+            c, i = iterate(s, i)::Tuple{AbstractChar, Int}
             c != '.' && break error
             i > end_pos && break done
 
