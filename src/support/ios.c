@@ -455,8 +455,16 @@ size_t ios_write(ios_t *s, const char *data, size_t n)
     size_t space;
     size_t wrote = 0;
 
-    if (s->state == bst_rd) {
-        ios_seek(s, ios_pos(s));
+    if (s->state == bst_rd && ios_seek(s, ios_pos(s)) != 0) {
+        // This stream cannot seek (e.g. a serial port, terminal or socket), so
+        // what is left in the buffer could not be read again. Keep it for the
+        // next read, and do not use the buffer for writing until then.
+        if (s->bpos < s->size) {
+            s->fpos = -1;
+            _os_write_all(s->fd, data, n, &wrote);
+            return wrote;
+        }
+        s->bpos = s->size = 0;
     }
     s->state = bst_wr;
     space = (size_t)(s->maxsize - s->bpos);
