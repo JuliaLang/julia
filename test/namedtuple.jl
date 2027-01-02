@@ -472,3 +472,19 @@ let NT = NamedTuple{<:Any, Union{}}
     @test fieldtype(NT, 100) == Union{}
     @test only(Base.return_types((Type{NT},)) do NT; fieldtype(NT, 100); end) >: Type{Union{}}
 end
+
+# field names of wide NamedTuples: same errors, in the same order, as for narrow ones
+@testset "wide NamedTuple names" begin
+    for n in (8, 33, 500)
+        names = ntuple(i -> Symbol(:wide_nt_, n, :_, i), n)
+        TT = NTuple{n, Int}
+        @test fieldnames(NamedTuple{names, TT}) === names
+        dup(i, j) = ntuple(k -> k == j ? names[i] : names[k], n)
+        @test_throws ErrorException("duplicate field name in NamedTuple: \"$(names[1])\" is not unique") NamedTuple{dup(1, n), TT}
+        @test_throws ErrorException("duplicate field name in NamedTuple: \"$(names[4])\" is not unique") NamedTuple{dup(4, 5), TT}
+        @test_throws TypeError NamedTuple{(names[1:end-1]..., 1), TT}
+        # the first bad name wins, whether it is a duplicate or not a Symbol
+        @test_throws TypeError NamedTuple{(dup(1, n)[1:2]..., 1, dup(1, n)[4:end]...), TT}
+        @test_throws ErrorException NamedTuple{(dup(1, 2)[1:end-1]..., 1), TT}
+    end
+end
