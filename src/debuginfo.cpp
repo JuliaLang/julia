@@ -613,6 +613,10 @@ static int lookup_pointer(
             frame->fromC = 1;
 
         frame->line = info.Line;
+        // For code without a location, LLVM emits line 0, but may keep the column of
+        // the code before it (see `RecordLineZero` in LLVM's DwarfDebug.cpp).
+        if (info.Line == 0)
+            info.Column = 0;
         if (fromC) {
             frame->pc = info.Column;
         }
