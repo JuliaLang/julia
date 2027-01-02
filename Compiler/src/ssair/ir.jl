@@ -964,13 +964,22 @@ function getindex(compact::IncrementalCompact, ssa::NewSSAValue)
     end
 end
 
+# The block of `compact.ir` that the instruction with this old number is in. The numbers of pending
+# nodes come after all others and are not in the CFG, so this takes the position of the node.
+function block_for_old_inst(compact::IncrementalCompact, id::Int)
+    (; ir, pending_nodes) = compact
+    nold = length(ir.stmts) + length(ir.new_nodes)
+    id > nold && (id = pending_nodes.info[id - nold].pos)
+    return block_for_inst(ir, id)
+end
+
 function block_for_inst(compact::IncrementalCompact, idx::SSAValue)
     id = idx.id
     if id < compact.result_idx # if ssa within result
         return searchsortedfirst(compact.cfg_transform.result_bbs, BasicBlock(StmtRange(id, id)),
             1, compact.active_result_bb, bb_ordering())-1
     else
-        return block_for_inst(compact.ir.cfg, id)
+        return block_for_old_inst(compact, id)
     end
 end
 
@@ -979,7 +988,7 @@ function block_for_inst(compact::IncrementalCompact, idx::OldSSAValue)
     if id < compact.idx # if ssa within result
         return block_for_inst(compact, compact.ssa_rename[id]::AnySSAValue)
     else
-        return block_for_inst(compact.ir.cfg, id)
+        return block_for_old_inst(compact, id)
     end
 end
 
@@ -990,6 +999,35 @@ function block_for_inst(compact::IncrementalCompact, idx::NewSSAValue)
     else
         return block_for_inst(compact, SSAValue(compact.new_new_nodes.info[-idx.id].pos))
     end
+end
+
+# Sort key for the order of the statements in a block. An `SSAValue` has to be in `compact.result`. A
+# block is compacted from start to end, so what is in `compact.result`, and the nodes attached to it,
+# come first (`false`), and what is still to be compacted later (`true`). In both groups a statement is
+# compared by its number, in `compact.result` or `compact.ir`, and a node that is still to be inserted by
+# its `insertion_point`: `2pos` if it goes before the statement at `pos`, `2pos + 1` if after. In the same
+# place, the nodes of `compact.ir` or `compact.new_new_nodes` come first, in `new_node_order` (`0` for a
+# `PhiNode`, otherwise `1`), then pending nodes (`2`), and then the statement (`3`).
+function order_in_block(compact::IncrementalCompact, x::AnySSAValue)
+    if isa(x, OldSSAValue) && already_inserted(compact, x)
+        x = compact.ssa_rename[x.id]::AnySSAValue
+    end
+    if isa(x, OldSSAValue)
+        idx = x.id - length(compact.ir.stmts)
+        idx > 0 || return (true, 2x.id, 3, 0)
+        new_nodes = compact.ir.new_nodes
+        if idx > length(new_nodes)
+            idx -= length(new_nodes)
+            return (true, insertion_point(compact.pending_nodes.info[idx]), 2, idx)
+        end
+        point, not_phi, idx = new_node_order(new_nodes.info[idx], new_nodes.stmts[idx][:stmt], idx)
+        return (true, point, Int(not_phi), idx)
+    elseif isa(x, NewSSAValue) && x.id < 0
+        new_nodes = compact.new_new_nodes
+        point, not_phi, idx = new_node_order(new_nodes.info[-x.id], new_nodes.stmts[-x.id][:stmt], -x.id)
+        return (false, point, Int(not_phi), idx)
+    end
+    return (false, 2x.id, 3, 0)
 end
 
 function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAValue, y::AnySSAValue)
@@ -1006,44 +1044,7 @@ function dominates_ssa(compact::IncrementalCompact, domtree::DomTree, x::AnySSAV
                 return false
             end
         end
-        xinfo = yinfo = nothing
-        if isa(x, OldSSAValue)
-            x′ = compact.ssa_rename[x.id]::SSAValue
-        elseif isa(x, NewSSAValue)
-            if x.id > 0
-                x′ = SSAValue(x.id)
-            else
-                xinfo = compact.new_new_nodes.info[-x.id]
-                x′ = SSAValue(xinfo.pos)
-            end
-        else
-            x′ = x
-        end
-        if isa(y, OldSSAValue)
-            y′ = compact.ssa_rename[y.id]::SSAValue
-        elseif isa(y, NewSSAValue)
-            if y.id > 0
-                y′ = SSAValue(y.id)
-            else
-                yinfo = compact.new_new_nodes.info[-y.id]
-                y′ = SSAValue(yinfo.pos)
-            end
-        else
-            y′ = y
-        end
-        if x′.id == y′.id
-            if xinfo !== nothing && yinfo !== nothing
-                # Both are `compact.new_new_nodes` entries (`NewSSAValue(-idx)`),
-                # which are placed in `new_node_order` by the next compaction.
-                return new_node_order(xinfo, compact[x][:stmt], -x.id) <
-                    new_node_order(yinfo, compact[y][:stmt], -y.id)
-            elseif xinfo !== nothing
-                return !xinfo.attach_after
-            elseif yinfo !== nothing
-                return yinfo.attach_after
-            end
-        end
-        return x′.id < y′.id
+        return order_in_block(compact, x) < order_in_block(compact, y)
     end
     return dominates(domtree, xb, yb)
 end
@@ -1850,8 +1851,10 @@ function process_node!(compact::IncrementalCompact, result_idx::Int, inst::Instr
             # Filter arguments that come from dead blocks
             values = Any[]
             for value in stmt.values
-                if isa(value, SSAValue)
-                    blk = block_for_inst(compact.ir, value.id)
+                # Only old numbers can be looked up. `do_rename_ssa` is false for a pending node. An
+                # `SSAValue` in it is a number in `compact.result`, so its block was not skipped.
+                if isa(value, OldSSAValue) || (do_rename_ssa && isa(value, SSAValue))
+                    blk = block_for_old_inst(compact, value.id)
                     if bb_rename_pred[blk] < 0
                         continue
                     end

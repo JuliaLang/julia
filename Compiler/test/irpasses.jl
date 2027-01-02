@@ -2863,6 +2863,25 @@ let src = code_typed1((Bool,)) do cond
     @test count(x -> isa(x, Core.PhiNode), src.code) == 1
 end
 
+# For the inner tuple of `p`, SROA inserts a φ-node into the loop, which comes after the block at
+# `done`. The `x` of the current iteration does not dominate it.
+Base.@constprop :none @inline function previous_field(n, i)
+    if false
+        @label done
+        return p[i][i]
+    end
+    p = nothing
+    k = 0
+    while true
+        x = 10k
+        k >= n && p !== nothing && @goto done
+        p = ((x,),)
+        k += 1
+    end
+end
+previous_field(n) = previous_field(n, 1)
+@test previous_field(1) == 0
+
 function inserted_phi_goto(x)
     r = Ref{Any}(x)
     if false

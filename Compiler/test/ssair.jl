@@ -1127,6 +1127,67 @@ let ir = Base.code_ircode((Int,Int); optimize_until="CC: INLINING") do a, b
     end
 end
 
+# Compaction drops the values of a `PhiCNode` that come from dead blocks, here from block 2. An inserted
+# `UpsilonNode` is in the block that it was inserted into.
+let ir = make_ircode(Any[
+        # block 1
+        GotoNode(4),
+        # block 2
+        nothing,
+        ReturnNode(1),
+        # block 3
+        EnterNode(8),
+        # block 4
+        UpsilonNode(1),
+        Expr(:leave, SSAValue(4)),
+        # block 5
+        ReturnNode(2),
+        # block 6
+        PhiCNode(Any[SSAValue(5)]),
+        ReturnNode(SSAValue(8)),
+    ])
+    values = ir[SSAValue(8)][:stmt].values
+    upsilon(i) = NewInstruction(UpsilonNode(i), Any)
+    push!(values, insert_node!(ir, SSAValue(6), upsilon(2)))
+    compact = Compiler.IncrementalCompact(ir, #=allow_cfg_transforms=#true)
+    push!(values, insert_node!(compact, SSAValue(3), upsilon(3)))
+    stored = []
+    for ((_, idx), stmt) in compact
+        if stmt === UpsilonNode(1)
+            # `idx` is 3, the old number of a statement in block 2
+            insert_node!(compact, SSAValue(8), NewInstruction(PhiCNode(Any[SSAValue(idx)]), Any))
+        elseif isa(stmt, PhiCNode)
+            push!(stored, [compact[value][:stmt].val for value in stmt.values])
+        end
+    end
+    @test stored == [[1], [1, 2]]
+end
+
+# The order of the statements in a block, while it is compacted
+let call(i) = Expr(:call, identity, i), inst(i) = NewInstruction(call(i), Any)
+    ir = make_ircode(Any[call(1), call(7), ReturnNode(nothing)])
+    node3, _, node5 = [insert_node!(ir, SSAValue(2), inst(i)) for i in 3:5]
+    compact = Compiler.IncrementalCompact(ir)
+    for (_, stmt) in compact
+        stmt == call(4) && break # now 1, 3 and 4 are %1, %2 and %3
+    end
+    old(i) = Compiler.OldSSAValue(i)
+    order = Any[
+        SSAValue(1),
+        insert_node!(compact, SSAValue(1), inst(2), #=attach_after=#true),
+        old(node3.id),
+        SSAValue(3),
+        old(node5.id),
+        insert_node!(compact, old(2), inst(6)),
+        old(2),
+        insert_node!(compact, old(2), inst(8), #=attach_after=#true),
+        old(3),
+    ]
+    domtree = Compiler.construct_domtree(ir)
+    @test [Compiler.dominates_ssa(compact, domtree, x, y) for x in order, y in order] ==
+        [i < j for i in 1:9, j in 1:9]
+end
+
 @testset "GotoIfNot folding" begin
     # After IRCode conversion, following the targets of a GotoIfNot should never lead to
     # statically unreachable code.
