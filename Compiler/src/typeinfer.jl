@@ -813,9 +813,20 @@ function adjust_effects(sv::InferenceState)
     return adjust_effects(ipo_effects, body_effects_override(sv))
 end
 
-function refine_exception_type(@nospecialize(exc_bestguess), ipo_effects::Effects)
-    ipo_effects.nothrow && return Bottom
-    return exc_bestguess
+# Remove the exceptions from `exct` that are impossible given `effects`.
+function refine_exception_type(@nospecialize(exct), effects::Effects)
+    effects.nothrow || return exct
+    # `:nothrow` does not cover errors that depend on the environment. One of them is the
+    # `ReadOnlyMemoryError` of a store (see `may_write_readonly_memory`). Keep it, or a `catch`
+    # block that gets it is compiled for other exceptions only, or removed. An `:effect_free`
+    # call stores only to memory that it has allocated itself, which is always writable.
+    is_effect_free(effects) && return Bottom
+    return has_readonlymemoryerror(ignorelimited(exct)) ? ReadOnlyMemoryError : Bottom
+end
+
+function has_readonlymemoryerror(@nospecialize(exct))
+    exct isa Union && return has_readonlymemoryerror(exct.a) || has_readonlymemoryerror(exct.b)
+    return exct === ReadOnlyMemoryError
 end
 
 const empty_edges = Core.svec()

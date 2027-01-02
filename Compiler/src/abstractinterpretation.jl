@@ -2604,7 +2604,10 @@ function abstract_invoke(interp::AbstractInterpreter, arginfo::ArgInfo, si::Stmt
                 exct_ci = Union{exct_ci, ErrorException}
             end
             update_valid_age!(sv, our_world, callee_valid_range)
-            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(decode_effects(method_or_ci.ipo_purity_bits), nothrow=(exct_ci===Bottom)),
+            # not called `effects`, because the closure below assigns that
+            ci_effects = decode_effects(method_or_ci.ipo_purity_bits)
+            nothrow = exct_ci === Bottom || (ci_effects.nothrow && exct_ci === ReadOnlyMemoryError)
+            return Future(CallMeta(method_or_ci.rettype, exct_ci, Effects(ci_effects; nothrow),
                 InvokeCICallInfo(method_or_ci)))
         else
             method = method_or_ci::Method
@@ -3081,6 +3084,10 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
             exct = Union{}
         else
             exct = builtin_exct(𝕃ᵢ, f, argtypes, rt)
+        end
+        if may_write_readonly_memory(f)
+            # also if the call is `:nothrow`, see `refine_exception_type`
+            exct = Union{exct, ReadOnlyMemoryError}
         end
         pushfirst!(argtypes, ft)
         refinements = nothing
@@ -5019,13 +5026,16 @@ function typeinf_local(interp::AbstractInterpreter, frame::InferenceState, nextr
                 @label injected_result
                 (; rt, exct, effects, changes, refinements, currsaw_latestworld) = result
             end
-            effects === nothing || merge_override_effects!(interp, effects, frame)
-            if !has_curr_ssaflag(frame, IR_FLAG_NOTHROW)
-                if exct !== Union{}
-                    update_exc_bestguess!(interp, exct, frame)
-                    # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
-                    # to be correct, but allow the exct to be an over-approximation.
-                end
+            if effects !== nothing
+                effects = merge_override_effects!(interp, effects, frame)
+                # TODO: assert that these conditions match. For now, we assume the `nothrow` flag
+                # to be correct, but allow the exct to be an over-approximation.
+                exct = refine_exception_type(exct, effects)
+            end
+            if exct !== Union{}
+                update_exc_bestguess!(interp, exct, frame)
+            end
+            if exct !== Union{} || !has_curr_ssaflag(frame, IR_FLAG_NOTHROW)
                 propagate_to_error_handler!(𝕃ᵢ, currstate, slot_aliases, currsaw_latestworld, frame)
             end
             if rt === Bottom

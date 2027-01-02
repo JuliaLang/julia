@@ -8117,7 +8117,8 @@ end
 
     # the inferred exception type must cover what is thrown at run time, and only widen
     # to `Any` when the call involves arbitrary code
-    U = Union{ConcurrencyViolationError, TypeError, ErrorException}
+    # (`ReadOnlyMemoryError` is tested below)
+    U = Union{ConcurrencyViolationError, TypeError, ErrorException, ReadOnlyMemoryError}
     for (f, E, maxexct) in Any[
             (p -> unsafe_load(p, :release), ConcurrencyViolationError, U),
             (p -> unsafe_load(p, Base.inferencebarrier(:release)::Symbol), ConcurrencyViolationError, Any),
@@ -8144,6 +8145,76 @@ end
     end
     @test Compiler.builtin_exct(Compiler.SimpleInferenceLattice.instance,
         Core.Intrinsics.atomic_pointermodify, Any[Ptr{Int}, typeof(+), Int, Symbol], Pair{Int,Int}) === Any
+end
+
+# A store to memory that is mapped read-only throws a `ReadOnlyMemoryError`. This does not taint
+# `:nothrow`, but it is part of the exception type, so that a `catch` block can handle it.
+readonly_store(p::Ptr{Int}, x::Int) = (unsafe_store!(p, x); nothing)
+function catch_readonly_store(p::Ptr{Int}, x::Int, domain_error::Bool)
+    v = nothing
+    try
+        domain_error && throw(DomainError(x))
+        v = x
+        readonly_store(p, x)
+    catch e
+        return (e, v)
+    end
+end
+function catch_readonly_store_cycle(p::Ptr{Int}, n::Int)
+    try
+        n > 0 && catch_readonly_store_cycle(p, n - 1)
+        n < 0 && throw(DomainError(n))
+    catch e
+        return e
+    end
+    n == 5 || return nothing
+    readonly_store(p, n)
+    return nothing
+end
+@testset "exception types of stores to read-only memory" begin
+    @test Base.infer_exception_type(setindex!, (Vector{Int}, Int, Int)) == Union{BoundsError, ReadOnlyMemoryError}
+    @test Base.infer_exception_type(setindex!, (Memory{Any}, Int, Int)) >: ReadOnlyMemoryError
+    @test Base.infer_exception_type(getindex, (Vector{Int}, Int)) == BoundsError
+    @test Base.infer_exception_type(readonly_store, (Ptr{Int}, Int)) == ReadOnlyMemoryError
+    @test Compiler.is_nothrow(Base.infer_effects(readonly_store, (Ptr{Int}, Int)))
+    for f in Any[
+            p -> unsafe_store!(p, 1, :monotonic),
+            p -> unsafe_swap!(p, 1, :monotonic),
+            p -> unsafe_replace!(p, 0, 1, :monotonic),
+            p -> unsafe_modify!(p, +, 1, :monotonic),
+            p -> unsafe_load(p, :monotonic)] # `cmpxchg16b` for 16 bytes on some CPUs
+        @test Base.infer_exception_type(f, (Ptr{Int},)) >: ReadOnlyMemoryError
+    end
+
+    # the type of the exception, and the variables that the `catch` block sees
+    @test Base.infer_return_type(catch_readonly_store, (Ptr{Int}, Int, Bool)) >:
+        Union{Tuple{DomainError, Nothing}, Tuple{ReadOnlyMemoryError, Int}}
+    @test Base.infer_return_type(catch_readonly_store_cycle, (Ptr{Int}, Int)) ==
+        Union{Nothing, DomainError, ReadOnlyMemoryError}
+    # the `catch` block is kept if nothing else can throw
+    @test Base.infer_return_type((Ptr{Int},)) do p
+        try
+            readonly_store(p, 1)
+        catch e
+            e
+        end
+    end == Union{Nothing, ReadOnlyMemoryError}
+
+    # `invoke` of a `CodeInstance` keeps `:nothrow` as well
+    precompile(readonly_store, (Ptr{Int}, Int))
+    readonly_store_ci = Base.method_instance(readonly_store, (Ptr{Int}, Int)).cache
+    invoke_readonly_store = @eval (p, x) -> invoke(readonly_store, $readonly_store_ci, p, x)
+    @test Base.infer_exception_type(invoke_readonly_store, (Ptr{Int}, Int)) == ReadOnlyMemoryError
+    @test Compiler.is_nothrow(Base.infer_effects(invoke_readonly_store, (Ptr{Int}, Int)))
+
+    # `throw` is not `:nothrow`, no matter which exception it is
+    throw_readonly(x) = x ? throw(ReadOnlyMemoryError()) : nothing
+    @test Base.infer_exception_type(throw_readonly, (Bool,)) == ReadOnlyMemoryError
+    @test !Compiler.is_nothrow(Base.infer_effects(throw_readonly, (Bool,)))
+
+    # newly allocated memory and mutable objects are always writable
+    @test Base.infer_exception_type((a, b) -> [a, b], (Int, Int)) == Union{}
+    @test Base.infer_exception_type(setindex!, (Base.RefValue{Int}, Int)) == Union{}
 end
 
 # semi-concrete interpretation accuracy

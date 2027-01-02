@@ -3576,6 +3576,17 @@ _iszero(@nospecialize x) = x === Intrinsics.xor_int(x, x)
 _isneg1(@nospecialize x) = _iszero(Intrinsics.not_int(x))
 _istypemin(@nospecialize x) = !_iszero(x) && Intrinsics.neg_int(x) === x
 
+# Whether the builtin `f` writes to the memory of an array or to a pointer. That memory can be
+# read-only, such as a file mapped with `Mmap`, and then the write throws a `ReadOnlyMemoryError`.
+# The builtins that are missing here, such as `memoryrefswap!`, have the exception type `Any`.
+function may_write_readonly_memory(@nospecialize(f))
+    return f === memoryrefset! || f === memoryrefunset! || f === unsafe_memoryrefstore! ||
+        f === Intrinsics.pointerset || f === Intrinsics.atomic_pointerset ||
+        f === Intrinsics.atomic_pointerswap || f === Intrinsics.atomic_pointerreplace ||
+        # an atomic load of 16 bytes can be a `cmpxchg16b`, which needs write access
+        f === Intrinsics.atomic_pointerref
+end
+
 function builtin_exct(𝕃::AbstractLattice, @nospecialize(f::Builtin), argtypes::Vector{Any}, @nospecialize(rt))
     if isa(f, IntrinsicFunction)
         return intrinsic_exct(𝕃, f, argtypes)
