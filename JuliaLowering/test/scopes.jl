@@ -411,6 +411,14 @@ end
         expr_eval(test_mod, enable_softscope(ex))
         @test test_mod.soft_assigned_explicit_global === 1
     end
+
+    @testset "comprehensions are hard scopes" begin
+        for ex in (:([(g = i; i) for i in 1:2]), :(Int[(g = i; i) for i in 1:2]))
+            m = Module()
+            expr_eval(m, enable_softscope(:(g = 0), ex))
+            @test @invokelatest(m.g) === 0
+        end
+    end
 end
 
 # Distinct from the stateful "existing global" check (probably to get around the

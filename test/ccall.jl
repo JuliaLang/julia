@@ -2605,3 +2605,11 @@ vararg_sret() = @ccall libccalltest.test_va_sret(1.5::Cdouble; 2::Cint)::LargeVa
         @test occursin(r"call void \(ptr, double, \.\.\.\)", ir)
     end
 end
+
+# arguments are evaluated left to right, whatever their types are
+let args = Any[(10, 20), 1]
+    @test ccall(:jl_get_nth_field, Any, (Any, Csize_t), popfirst!(args), popfirst!(args)) == 20
+end
+let x = (10, 20)
+    @test ccall(:jl_get_nth_field, Any, (Any, Csize_t), x, (x = (30, 40); 1)) == 20
+end

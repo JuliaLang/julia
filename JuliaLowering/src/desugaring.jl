@@ -996,7 +996,7 @@ function expand_comprehension_to_loops(ctx, ex)
     element_type = ex[1]
     gen = ex[2]
     @jl_assert head(gen) == :generator ex
-    body = gen[1]
+    body = @ast ctx gen[1] [:let [:block] gen[1]]
     check_no_return(body)
     # TODO: check_no_break_continue
     iterspecs = gen[2]
@@ -1895,7 +1895,7 @@ function expand_ccall(ctx, ex)
         end
         exarg = expand_forms_2(ctx, arg)
         if is_core_Any(raw_argt)
-            push!(unsafe_args, exarg)
+            push!(unsafe_args, emit_assign_tmp(sctx, exarg))
         else
             cconverted_arg = emit_assign_tmp(sctx,
                 @ast ctx argt [:call
@@ -2845,14 +2845,22 @@ function keywords_method_def_expr(ctx, src, mtable, sparams, argl, body, rett, o
                 # static parameters don't have values yet, so don't assert the
                 # declared kw type here if it contains any static params.  bad
                 # types will trigger a MethodError when calling body instead.
+                getkw_tmp = ssavar(ctx, decl)
+                check_kw = @ast ctx decl [:if
+                    [:call "isa"::core getkw_tmp decl[2]]
+                    (::nothing)
+                    [:call "throw"::core
+                        [:new "TypeError"::core
+                            "keyword argument"::symbol
+                            sym decl[2] getkw_tmp]]]
+                # the positional args may leave a static parameter without a value
+                for sp in mapindex(pos_sparams, 1)
+                    contains_identifier(decl[2], sp) || continue
+                    check_kw = @ast ctx decl [:if [:isdefined sp] check_kw (::nothing)]
+                end
                 get_kw = @ast ctx decl [:block
-                    getkw_tmp := get_kw
-                    [:if [:call "isa"::core getkw_tmp decl[2]]
-                        (::nothing)
-                        [:call "throw"::core
-                            [:new "TypeError"::core
-                                "keyword argument"::symbol
-                                sym decl[2] getkw_tmp]]]
+                    [:(=) getkw_tmp get_kw]
+                    check_kw
                     getkw_tmp]
             end
             push!(kw_assigns, @ast ctx decl [:(=) tmp [:block

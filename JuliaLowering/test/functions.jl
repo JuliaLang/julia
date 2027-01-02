@@ -1034,6 +1034,13 @@ end
     # dispatching to the body function.
     @test_throws MethodError values(test_mod.f_kw_type_errors(1; a="str", b=10))
 
+    # The positional parameters may leave `T` without a value
+    JuliaLowering.include_string(test_mod, """
+    f_kw_unbound_sparam(x::Union{T,Nothing}; k::T=1) where {T} = T
+    """)
+    @test test_mod.f_kw_unbound_sparam(nothing; k=2.5) === Float64
+    @test_throws TypeError test_mod.f_kw_unbound_sparam(1; k=2.5)
+
     # Return type annotation using default argument names
     # The return type must be evaluated in a scope where keyword args are bound.
     JuliaLowering.include_string(test_mod, """
