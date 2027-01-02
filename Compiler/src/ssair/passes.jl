@@ -649,8 +649,14 @@ function lift_comparison_leaves!(@specialize(tfunc),
     (lifted_val, nest) = perform_lifting!(compact,
         visited_philikes, cmp, nothing, Bool, lifted_leaves::LiftedLeaves, val, nothing)
 
+    # By default, the lifted `PhiNode`s leave out the edges with a value that `typeconstraint` rules out.
+    # If irinterp then removes all other edges, the type becomes `Union{}`, and a `Core.ifelse` with such
+    # an argument is taken for unreachable, even if it selects the other one. So keep these edges if the
+    # nest has a `Core.ifelse`. Their value doesn't matter: the compared value has the type
+    # `typeconstraint` here, so it doesn't come from such an edge.
+    has_ifelse = any(ssa::AnySSAValue -> !isa(compact[ssa][:stmt], PhiNode), visited_philikes)
     # The comparison itself can be one of the leaves, so keep it until all leaves are looked up
-    finish_phi_nest!(compact, nest)
+    finish_phi_nest!(compact, nest, has_ifelse ? false : SKIP_TOKEN)
 
     compact[idx] = (lifted_val::LiftedValue).val
 end
@@ -714,7 +720,7 @@ struct PhiNest{C<:WalkerCallback}
     walker_callback::C
 end
 
-function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest)
+function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest, @nospecialize(skipped_value=SKIP_TOKEN))
     (;visited_philikes, lifted_philikes, lifted_leaves, reverse_mapping, walker_callback) = nest
     nphilikes = length(lifted_philikes)
     # Fix up arguments
@@ -731,6 +737,7 @@ function finish_phi_nest!(compact::IncrementalCompact, nest::PhiNest)
                 isassigned(old_node.values, i) || continue
                 val = lifted_value(compact, old_node_ssa, old_node.values[i],
                                    lifted_philikes, lifted_leaves, reverse_mapping, walker_callback)
+                val === SKIP_TOKEN && (val = skipped_value)
                 val !== SKIP_TOKEN && push!(new_node.edges, old_node.edges[i])
                 if val === UNDEF_TOKEN
                     resize!(new_node.values, length(new_node.values)+1)
