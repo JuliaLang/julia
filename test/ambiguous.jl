@@ -1662,4 +1662,22 @@ let ambig = Ref{Int32}(0),
 end
 @test_throws MethodError BottomGuardReplace.f(String[], Union{})
 
+# A method on `Vector{Union{}}` interferes with one that matches it only if both typevars are
+# `Union{}`, whichever is defined first
+module BottomUnionInterference
+f(::AbstractVector{Union{T,S}}) where {T,S} = :general
+f(::Vector{Union{}}) = :specific
+g(::Vector{Union{}}) = :specific
+g(::AbstractVector{Union{T,S}}) where {T,S} = :general
+call(h, r) = h(r[])
+# only the second method relates its typevars
+k(::Dict{Union{},V}) where {V} = :fixed
+k(::Dict{T,S}) where {S<:Real,T<:S} = :related
+end
+@test BottomUnionInterference.k(Dict{Union{},Int}()) === :related
+let r = Ref{Vector}(Union{}[])
+    @test BottomUnionInterference.call(BottomUnionInterference.f, r) === :specific
+    @test BottomUnionInterference.call(BottomUnionInterference.g, r) === :specific
+end
+
 nothing
