@@ -214,11 +214,8 @@ function unescape_raw_string(io::IO, txtbuf::Vector{UInt8},
         for _ = 1:nbackslash
             write(io, u8"\\")
         end
+        # The next character is not a backslash: the loop copies it, or converts a \r
         i = j
-        if i < endind
-            write(io, txtbuf[i])
-            i += 1
-        end
     end
 end
 
