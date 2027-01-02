@@ -140,6 +140,38 @@ let file = tempname()
     rm(file)
 end
 
+# A command may stop reading its standard input early. Its exit status still counts, and an
+# error of the input source still fails: an `EPIPE` from another pipe, as in a tee, or one
+# that replaces the error of the pipe.
+struct InputSource <: IO
+    mode::Symbol
+end
+function Base.write(to::IO, s::InputSource)
+    if s.mode === :tee
+        side = Pipe()
+        Base.link_pipe!(side; reader_supports_async=true, writer_supports_async=true)
+        close(side.out)
+        try
+            write(side, "x")
+        finally
+            close(side)
+        end
+    end
+    try
+        return write(to, "x"^2^17; cancel=nothing)
+    catch
+        s.mode === :replace || rethrow()
+        throw(Base.IOError("source", Base.UV_EPIPE))
+    end
+end
+@test read(pipeline(truecmd; stdin=InputSource(:copy)), String) == ""
+@test_throws ProcessFailedException read(pipeline(falsecmd; stdin=InputSource(:copy)), String)
+for mode in (:tee, :replace)
+    @test_throws TaskFailedException Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        read(pipeline(truecmd; stdin=InputSource(mode)), String)
+    end
+end
+
 # Stream Redirection
 if !Sys.iswindows() # WINNT reports operation not supported on socket (ENOTSUP) for this test
     local r = Channel(1)
