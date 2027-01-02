@@ -1705,6 +1705,21 @@ end
     return res
 end |> Compiler.is_terminates
 
+# `:nortcall` as an individual setting (issue #64893)
+rtcall64893(x) = Base.inferencebarrier(Core.Compiler.return_type)(identity, Tuple{typeof(x)})
+Base.@assume_effects :nortcall rtcall64893_method(x) = rtcall64893(x)
+Base.@assume_effects :foldable !:nortcall rtcall64893_negated(x) = rtcall64893(x)
+@test !Compiler.is_nortcall(Base.infer_effects(rtcall64893, (Int,)))
+@test Compiler.is_nortcall(Base.infer_effects(rtcall64893_method, (Int,)))
+@test !Compiler.is_nortcall(Base.infer_effects(rtcall64893_negated, (Int,)))
+@test Base.infer_effects((Int,)) do x
+    Base.@assume_effects :nortcall
+    rtcall64893(x)
+end |> Compiler.is_nortcall
+@test Base.infer_effects((Int,)) do x
+    Base.@assume_effects :nortcall rtcall64893(x)
+end |> Compiler.is_nortcall
+
 # https://github.com/JuliaLang/julia/issues/52531
 const a52531 = Core.Ref(1)
 @eval getref52531() = $(QuoteNode(a52531)).x
