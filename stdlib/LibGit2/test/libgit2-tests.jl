@@ -1666,6 +1666,17 @@ mktempdir() do dir
         @test String(take!(buf)) == "LibGit2.GitRepo(<closed>)"
     end
 
+    @testset "Look up objects in closed repo" begin
+        # This must throw, not crash
+        repo = LibGit2.with(identity, LibGit2.GitRepo(test_repo))
+        for T in (LibGit2.GitObject, LibGit2.GitUnknownObject, LibGit2.GitCommit,
+                  LibGit2.GitBlob, LibGit2.GitTree, LibGit2.GitTag)
+            @test_throws AssertionError T(repo, commit_oid1)
+            @test_throws AssertionError T(repo, LibGit2.GitShortHash(commit_oid1, 10))
+            @test_throws AssertionError T(repo, "HEAD")
+        end
+    end
+
     @testset "Fetch from cache repository" begin
         LibGit2.with(LibGit2.GitRepo(test_repo)) do repo
             # libgit2 returns the code of a callback that stops the fetch, whatever it is
