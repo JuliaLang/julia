@@ -4387,7 +4387,6 @@ end
 # N.B.: typename maps type equivalence classes to a single value
 function typename_static(@nospecialize(t))
     t isa Const && return _typename(t.val)
-    t isa Conditional && return Bool.name
     t = unwrap_unionall(widenconst(t))
     return isType(t) ? _typename(type_parameter(t)) : Core.TypeName
 end

@@ -389,7 +389,7 @@ function _typename(a::Union)
 end
 _typename(union::UnionAll) = _typename(union.body)
 _typename(a::DataType) = Const(a.name)
-_typename(a::TypeEq) = Core.TypeName
+_typename(a::Union{TypeEq,Core.TypeEgal}) = Core.TypeName # Base adds methods for these
 
 function tuple_tail_elem(𝕃::AbstractLattice, @nospecialize(init), ct::Vector{Any})
     t = init
