@@ -142,6 +142,7 @@ function argtype(expr::Expr)
             return argtype(expr.args[2])
         end
     end
+    isempty(expr.args) && return :Any # e.g. `()` or `{}`
     return argtype(expr.args[1])
 end
 argtype(@nospecialize other) = :Any

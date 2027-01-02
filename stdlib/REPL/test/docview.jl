@@ -32,6 +32,14 @@ end
     @test first(string.(REPL.doc_completions(:sin))) == "sin"
 end
 
+@testset "help for calls with an empty argument" begin # issue #52956
+    @test get_help_standard("@NamedTuple{}") == get_help_standard("@NamedTuple")
+    for arg in ("{}", "[]", "()", "(;)")
+        @test get_help_standard("@time $arg") == get_help_standard("@time")
+        @test string(eval(Meta.parse("@doc isempty($arg)"))) == string(@doc isempty(::Any))
+    end
+end
+
 @testset "docsearch" begin
     @test REPL.docsearch(:abc, "b")
     @test !REPL.docsearch(nothing, "b")

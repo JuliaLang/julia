@@ -381,6 +381,13 @@ fnospecialize(@nospecialize(x::Number)) = 1
 "`fnospecialize` for arrays"
 fnospecialize(@nospecialize(x::AbstractArray)) = 2
 
+# arguments that destructure into nothing (issue #52956)
+"`fdestructure` for one argument"
+fdestructure(()) = 1
+
+"`fdestructure` for two arguments"
+fdestructure(x::Int, (;)) = 2
+
 end
 
 let md = meta(DocsTest)[@var(DocsTest)]
@@ -460,6 +467,12 @@ let fns = @var(DocsTest.fnospecialize)
     @test docstrings_equal(d, doc"`fnospecialize` for Numbers")
     d = md.docs[Tuple{AbstractArray}]
     @test docstrings_equal(d, doc"`fnospecialize` for arrays")
+end
+
+let md = meta(DocsTest)[@var(DocsTest.fdestructure)]
+    @test md.order == [Tuple{Any}, Tuple{Int,Any}]
+    @test docstrings_equal(md.docs[Tuple{Any}], doc"`fdestructure` for one argument")
+    @test docstrings_equal(md.docs[Tuple{Int,Any}], doc"`fdestructure` for two arguments")
 end
 
 @test docstrings_equal(@doc(DocsTest.TA), doc"TA")
