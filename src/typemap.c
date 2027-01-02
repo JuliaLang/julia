@@ -367,6 +367,16 @@ static jl_value_t *leaf_doublesplit(jl_typename_t *name, jl_value_t *ty JL_PROPA
     return ty;
 }
 
+// The key to split a `tname` bucket by, for the slot type `ty`.
+// Any other goes under the `TNAME_REST` token (which can be anything except `nothing` or a type).
+#define TNAME_REST ((jl_value_t*)jl_type_typename)
+static jl_value_t *tname_doublesplit(jl_value_t *ty JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT
+{
+    if (jl_is_typeegal(ty))
+        return jl_typeegal_T(ty);
+    return TNAME_REST;
+}
+
 // A `mtcache` is an insertion-ordered dictionary stored inline in a Memory{Any},
 // so that iteration is deterministic (for repeatable builds) and table scans are
 // a simple linear walk. Slot [0] holds a `smallintset` mapping the hash of each
@@ -726,8 +736,9 @@ static int jl_typemap_intersection_memory_visitor(jl_genericmemory_t *a, jl_valu
             }
         }
         else {
-            // `t` is a leaftype, so intersection test becomes subtype (after excluding kinds)
-            if (concrete_intersects(t, ty, tparam)) {
+            // `t` is a leaftype, or the sole instance of a `TypeEgal{t}`, so intersection test
+            // becomes subtype (after excluding kinds)
+            if (t == TNAME_REST || concrete_intersects(t, ty, tparam)) {
                 jl_typemap_t *ml = jl_atomic_load_relaxed(&data[i + 1]);
                 JL_GC_PROMISE_ROOTED(ml);
                 // NOTE: ml might be NULL if we're racing with the thread that's inserting the item
@@ -744,6 +755,22 @@ exit:
     return 0;
 }
 
+
+// visit one bucket of `tname`, for a query of `ty` in its slot
+static int jl_typemap_intersection_tname_visitor(jl_typemap_t *ml, jl_value_t *ty, int8_t offs,
+                                                 struct typemap_intersection_env *closure) JL_CANSAFEPOINT
+{
+    if (!jl_is_genericmemory(ml))
+        return jl_typemap_intersection_visitor(ml, offs + 1, closure);
+    jl_value_t *key = tname_doublesplit(ty);
+    if (key == TNAME_REST)
+        return jl_typemap_intersection_memory_visitor((jl_genericmemory_t*)ml, ty, 1, offs, closure);
+    JL_GC_PUSH1(&ml);
+    int ret = jl_typemap_intersection_visitor(mtcache_hash_lookup((jl_genericmemory_t*)ml, key), offs + 1, closure) &&
+              jl_typemap_intersection_visitor(mtcache_hash_lookup((jl_genericmemory_t*)ml, TNAME_REST), offs + 1, closure);
+    JL_GC_POP();
+    return ret;
+}
 
 // calls fptr on each jl_typemap_entry_t in cache in sort order
 // for which type ∩ ml->type != Union{}, until fptr return false
@@ -1096,7 +1123,7 @@ int jl_typemap_intersection_visitor(jl_typemap_t *map, int offs,
                     if (ml != jl_nothing) {
                         size_t search_bottom = closure->search_bottom;
                         closure->search_bottom = offs + 1;
-                        if (!jl_typemap_intersection_visitor((jl_typemap_t*)ml, offs+1, closure)) {
+                        if (!jl_typemap_intersection_tname_visitor((jl_typemap_t*)ml, (jl_value_t*)jl_any_type, offs, closure)) {
                             closure->search_bottom = search_bottom;
                             JL_GC_POP();
                             return 0;
@@ -1117,7 +1144,7 @@ int jl_typemap_intersection_visitor(jl_typemap_t *map, int offs,
                         tname = jl_atomic_load_relaxed(&cache->tname); // reload after callback
                         jl_typemap_t *ml = mtcache_hash_lookup(tname, (jl_value_t*)super->name);
                         if (ml != jl_nothing) {
-                            if (!jl_typemap_intersection_visitor(ml, offs+1, closure)) { JL_GC_POP(); return 0; }
+                            if (!jl_typemap_intersection_tname_visitor(ml, ty, offs, closure)) { JL_GC_POP(); return 0; }
                         }
                         super = tname_super(super);
                     }
@@ -1268,6 +1295,24 @@ static jl_typemap_entry_t *jl_typemap_entry_lookup_by_type(
 }
 
 
+// look in one bucket of `tname`, for `ty` in its slot (NULL if unknown)
+static jl_typemap_entry_t *jl_typemap_tname_assoc_by_type(
+        jl_typemap_t *ml, jl_value_t *ty, struct jl_typemap_assoc *search, int8_t offs, uint8_t subtype) JL_CANSAFEPOINT
+{
+    if (!jl_is_genericmemory(ml))
+        return jl_typemap_assoc_by_type(ml, search, offs + 1, subtype);
+    // only `TypeEgal{X}` (or `Union{}`) is a subtype of `TypeEgal{X}`
+    jl_value_t *key = ty ? tname_doublesplit(ty) : TNAME_REST;
+    jl_typemap_entry_t *li = NULL;
+    JL_GC_PUSH1(&ml);
+    if (key != TNAME_REST)
+        li = jl_typemap_assoc_by_type(mtcache_hash_lookup((jl_genericmemory_t*)ml, key), search, offs + 1, subtype);
+    if (li == NULL && (subtype || key == TNAME_REST))
+        li = jl_typemap_assoc_by_type(mtcache_hash_lookup((jl_genericmemory_t*)ml, TNAME_REST), search, offs + 1, subtype);
+    JL_GC_POP();
+    return li;
+}
+
 // this is the general entry point for looking up a type in the cache
 // as a subtype, or with type_equal
 jl_typemap_entry_t *jl_typemap_assoc_by_type(
@@ -1354,7 +1399,7 @@ jl_typemap_entry_t *jl_typemap_assoc_by_type(
                         tname = jl_atomic_load_relaxed(&cache->tname); // reload after tree descent (which may hit safepoints)
                         jl_typemap_t *ml = mtcache_hash_lookup(tname, (jl_value_t*)super->name);
                         if (ml != (void*)jl_nothing) {
-                            jl_typemap_entry_t *li = jl_typemap_assoc_by_type(ml, search, offs + 1, subtype);
+                            jl_typemap_entry_t *li = jl_typemap_tname_assoc_by_type(ml, ty, search, offs, subtype);
                             if (li) return li;
                         }
                         if (!subtype)
@@ -1373,7 +1418,7 @@ jl_typemap_entry_t *jl_typemap_assoc_by_type(
                             jl_typemap_t *ml = jl_atomic_load_relaxed(&data[i]);
                             if (ml == NULL || ml == jl_nothing)
                                 continue;
-                            jl_typemap_entry_t *li = jl_typemap_assoc_by_type(ml, search, offs + 1, subtype);
+                            jl_typemap_entry_t *li = jl_typemap_tname_assoc_by_type(ml, ty, search, offs, subtype);
                             if (li) {
                                 JL_GC_POP();
                                 return li;
@@ -1509,6 +1554,19 @@ nomatch:
     return NULL;
 }
 
+// look in one bucket of `tname`, for the type object `a` in its slot
+static jl_typemap_entry_t *jl_typemap_tname_assoc_exact(jl_typemap_t *ml, jl_value_t *a, jl_value_t *arg1, jl_value_t **args, size_t n, int8_t offs, size_t world) JL_CANSAFEPOINT
+{
+    if (!jl_is_genericmemory(ml))
+        return jl_typemap_assoc_exact(ml, arg1, args, n, offs+1, world);
+    JL_GC_PUSH1(&ml);
+    jl_typemap_entry_t *li = jl_typemap_assoc_exact(mtcache_hash_lookup((jl_genericmemory_t*)ml, a), arg1, args, n, offs+1, world);
+    if (li == NULL)
+        li = jl_typemap_assoc_exact(mtcache_hash_lookup((jl_genericmemory_t*)ml, TNAME_REST), arg1, args, n, offs+1, world);
+    JL_GC_POP();
+    return li;
+}
+
 jl_typemap_entry_t *jl_typemap_level_assoc_exact(jl_typemap_level_t *cache, jl_value_t *arg1, jl_value_t **args, size_t n, int8_t offs, size_t world)
 {
     if (n > offs) {
@@ -1542,7 +1600,7 @@ jl_typemap_entry_t *jl_typemap_level_assoc_exact(jl_typemap_level_t *cache, jl_v
                 while (super != NULL) {
                     tname = jl_atomic_load_relaxed(&cache->tname); // reload after tree descent (which may hit safepoints)
                     jl_typemap_t *ml_or_cache = mtcache_hash_lookup(tname, (jl_value_t*)super->name);
-                    jl_typemap_entry_t *ml = jl_typemap_assoc_exact(ml_or_cache, arg1, args, n, offs+1, world);
+                    jl_typemap_entry_t *ml = jl_typemap_tname_assoc_exact(ml_or_cache, a1, arg1, args, n, offs, world);
                     if (ml) return ml;
                     super = tname_super(super);
                 }
@@ -1556,7 +1614,7 @@ jl_typemap_entry_t *jl_typemap_level_assoc_exact(jl_typemap_level_t *cache, jl_v
                     jl_typemap_t *ml_or_cache = jl_atomic_load_relaxed(&data[i]);
                     if (ml_or_cache == NULL || ml_or_cache == jl_nothing)
                         continue;
-                    jl_typemap_entry_t *ml = jl_typemap_assoc_exact(ml_or_cache, arg1, args, n, offs + 1, world);
+                    jl_typemap_entry_t *ml = jl_typemap_tname_assoc_exact(ml_or_cache, a1, arg1, args, n, offs, world);
                     if (ml) {
                         JL_GC_POP();
                         return ml;
@@ -1683,7 +1741,10 @@ static jl_value_t *jl_method_convert_list_to_cache(
                 key = jl_tparam(key, len-1);
             if (jl_is_vararg(key))
                 key = jl_unwrap_vararg(key);
-            if (tparam) {
+            if (tparam & 2) {
+                key = tname_doublesplit(jl_unwrap_unionall(key));
+            }
+            else if (tparam) {
                 assert(jl_is_some_Type(key));
                 key = jl_some_Type_T(key);
             }
@@ -1718,7 +1779,8 @@ static void jl_typemap_list_insert_(
     jl_gc_write_atomic(parent, *pml, jl_typemap_entry_t, newrec, release);
 }
 
-// n.b. tparam value only needed if doublesplit is set (for jl_method_convert_list_to_cache)
+// n.b. tparam value only needed if doublesplit is set (for jl_method_convert_list_to_cache):
+// 0 to split by the slot type, 1 by the `T` of its `Type{T}`, 3 by its `tname_doublesplit`
 static void jl_typemap_insert_generic(
         jl_typemap_t *map, _Atomic(jl_value_t*) *pml, jl_value_t *parent,
         jl_typemap_entry_t *newrec, int8_t tparam, int8_t offs, jl_value_t *doublesplit) JL_CANSAFEPOINT
@@ -1821,14 +1883,14 @@ static void jl_typemap_level_insert_(
             a0 = jl_type_extract_name(tp0, 1, 0, &precise);
             jl_datatype_t *super = a0 ? (jl_datatype_t*)jl_unwrap_unionall(((jl_typename_t*)a0)->wrapper) : jl_any_type;
             jl_typename_t *name = super->name;
-            jl_typemap_memory_insert_(map, &cache->tname, (jl_value_t*)name, newrec, (jl_value_t*)cache, 1, offs, NULL);
+            jl_typemap_memory_insert_(map, &cache->tname, (jl_value_t*)name, newrec, (jl_value_t*)cache, 3, offs, tname_doublesplit(t1));
             return;
         }
         if (jl_is_typeofbottom_param(t1)) {
             // A parameter that admits only `Union{}`, such as `T<:Type{Union{}}`,
             // ranks above every other in specificity, and must not get skipped by the filter
             // logic, even if the above code didn't notice it shares that specificity rule.
-            jl_typemap_memory_insert_(map, &cache->tname, (jl_value_t*)jl_typeofbottom_type->name, newrec, (jl_value_t*)cache, 1, offs, NULL);
+            jl_typemap_memory_insert_(map, &cache->tname, (jl_value_t*)jl_typeofbottom_type->name, newrec, (jl_value_t*)cache, 3, offs, tname_doublesplit(t1));
             return;
         }
         a0 = jl_type_extract_name(t1, 0, 0, &precise);
