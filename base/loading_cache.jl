@@ -83,14 +83,15 @@ function keep_cachefile_lock(cachefile::String, f)
     return
 end
 
-# the prune skips the slot's builds for this session, so remove the one this build replaces here
-function keep_session_build_lock(pkg::PkgId, slot_cachefile::String, cachefile::String, f)
+# the prune skips the slot's builds for this session, so remove the one this build replaces here,
+# unless other jobs need it (`keep_old`)
+function keep_session_build_lock(pkg::PkgId, slot_cachefile::String, cachefile::String, f; keep_old::Bool)
     @lock require_lock begin
         old = pop!(session_build_locks, slot_cachefile, nothing)
         if old !== nothing
             old_cachefile, old_f = old
             old_f === nothing || release_cachefile_lock(old_f)
-            if old_cachefile != cachefile
+            if old_cachefile != cachefile && !keep_old
                 guard = lock_unused_cachefile(pkg, old_cachefile)
                 guard === false || evict_cachefile(old_cachefile, guard)
             end
@@ -134,16 +135,17 @@ function lock_unused_cachefile(pkg::PkgId, cachefile::String)
 end
 
 # Remove the slot's other builds that no session holds, then trim the directory to its size
-# limit. A build that only suits this session keeps the slot's other builds, as the next
-# session will want the environment's build. Where locks don't work, the size limit can
+# limit. With `keep_slot`, keep the slot's other builds: for a build that only suits this
+# session, as the next session will want the environment's build, or if a precompilation
+# needs more than one build of the slot. Where locks don't work, the size limit can
 # still remove the older builds kept for other sessions.
-function prune_cachefiles(pkg::PkgId, slot_cachefile::String, cachefile::String; session_only::Bool)
+function prune_cachefiles(pkg::PkgId, slot_cachefile::String, cachefile::String; keep_slot::Bool)
     dir = dirname(cachefile)
     _, entryfile = cache_file_entry(pkg)
     cachefiles = filter!(x -> startswith(x, entryfile * "_") && endswith(x, ".ji"), readdir(dir))
     slot = basename(slot_cachefile)
     slot_prefix = chopsuffix(slot, ".ji") * "_"
-    if !session_only
+    if !keep_slot
         unknown = String[]
         nloaded = 0
         for x in cachefiles
@@ -170,7 +172,7 @@ function prune_cachefiles(pkg::PkgId, slot_cachefile::String, cachefile::String;
         excess > 0 || break
         path = joinpath(dir, x)
         path == cachefile && continue
-        session_only && (x == slot || startswith(x, slot_prefix)) && continue
+        keep_slot && (x == slot || startswith(x, slot_prefix)) && continue
         guard = lock_unused_cachefile(pkg, path)
         guard === false && continue
         evict_cachefile(path, guard)
