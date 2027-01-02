@@ -875,7 +875,13 @@ julia> collect(Iterators.drop(a,4))
 """
 drop(xs, n::Integer) = Drop(xs, Int(n))
 drop(xs::Take, n::Integer) = Take(drop(xs.xs, Int(n)), max(0, xs.n - Int(n)))
-drop(xs::Drop, n::Integer) = Drop(xs.xs, Int(n) + xs.n)
+function drop(xs::Drop, n::Integer)
+    m = Int(n)
+    # check this here, since the sum can be non-negative even if `m` is negative
+    m < 0 && throw(ArgumentError("Drop length must be non-negative"))
+    # saturate instead of overflowing for huge `n` such as `typemax(Int)`
+    return Drop(xs.xs, m > typemax(Int) - xs.n ? typemax(Int) : m + xs.n)
+end
 
 eltype(::Type{Drop{I}}) where {I} = eltype(I)
 IteratorEltype(::Type{Drop{I}}) where {I} = IteratorEltype(I)
