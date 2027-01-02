@@ -95,6 +95,9 @@ end
         @test_throws Meta.ParseError Meta.parse("[x)")
         @test_throws Meta.ParseError eval(Meta.parse("[x)", raise=false))
         @test_throws Meta.ParseError eval(Meta.parse("(x")) # Expr(:incomplete)
+        @test_throws Meta.ParseError Meta.parse("(0, 1] x", 1; greedy=false)
+        @test_throws Meta.ParseError Meta.parse("(0, 1\n] x", 1)
+        @test Meta.isexpr(Meta.parse("(0, 1 ", 1; greedy=false)[1], :incomplete)
 
         # Check custom string types defined in a world age later than
         # enable_in_core!() can be passed to Meta.parse()
@@ -532,6 +535,30 @@ end
                 ex = JuliaSyntax.core_parser_hook(str, "somefile", 1, 0, :all)[1]
                 @test ex.head == :toplevel
                 @test Base.incomplete_tag(ex.args[end]) == tag
+            end
+        end
+
+        # The parser stops in front of a token which can't continue the
+        # expression, so appending more characters doesn't complete it
+        for (str, rule) in [
+                "(0, 1] x"        => :atom
+                "(0, 1 #=c=# ] x" => :atom
+                "[0, 1) + 2"      => :atom
+                "[1 2) 3]"        => :atom
+                "{1)"             => :atom
+                "\"a\$(b]\""      => :atom
+                "(0, 1\n] x"      => :statement
+                "f(x #c\nend"     => :statement
+            ]
+            @testset "$(repr(str)) $rule" begin
+                ex = JuliaSyntax.core_parser_hook(str, "somefile", 1, 0, rule)[1]
+                @test Meta.isexpr(ex, :error)
+            end
+        end
+        for str in ["(0, 1", "(0, 1 ", "(0, 1\n", "(0, 1 #c\n #=c=# \n"]
+            @testset "$(repr(str)) atom" begin
+                ex = JuliaSyntax.core_parser_hook(str, "somefile", 1, 0, :atom)[1]
+                @test Base.incomplete_tag(ex) == :other
             end
         end
 
