@@ -1,7 +1,10 @@
 ; This file is a part of Julia. License is MIT: https://julialang.org/license
 
-; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(GCInvariantVerifier)' -S %s | FileCheck %s
+; RUN: split-file %s %t
+; RUN: opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(GCInvariantVerifier)' -S %t/valid.ll | FileCheck %s
+; RUN: not --crash opt --load-pass-plugin=libjulia-codegen%{shlibext} -passes='function(GCInvariantVerifier)' -S %t/ptrtoaddr.ll 2>&1 | FileCheck %s --check-prefix=PTRTOADDR
 
+;--- valid.ll
 ; CHECK-LABEL: @vectorized_addrspacecast
 define ptr addrspace(10) @vectorized_addrspacecast() {
 top:
@@ -10,6 +13,14 @@ top:
 vector.ph:
   %0 = addrspacecast <4 x ptr addrspace(10)> zeroinitializer to <4 x ptr addrspace(11)>
   unreachable
+}
+
+; The address of an untracked pointer may be taken
+; CHECK-LABEL: @ptrtoaddr_untracked
+define i64 @ptrtoaddr_untracked(ptr %p) {
+top:
+  %a = ptrtoaddr ptr %p to i64
+  ret i64 %a
 }
 
 declare void @julia.field_write_barrier.p11(ptr addrspace(10), ptr addrspace(11), ptr addrspace(10), ...)
@@ -57,3 +68,25 @@ top:
 !0 = !{!1, !1, i64 0, i64 1}
 !1 = !{!"jtbaa_const", !2}
 !2 = !{!"jtbaa"}
+
+;--- ptrtoaddr.ll
+; The address does not keep the object alive
+; PTRTOADDR: Illegal ptrtoaddr
+; PTRTOADDR-NEXT: %a10 = ptrtoaddr
+; PTRTOADDR-NEXT: Illegal ptrtoaddr
+; PTRTOADDR-NEXT: %a11 = ptrtoaddr
+; PTRTOADDR-NEXT: Illegal ptrtoaddr
+; PTRTOADDR-NEXT: %a12 = ptrtoaddr
+; PTRTOADDR-NEXT: Illegal ptrtoaddr
+; PTRTOADDR-NEXT: %a13 = ptrtoaddr
+; PTRTOADDR-NEXT: Illegal ptrtoaddr
+; PTRTOADDR-NEXT: %v13 = ptrtoaddr
+define void @ptrtoaddr_special(ptr addrspace(10) %tracked, ptr addrspace(11) %derived, ptr addrspace(12) %callee_rooted, ptr addrspace(13) %loaded, <2 x ptr addrspace(13)> %vector) {
+top:
+  %a10 = ptrtoaddr ptr addrspace(10) %tracked to i64
+  %a11 = ptrtoaddr ptr addrspace(11) %derived to i64
+  %a12 = ptrtoaddr ptr addrspace(12) %callee_rooted to i64
+  %a13 = ptrtoaddr ptr addrspace(13) %loaded to i64
+  %v13 = ptrtoaddr <2 x ptr addrspace(13)> %vector to <2 x i64>
+  ret void
+}
