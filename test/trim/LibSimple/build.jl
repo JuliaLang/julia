@@ -33,7 +33,7 @@ mkpath(bindir)
 exe = joinpath(bindir, "capplication" * (Sys.iswindows() ? ".exe" : ""))
 csrc = joinpath(projdir, "capplication.c")
 if Sys.islinux()
-    run_cc(["-o", exe, csrc, "-ldl"])
+    run_cc(["-o", exe, csrc, "-ldl", "-pthread"])
 else
-    run_cc(["-o", exe, csrc])
+    run_cc(vcat(["-o", exe, csrc], Sys.iswindows() ? String[] : ["-pthread"]))
 end

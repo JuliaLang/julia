@@ -1,11 +1,14 @@
 #include <stdio.h>
 #include <stdint.h>
+#include <stdlib.h>
 
 #ifdef _WIN32
 #include <windows.h>
 typedef HMODULE lib_handle_t;
 #else
 #include <dlfcn.h>
+#include <pthread.h>
+#include <unistd.h>
 typedef void* lib_handle_t;
 #endif
 
@@ -51,6 +54,27 @@ typedef struct MyTwoVec {
 typedef float (*copyto_and_sum_t)(CVectorPair_Float32);
 typedef int32_t (*countsame_t)(MyTwoVec*, int32_t);
 
+#ifndef _WIN32
+static pthread_mutex_t start_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t start_cond = PTHREAD_COND_INITIALIZER;
+static int ready = 0, start = 0;
+static countsame_t concurrent_countsame;
+
+static void *first_call(void *unused) {
+    (void)unused;
+    pthread_mutex_lock(&start_lock);
+    ready++;
+    pthread_cond_broadcast(&start_cond);
+    while (!start)
+        pthread_cond_wait(&start_cond, &start_lock);
+    pthread_mutex_unlock(&start_lock);
+    MyTwoVec list[] = {{1, 2}, {5, 5}, {3, 4}};
+    if (concurrent_countsame(list, 3) != 1)
+        abort();
+    return NULL;
+}
+#endif
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         fprintf(stderr, "usage: %s <libpath>\n", argv[0]);
@@ -62,6 +86,32 @@ int main(int argc, char** argv) {
         print_load_error("LoadLibrary/dlopen");
         return 3;
     }
+
+#ifndef _WIN32
+    if (argc > 2) {
+        alarm(60);
+        int n = atoi(argv[2]);
+        if (n < 1 || n > 8)
+            return 2;
+        concurrent_countsame = (countsame_t)get_symbol(h, "countsame");
+        if (!concurrent_countsame)
+            return 4;
+        pthread_t threads[8];
+        for (int i = 0; i < n; i++) {
+            if (pthread_create(&threads[i], NULL, first_call, NULL))
+                abort();
+        }
+        pthread_mutex_lock(&start_lock);
+        while (ready != n)
+            pthread_cond_wait(&start_cond, &start_lock);
+        start = 1;
+        pthread_cond_broadcast(&start_cond);
+        pthread_mutex_unlock(&start_lock);
+        for (int i = 0; i < n; i++)
+            pthread_join(threads[i], NULL);
+        return 0;
+    }
+#endif
 
     // Test copyto_and_sum
     copyto_and_sum_t copyto_and_sum = (copyto_and_sum_t)get_symbol(h, "copyto_and_sum");
