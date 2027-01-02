@@ -54,7 +54,12 @@ function treewalk(f, tree::GitTree, post::Bool = false)
             root = unsafe_string(root_cstr)
             tree = payload[1]::GitTree
             f = payload[2]
-            entry = GitTreeEntry(tree, entry_ptr, false)
+            # The entry may belong to a subtree, which libgit2 frees when it leaves it, and
+            # `f` may keep the entry for longer than that, so pass a copy
+            entry_ptr_ptr = Ref{Ptr{Cvoid}}(C_NULL)
+            @check ccall((:git_tree_entry_dup, libgit2), Cint,
+                         (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}), entry_ptr_ptr, entry_ptr)
+            entry = GitTreeEntry(tree, entry_ptr_ptr[])
             return f(root, entry)
         end, Cint, (Cstring, Ptr{Cvoid}, Ref{Vector{Any}}))
     # libgit2 only records that the callback stopped the walk if no older error is set

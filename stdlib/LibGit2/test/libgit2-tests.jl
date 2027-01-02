@@ -1309,6 +1309,31 @@ mktempdir() do dir
                 end
                 @test walked == [("", test_dir)]
             end
+
+            # The entries that `treewalk` passes stay valid after the walk. libgit2 frees a
+            # subtree when it leaves it, unless the subtree is small enough for its cache.
+            tree_repo = joinpath(dir, "Example.TreeWalk")
+            LibGit2.with(LibGit2.init(tree_repo)) do repo
+                mkdir(joinpath(tree_repo, "subdir"))
+                for i in 1:300
+                    write(joinpath(tree_repo, "subdir", "file$i"), "$i")
+                end
+                LibGit2.add!(repo, ".")
+                tree = LibGit2.GitTree(repo, LibGit2.with(LibGit2.write_tree!, LibGit2.GitIndex(repo)))
+                describe(entry) = (LibGit2.filename(entry), LibGit2.filemode(entry),
+                                   LibGit2.entrytype(entry), LibGit2.entryid(entry))
+                for post in (false, true)
+                    entries = LibGit2.GitTreeEntry[]
+                    expected = []
+                    LibGit2.treewalk(tree, post) do root, entry
+                        push!(entries, entry)
+                        push!(expected, describe(entry))
+                        return 0
+                    end
+                    @test length(entries) == 301
+                    @test map(describe, entries) == expected
+                end
+            end
         end
 
         @testset "diff" begin
