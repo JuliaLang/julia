@@ -706,7 +706,8 @@ vst1_function_calldecl(vcx, st) = @stm st begin
         vst1_function_calldecl(vcx, callex) &
         allv(vst1_typevar_decl, with(vcx; readable_underscore=true), tds)
     [:(::) callex rt] ->
-        vst1_simple_calldecl(vcx, st[1]) & vst1(vcx, rt)
+        vst1_simple_calldecl(vcx, st[1]) &
+        vst1(with(vcx; return_ok=true, toplevel=false, in_gscope=false), rt)
     # anonymous function syntax `function (x); end` or `function (x...); end` is
     # subject to bad-arglist rules (block, etc.).  Unlike in `x -> x`, a single
     # argument must be wrapped in one of these (flisp: just-arglist?)

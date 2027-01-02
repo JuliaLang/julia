@@ -82,8 +82,9 @@ mutable struct ScopeResolutionContext <: AbstractLoweringContext
     const tv_deps::Dict{IdTag, Vector{IdTag}}
     const enable_soft_scopes::Bool
     const world::UInt
-    # hack: if `thisfunction` appears in a lambda's body, generate a local `f`,
-    # store it here, and assign `f = slot1` in lambda body resolution
+    # hack: if `thisfunction` appears in a lambda's body or return type, generate a
+    # local and store it here.  In front of both, it is assigned the argument marked
+    # `thisfunction_original`, or the first argument if none is marked.
     const thisfunction_var::Dict{ScopeId, IdTag}
     # The scope of each `@label`, by name and lambda, and that of each `@goto`,
     # with the loops around it, and whether the label of the `@goto` comes first

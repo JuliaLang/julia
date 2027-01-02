@@ -5227,6 +5227,10 @@ end
             result = f2(n=5)
             @test result == 120
         end
+
+        # in the return type
+        f3(; n=1)::typeof(@__FUNCTION__) = f3
+        @test f3() === f3(n=2) === f3
     end
 
     @testset "Callable structs" begin

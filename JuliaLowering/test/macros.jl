@@ -2076,6 +2076,14 @@ end
             test_mod.f_thisfunction_argmap
     end
 
+    @testset "Return type" begin
+        code = "f(; k=1)::typeof(@__FUNCTION__) = f; f() === f"
+        @test jl_eval(@newmod(), code)
+        @test fl_eval(@newmod(), code)
+        # The argument types are evaluated outside of the function
+        @test_throws LoweringError jl_eval(@newmod(), "f(x::typeof(@__FUNCTION__))::Int = 1")
+    end
+
     @test jl_eval(test_mod, """
         @eval let f=[ ()->$(Expr(:thisfunction)) for i = 1:1 ][1]; f() === f; end
     """; edition=JL_OLD_EDITION)

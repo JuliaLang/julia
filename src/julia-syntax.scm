@@ -604,7 +604,7 @@
           (insert-after-meta `(block
                                ,@stmts)
                              (cons `(meta nkw ,(+ (length vars) (length restkw)))
-                                   (if (has-thisfunction? `(block ,@stmts))
+                                   (if (has-thisfunction? `(block ,@stmts ,rett))
                                        (cons `(meta thisfunction-original ,(arg-name (car not-optional))) annotations)
                                        annotations)))
           rett)
