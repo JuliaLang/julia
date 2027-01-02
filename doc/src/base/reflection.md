@@ -101,10 +101,10 @@ as assignments, branches, and calls:
 julia> Meta.lower(@__MODULE__, :( [1+2, sin(0.5)] ))
 :($(Expr(:thunk, CodeInfo(
 1 ─ %1 = :+
-│   %2 =   dynamic (%1)(1, 2)
+│   %2 = (%1)(1, 2)
 │   %3 = sin
-│   %4 =   dynamic (%3)(0.5)
-│   %5 =   dynamic Base.vect(%2, %4)
+│   %4 = (%3)(0.5)
+│   %5 = Base.vect(%2, %4)
 └──      return %5
 ))))
 ```
