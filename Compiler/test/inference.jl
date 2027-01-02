@@ -2635,6 +2635,30 @@ let T1 = Array{Float64}, T2 = Array{_1,2} where _1
     @test rt >: Union{Type{Array{Float64}}, Type{Array{Float32}}}
 end
 
+# A static parameter that is undefined for every call does not block compilation (#63046)
+@testset "ABI eligibility of undefined static parameters (#63046)" begin
+    @test_warn r"declares type variable S but does not use it" @eval begin
+        abi_sparams63046(x::T) where {T,S} = x
+        abi_sparams_first63046(x::T) where {S,T} = x
+        abi_sparams_conditional63046(::Union{Nothing,Ref{S}}) where S = nothing
+    end
+    abi_sparams_vararg63046(::S...) where S = nothing
+    abi_sparams_nospec63046(@nospecialize(a), ::Union{Nothing,Ref{S}}) where S = nothing
+    abi_sparams_vatail63046(::Union{Nothing,Ref{S}}, ::Any...) where S = nothing
+    abi_sparams_coupled63046(::Type{T}, ::Union{T,Ref{S}}) where {T,S} = nothing
+    abi_sparams_isdef63046(x::Int, ::Union{Nothing,Ref{S}}) where S = @isdefined(S) ? x + sizeof(S) : x
+    @test Compiler.has_valid_abi_sparams(Base.method_instance(abi_sparams63046, Tuple{Int}))
+    @test Compiler.has_valid_abi_sparams(Base.method_instance(abi_sparams_first63046, Tuple{Int}))
+    @test !Compiler.has_valid_abi_sparams(get_linfo(abi_sparams63046, Tuple{Any}))
+    @test Compiler.has_valid_abi_sparams(Base.method_instance(abi_sparams_conditional63046, Tuple{Nothing}))
+    @test Compiler.has_valid_abi_sparams(Base.method_instance(abi_sparams_vararg63046, Tuple{}))
+    @test !Compiler.has_valid_abi_sparams(get_linfo(abi_sparams_conditional63046, Tuple{Union{Nothing,Ref{Float64}}}))
+    @test Compiler.has_valid_abi_sparams(get_linfo(abi_sparams_nospec63046, Tuple{Any,Nothing}))
+    @test Compiler.has_valid_abi_sparams(get_linfo(abi_sparams_vatail63046, Tuple{Nothing,Vararg{Int}}))
+    @test !Compiler.has_valid_abi_sparams(get_linfo(abi_sparams_coupled63046, Tuple{Type,Ref{Int}}))
+    @test Base.return_types(abi_sparams_isdef63046, (Int, Nothing)) == Any[Int]
+end
+
 # Demonstrate IPO constant propagation (#24362)
 f_constant(x) = convert(Int, x)
 g_test_constant() = (f_constant(3) == 3 && f_constant(4) == 4 ? true : "BAD")

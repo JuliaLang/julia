@@ -2792,11 +2792,7 @@ void jl_precompute_memoized_dt(jl_datatype_t *dt, int cacheable)
                 // `Type{T}` slot also admits `==`-equal but non-egal arguments --
                 // except `Type{Union{}}`, whose sole instance is the unique bottom
                 // object (and which aliases the dispatch slot `typeof(Union{})`)
-                dt->isdispatchtuple =
-                    (jl_is_datatype(p) && ((!jl_is_kind(p) && ((jl_datatype_t*)p)->isconcretetype) ||
-                     (p == (jl_value_t*)jl_typeofbottom_type))) ||
-                    jl_is_typeegal(p) ||
-                    (jl_is_typeeq(p) && jl_typeeq_T(p) == jl_bottom_type);
+                dt->isdispatchtuple = jl_is_dispatch_slot(p);
             }
         }
         if (jl_is_vararg(p))
@@ -3965,18 +3961,27 @@ static jl_value_t *_jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *en
         return inst_type_w_(ty, &en, stack, 1, 0);
 }
 
-JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals)
+JL_DLLEXPORT jl_value_t *jl_try_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals, jl_value_t **exc JL_REQUIRE_ROOTED_SLOT)
 {
     jl_value_t *typ = ty;
+    if (exc)
+        *exc = NULL;
     if (jl_is_unionall(env)) {
         JL_TRY {
             typ = _jl_instantiate_type_in_env(ty, env, vals, NULL, NULL);
         }
         JL_CATCH {
+            if (exc)
+                *exc = jl_current_exception(jl_current_task);
             typ = jl_bottom_type;
         }
     }
     return typ;
+}
+
+JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals)
+{
+    return jl_try_instantiate_type_in_env(ty, env, vals, NULL);
 }
 
 jl_typeeq_t *jl_wrap_Type(jl_value_t *t)

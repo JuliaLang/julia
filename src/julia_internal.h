@@ -895,7 +895,18 @@ STATIC_INLINE jl_value_t *jl_sparam_defined_value(jl_value_t *sp JL_PROPAGATES_R
     }
     return sp;
 }
+// Whether a tuple slot type admits only a single runtime dispatch key (see jl_precompute_memoized_dt).
+STATIC_INLINE int jl_is_dispatch_slot(jl_value_t *p) JL_NOTSAFEPOINT
+{
+    return (jl_is_datatype(p) && ((!jl_is_kind(p) && ((jl_datatype_t*)p)->isconcretetype) ||
+            (p == (jl_value_t*)jl_typeofbottom_type))) ||
+           jl_is_typeegal(p) ||
+           (jl_is_typeeq(p) && jl_typeeq_T(p) == jl_bottom_type);
+}
+
 JL_DLLEXPORT jl_value_t *jl_sparam_slot_value(jl_value_t *sp JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_sparam_is_undef_sig(jl_method_t *def, jl_value_t *specTypes, jl_svec_t *sparam_vals, size_t i) JL_NOTSAFEPOINT;
+JL_DLLEXPORT int jl_sparam_is_undef(jl_method_instance_t *mi, size_t i) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT jl_module_t *jl_debuginfo_module1(jl_value_t *debuginfo_def) JL_NOTSAFEPOINT;
 JL_DLLEXPORT const char *jl_debuginfo_name(jl_value_t *func) JL_NOTSAFEPOINT;
@@ -1017,6 +1028,7 @@ JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b) JL_NOTSAFEP
 // specificity comparison assuming !(a <: b) and !(b <: a)
 JL_DLLEXPORT int jl_type_morespecific_no_subtype(jl_value_t *a, jl_value_t *b) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_with(jl_value_t *t, jl_value_t **env, size_t n) JL_CANSAFEPOINT;
+JL_DLLEXPORT jl_value_t *jl_try_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals, jl_value_t **exc JL_REQUIRE_ROOTED_SLOT) JL_CANSAFEPOINT;
 JL_DLLEXPORT jl_value_t *jl_instantiate_type_in_env(jl_value_t *ty, jl_unionall_t *env, jl_value_t **vals) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var(jl_value_t *t, jl_tvar_t *var, jl_value_t *val) JL_CANSAFEPOINT;
 jl_value_t *jl_substitute_var_nothrow(jl_value_t *t, jl_tvar_t *var, jl_value_t *val, int nothrow) JL_CANSAFEPOINT;

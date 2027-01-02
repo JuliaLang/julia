@@ -2691,4 +2691,32 @@ let ir = first(only(Base.code_ircode(llvmcall_add_one, (Int32,))))
     @test cost == Compiler.T_IFUNC_COST[Int(reinterpret(Int32, Core.Intrinsics.llvmcall)) + 1]
 end
 
+# A static parameter that is undefined for every call does not prevent a direct invoke or trigger `_compute_sparams` (#63046)
+@test_warn r"declares type variable S but does not use it" @eval begin
+    @noinline undef_sparam_invoke63046(x::T) where {T,S} = x
+end
+@noinline cond_sparam_invoke63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S} = x
+cond_sparam_fcall63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S} = ccall(:free, Cvoid, (Ptr{T},), C_NULL)
+cond_sparam_cold63046(x::T, ::Union{Nothing,Ref{S}}) where {T,S} = x < 0 ? S : @isdefined(S)
+let code = get_code((Int,)) do x
+        undef_sparam_invoke63046(x) + cond_sparam_invoke63046(x, nothing)
+    end
+    @test count(isinvoke(:undef_sparam_invoke63046), code) == 1
+    @test count(isinvoke(:cond_sparam_invoke63046), code) == 1
+end
+let code = get_code((Int, Union{Nothing,Base.RefValue{Int}})) do x, r
+        cond_sparam_invoke63046(x, r)
+    end
+    @test count(isinvoke(:cond_sparam_invoke63046), code) == 2
+end
+let code = get_code((Int,)) do x
+        cond_sparam_fcall63046(x, nothing)
+    end
+    @test count(isinvoke(:cond_sparam_fcall63046), code) == 1
+end
+let src = code_typed1((Int,)) do x
+        cond_sparam_cold63046(x, nothing)
+    end
+    @test count(iscall((src, Core._compute_sparams)), src.code) == 0
+end
 end # module inline_tests

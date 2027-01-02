@@ -3490,6 +3490,15 @@ static bool uses_specsig(jl_value_t *sig, bool needsparams, jl_value_t *rettype,
     return false; // jlcall sig won't require any box allocations
 }
 
+// The value of static parameter `i` if it is the same for every call to `mi`, else NULL
+static jl_value_t *static_sparam_value(jl_method_instance_t *mi JL_PROPAGATES_ROOT, size_t i) JL_NOTSAFEPOINT
+{
+    jl_value_t *sp = jl_sparam_defined_value(jl_svecref(mi->sparam_vals, i));
+    if (sp == NULL || jl_has_free_typevars(sp) || jl_is_vararg(sp))
+        return NULL;
+    return sp;
+}
+
 static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t *lam, jl_value_t *rettype, bool prefer_specsig) JL_CANSAFEPOINT
 {
     bool needsparams = false;
@@ -3498,7 +3507,7 @@ static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t 
             needsparams = true;
         for (size_t i = 0; i < jl_svec_len(lam->sparam_vals); ++i) {
             jl_value_t *sp = jl_svecref(lam->sparam_vals, i);
-            if (jl_is_svec(sp) || jl_has_free_typevars(sp))
+            if ((jl_is_svec(sp) && !jl_sparam_is_undef(lam, i)) || jl_has_free_typevars(sp) || jl_is_vararg(sp))
                 needsparams = true;
         }
     }
@@ -6788,10 +6797,22 @@ static jl_cgval_t emit_checked_var(jl_codectx_t &ctx, Value *bp, jl_sym_t *name,
 
 static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i)
 {
+    auto sparam_name = [&]() {
+        jl_unionall_t *sparam = (jl_unionall_t*)ctx.linfo->def.method->sig;
+        for (size_t j = 0; j < i; j++) {
+            sparam = (jl_unionall_t*)sparam->body;
+            assert(jl_is_unionall(sparam));
+        }
+        return sparam->var->name;
+    };
     if (jl_svec_len(ctx.linfo->sparam_vals) > 0) {
         jl_value_t *e = jl_sparam_defined_value(jl_svecref(ctx.linfo->sparam_vals, i));
         if (e != NULL) {
             return mark_julia_const(ctx, e);
+        }
+        if (jl_sparam_is_undef(ctx.linfo, i)) {
+            undef_var_error_ifnot(ctx, ConstantInt::getFalse(ctx.builder.getContext()), sparam_name(), (jl_value_t*)jl_static_parameter_sym);
+            return jl_cgval_t();
         }
     }
     Value *bp = emit_ptrgep(ctx, maybe_decay_tracked(ctx, ctx.spvals_ptr), i * sizeof(jl_value_t*) + sizeof(jl_svec_t));
@@ -6814,12 +6835,7 @@ static jl_cgval_t emit_sparam(jl_codectx_t &ctx, size_t i)
     spval->addIncoming(resolved, resolveBB);
     setName(ctx.emission_context, spval, "sparam_value");
     Value *isdef = ctx.builder.CreateICmpNE(spval, Constant::getNullValue(ctx.types().T_prjlvalue));
-    jl_unionall_t *sparam = (jl_unionall_t*)ctx.linfo->def.method->sig;
-    for (size_t j = 0; j < i; j++) {
-        sparam = (jl_unionall_t*)sparam->body;
-        assert(jl_is_unionall(sparam));
-    }
-    undef_var_error_ifnot(ctx, isdef, sparam->var->name, (jl_value_t*)jl_static_parameter_sym);
+    undef_var_error_ifnot(ctx, isdef, sparam_name(), (jl_value_t*)jl_static_parameter_sym);
     return mark_julia_type(ctx, spval, true, jl_any_type);
 }
 
@@ -6855,6 +6871,9 @@ static jl_cgval_t emit_isdefined(jl_codectx_t &ctx, jl_value_t *sym, int allow_i
             jl_value_t *e = jl_svecref(ctx.linfo->sparam_vals, i);
             if (jl_sparam_defined_value(e) != NULL) {
                 return mark_julia_const(ctx, jl_true);
+            }
+            if (jl_sparam_is_undef(ctx.linfo, i)) {
+                return mark_julia_const(ctx, jl_false);
             }
         }
         Value *bp = emit_ptrgep(ctx, maybe_decay_tracked(ctx, ctx.spvals_ptr), i * sizeof(jl_value_t*) + sizeof(jl_svec_t));
@@ -8666,7 +8685,7 @@ static Function *gen_cfun_wrapper(
     Module *into, jl_codegen_output_t &out,
     const function_sig_t &sig, jl_value_t *ff, const char *aliasname,
     jl_value_t *declrt, jl_value_t *sigt,
-    jl_unionall_t *unionall_env, jl_svec_t *sparam_vals, jl_array_t **closure_types) JL_CANSAFEPOINT
+    jl_unionall_t *unionall_env, jl_array_t **closure_types) JL_CANSAFEPOINT
 {
     ++GeneratedCFuncWrappers;
     // Generate a c-callable wrapper
@@ -8745,21 +8764,10 @@ static Function *gen_cfun_wrapper(
         if (aref) // a pointer to a value
             jargty = jl_tparam0(jargty);
 
-        // if we know the outer function sparams, try to fill those in now
-        // so that the julia_to_native type checks are more likely to be doable (e.g. concrete types) at compile-time
         jl_value_t *jargty_proper = jargty;
         bool static_at = !(unionall_env && jl_has_typevar_from_unionall(jargty, unionall_env));
-        if (!static_at) {
-            if (sparam_vals) {
-                jargty_proper = rt1 = jl_instantiate_type_in_env(jargty, unionall_env, jl_svec_data(sparam_vals));
-                assert(jargty_proper != jargty);
-                jargty = jargty_proper;
-                static_at = true;
-            }
-            else {
-                jargty_proper = rt1 = jl_rewrap_unionall(jargty, (jl_value_t*)unionall_env);
-            }
-        }
+        if (!static_at)
+            jargty_proper = rt1 = jl_rewrap_unionall(jargty, (jl_value_t*)unionall_env);
 
         if (aref) {
             if (jargty == (jl_value_t*)jl_any_type) {
@@ -8962,14 +8970,29 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     jl_unionall_t *unionall_env = (jl_is_method(ctx.linfo->def.method) && jl_is_unionall(ctx.linfo->def.method->sig))
         ? (jl_unionall_t*)ctx.linfo->def.method->sig
         : NULL;
-    jl_svec_t *sparam_vals = NULL;
-    if (ctx.spvals_ptr == NULL && jl_svec_len(ctx.linfo->sparam_vals) > 0)
-        sparam_vals = ctx.linfo->sparam_vals;
 
-    jl_value_t *rt = declrt;
+    jl_array_t *closure_types = NULL;
+    jl_value_t *sigt = NULL; // dispatch-sig = type signature with Ref{} annotations removed and applied to the env
+    jl_value_t *rt = NULL;
+    jl_svec_t *argt_inst = NULL;
+    JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
+
+    // resolve the callback types up front, so the C ABI below matches the call sites
+    declrt = resolve_static_sparams(ctx, declrt);
+    if (declrt)
+        argt_inst = resolve_static_sparams(ctx, argt);
+    if (!declrt || !argt_inst) {
+        JL_GC_POP();
+        return jl_cgval_t();
+    }
+    argt = argt_inst;
+    size_t nargt = jl_svec_len(argt);
+
+    rt = declrt;
     if (jl_is_abstract_ref_type(declrt)) {
         declrt = jl_tparam0(declrt);
         if (!verify_ref_type(ctx, declrt, unionall_env, 0, "cfunction")) {
+            JL_GC_POP();
             return jl_cgval_t();
         }
         if (unionall_env)
@@ -8978,39 +9001,15 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
     }
 
     // some sanity checking and check whether there's a vararg
-    size_t nargt = jl_svec_len(argt);
     bool isVa = (nargt > 0 && jl_is_vararg(jl_svecref(argt, nargt - 1)));
     assert(!isVa); (void)isVa;
 
-    jl_array_t *closure_types = NULL;
-    jl_value_t *sigt = NULL; // dispatch-sig = type signature with Ref{} annotations removed and applied to the env
-    jl_svec_t *argt_inst = NULL;
-    JL_GC_PUSH5(&declrt, &sigt, &rt, &closure_types, &argt_inst);
-    // Substitute known static-parameter values into the declared argument
-    // types up front: the ABI and argument-unpacking decisions below must be
-    // made on the same types the call sites use, and `gen_cfun_wrapper` cannot
-    // substitute them itself when `unionall_env` is dropped for the
-    // non-closure case. (A raw `Ref{S}` element would be unpacked as a plain
-    // `jl_value_t*`, while a call site with `S = Any` passes a `jl_value_t**`.)
-    if (unionall_env && sparam_vals) {
-        for (size_t i = 0; i < nargt; i++) {
-            jl_value_t *jargty = jl_svecref(argt, i);
-            if (jl_has_typevar_from_unionall(jargty, unionall_env)) {
-                if (!argt_inst)
-                    argt_inst = jl_svec_copy(argt);
-                jl_svecset(argt_inst, i, jl_instantiate_type_in_env(jargty, unionall_env, jl_svec_data(sparam_vals)));
-            }
-        }
-        if (argt_inst)
-            argt = argt_inst;
-    }
     Type *lrt;
     bool retboxed;
     bool static_rt;
     const std::string err = verify_ccall_sig(
             /* inputs:  */
             rt, (jl_value_t*)argt, unionall_env,
-            sparam_vals,
             &ctx.emission_context,
             /* outputs: */
             lrt, ctx.builder.getContext(),
@@ -9020,9 +9019,6 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
         JL_GC_POP();
         return jl_cgval_t();
     }
-    if (rt != declrt && rt != (jl_value_t*)jl_any_type)
-        jl_temporary_root(ctx, rt);
-
     function_sig_t sig(lrt, rt, retboxed, false, argt, unionall_env, false, CallingConv::C, false, /*cfunction*/true, &ctx.emission_context);
     assert(sig.fargt.size() + sig.sret == sig.fargt_sig.size());
     if (!sig.err_msg.empty()) {
@@ -9047,10 +9043,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
             }
         }
         if (unionall_env && jl_has_typevar_from_unionall(jargty, unionall_env)) {
-            if (sparam_vals)
-                jargty = jl_instantiate_type_in_env(jargty, unionall_env, jl_svec_data(sparam_vals));
-            else
-                approx = true;
+            approx = true;
         }
         jl_svecset(sigt, i + 1, jargty);
     }
@@ -9077,7 +9070,7 @@ static jl_cgval_t emit_cfunction(jl_codectx_t &ctx, jl_value_t *output_type, con
             jl_Module, ctx.emission_context,
             sig, fexpr_val.constant, name,
             declrt, sigt,
-            unionall_env, sparam_vals, &closure_types);
+            unionall_env, &closure_types);
     bool outboxed;
     if (nest) {
         // F is actually an init_trampoline function that returns the real address
@@ -9172,7 +9165,7 @@ const char *jl_generate_ccallable(jl_codegen_output_t &out, jl_value_t *nameval,
                            argtypes, NULL, false, CallingConv::C, false, /*cfunction*/true, &out);
         if (sig.err_msg.empty()) {
             //Safe b/c out holds context lock
-            Function *cw = gen_cfun_wrapper(&out.get_module(), out, sig, ff, name, declrt, sigt, NULL, NULL, NULL);
+            Function *cw = gen_cfun_wrapper(&out.get_module(), out, sig, ff, name, declrt, sigt, NULL, NULL);
             auto alias =
                 GlobalAlias::create(cw->getValueType(), cw->getType()->getAddressSpace(),
                                     GlobalValue::ExternalLinkage, name, cw,

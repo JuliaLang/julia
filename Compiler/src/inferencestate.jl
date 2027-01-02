@@ -1152,14 +1152,20 @@ function sptypes_from_meth_instance(mi::MethodInstance)
             v_egal = false
         elseif v_tvar !== nothing || has_free_typevars(v)
             vᵢ = (temp::UnionAll).var
-            if v_tvar !== nothing
-                v_egal = sparam_definitely_egal_from_spec(vᵢ, sigtypes, mi.specTypes)
-                ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes, v_egal)
-            else
-                ty = rewrap_free_typevars(TypeEq{v}, find_free_typevars(mi.specTypes))
+            if v_tvar !== nothing && sparam_is_undef(mi, i)
+                ty = Bottom
+                undef = true
                 v_egal = false
+            else
+                if v_tvar !== nothing
+                    v_egal = sparam_definitely_egal_from_spec(vᵢ, sigtypes, mi.specTypes)
+                    ty = sptype_for_tvar(vᵢ, v_tvar, sigtypes, mi.specTypes, v_egal)
+                else
+                    ty = rewrap_free_typevars(TypeEq{v}, find_free_typevars(mi.specTypes))
+                    v_egal = false
+                end
+                undef = !v_constrained && !constrains_var(vᵢ, temp.body, MATCH_TYPEOF)
             end
-            undef = !v_constrained && !constrains_var(vᵢ, temp.body, MATCH_TYPEOF)
         elseif isvarargtype(v)
             # this parameter came from `func(..., ::Vararg{T,v})`,
             # so the type is known to be `Int`
