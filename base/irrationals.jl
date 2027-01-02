@@ -60,6 +60,10 @@ AbstractFloat(x::AbstractIrrational) = Float64(x)::Float64
 Float16(x::AbstractIrrational) = Float16(Float32(x)::Float32)
 Complex{T}(x::AbstractIrrational) where {T<:Real} = Complex{T}(T(x))
 
+# see range.jl. Arithmetic on `x` returns a `Float64`, which isn't precise enough for wider floats.
+wide_ref(r::StepRangeLen{T,<:AbstractIrrational}) where {T<:AbstractFloat} =
+    T <: IEEEFloat ? r.ref : convert(T, r.ref)
+
 function _irrational_to_rational_at_current_precision(::Type{T}, x::AbstractIrrational) where {T <: Integer}
     bx = BigFloat(x)
     r = rationalize(T, bx, tol = 0)
@@ -386,7 +390,7 @@ function _twiceprecision_range(r::Union{_BitUnitRange,_BitStepRange})
 end
 _twiceprecision_range(r::StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}}) = r
 
-for R in (_BitUnitRange, _BitStepRange), op in (:+, :-)
+for R in (_BitUnitRange, _BitStepRange), op in (:+, :-, :*)
     @eval begin
         Broadcast.broadcasted(style::Broadcast.DefaultArrayStyle{1}, ::typeof($op), r::$R, x::AbstractIrrational) =
             broadcasted(style, $op, _twiceprecision_range(r), x)
@@ -394,20 +398,13 @@ for R in (_BitUnitRange, _BitStepRange), op in (:+, :-)
             broadcasted(style, $op, x, _twiceprecision_range(r))
     end
 end
-
-# `*` and `/` split the new step for the length of the range, which broadcasting does not
+Broadcast.broadcasted(style::Broadcast.DefaultArrayStyle{1}, ::typeof(/), r::Union{_BitUnitRange,_BitStepRange}, x::AbstractIrrational) =
+    broadcasted(style, /, _twiceprecision_range(r), x)
+# There is no `\` for `TwicePrecision`
 for R in (Union{_BitUnitRange,_BitStepRange},
           StepRangeLen{Float64,TwicePrecision{Float64},TwicePrecision{Float64}})
-    @eval begin
-        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(*), x::AbstractIrrational, r::$R) =
-            x * _twiceprecision_range(r)
-        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(*), r::$R, x::AbstractIrrational) =
-            _twiceprecision_range(r) * x
-        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(/), r::$R, x::AbstractIrrational) =
-            _twiceprecision_range(r) / x
-        Broadcast.broadcasted(::Broadcast.DefaultArrayStyle{1}, ::typeof(\), x::AbstractIrrational, r::$R) =
-            _twiceprecision_range(r) / x
-    end
+    @eval Broadcast.broadcasted(style::Broadcast.DefaultArrayStyle{1}, ::typeof(\), x::AbstractIrrational, r::$R) =
+        broadcasted(style, /, _twiceprecision_range(r), x)
 end
 
 # align along = for nice Array printing

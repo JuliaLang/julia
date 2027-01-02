@@ -1185,3 +1185,18 @@ end
     @test sizehint!(set, 1; shrink = true) === set
     @test sizehint!(set, 1; shrink = false) === set
 end
+
+@testset "zeros in ranges of narrow floats as elements of a set" begin
+    # the index of the zero is wrong if the step is rounded to the type of the elements
+    for r in (range(Float16(-3), Float16(7), 10001), range(Float16(-3), Float16(7), 1000001),
+              StepRangeLen{Float16}(0.5, -2.0040883402140367e-5, 26817), LinRange{Float16}(-1, 1, 100001))
+        z = only(unique(filter(iszero, r)))
+        @test z in r && -z in r
+        @test issubset([z], r) && !issubset([-z], r)
+        @test !isdisjoint([z], r) && isdisjoint([-z], r)
+        @test isequal(intersect([z, -z], r), [z])
+    end
+    # there can be zeros of both signs
+    r = StepRangeLen{Float16}(-1e-10, 1e-10, 3)
+    @test issubset([0.0, -0.0], r)
+end

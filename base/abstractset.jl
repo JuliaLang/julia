@@ -21,10 +21,12 @@ _in_set(x, r::AbstractRange) = x !== missing && (x in r)::Bool
 function _in_set(x::Real, r::AbstractRange{<:Real})
     x in r || return false
     iszero(x) || return true
-    # `in` ignores the sign of a zero, so compare with the zero in `r`
+    # `in` ignores the sign of a zero, so compare with the zeros in `r`
     eltype(r) <: Integer && return isequal(x, zero(eltype(r)))
-    i = iszero(step(r)) ? 0 : round(Integer, (x - first(r)) / step(r))
-    return isequal(x, r[begin + i])
+    f, st = _first_and_step(r)
+    n = iszero(st) ? 1 : _nearest_index((x - f) / st + 1, length(r))
+    # like `in`, look at the neighbours: they can round to zero, too, but to one of the other sign
+    return any(i -> isequal(x, r[begin - 1 + i]), max(n - 1, 1):min(n + 1, length(r)))
 end
 _in_set(itr) = Fix2(_in_set, itr)
 
@@ -662,8 +664,9 @@ isdisjoint(a) = Fix2(isdisjoint, a)
 _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T = invoke(isdisjoint, Tuple{Any,Any}, a, b)
 
 function _overlapping_range_isdisjoint(a::AbstractRange{T}, b::AbstractRange{T}) where T<:Integer
-    if abs(step(a)) == abs(step(b))
-        return mod(minimum(a), step(a)) != mod(minimum(b), step(a))
+    sa, sb = step_divisor(a), step_divisor(b)
+    if abs(sa) == abs(sb)
+        return mod(minimum(a), sa) != mod(minimum(b), sa)
     else
         return invoke(isdisjoint, Tuple{Any,Any}, a, b)
     end

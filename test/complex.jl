@@ -1173,6 +1173,18 @@ end
     end
 end
 
+@testset "left division of unsigned complex numbers by $T" for T in (UInt8, UInt, UInt128)
+    a, b = Complex{T}(3, 1), Complex{T}(1, 2)
+    @test 2 \ a === 0x02 \ a === 1.5 + 0.5im
+    @test 2.0f0 \ a isa Complex{promote_type(T, Float32)}
+    @test 2.0f0 \ a == big(2) \ a == 1.5 + 0.5im
+    @test b \ 5 === b \ T(5) === 1.0 - 2.0im
+    @test b \ (4 + 3im) === (1 + 2im) \ Complex{T}(4, 3) === b \ Complex{T}(4, 3) === 2.0 - 1.0im
+    @test b \ (-4 - 3im) === (-1 - 2im) \ Complex{T}(4, 3) === -2.0 + 1.0im
+    @test (-2) \ a === -1.5 - 0.5im
+    @test [2, 4] .\ [a, a] == [1.5 + 0.5im, 0.75 + 0.25im]
+end
+
 @testset "complex^real, issue #14342" begin
     for T in (Float32, Float64, BigFloat), p in (T(-21//10), -21//10)
         z = T(2)+0im
