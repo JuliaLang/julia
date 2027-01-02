@@ -3159,12 +3159,26 @@ julia> filter!(isodd, Vector(1:10))
 ```
 """
 function filter!(f, a::AbstractVector)
+    # skip the leading elements that stay where they are
     j = firstindex(a)
-    for ai in a
+    next = iterate(a)
+    while next !== nothing
+        ai, state = next
+        f(ai)::Bool || break
+        j = nextind(a, j)
+        next = iterate(a, state)
+    end
+    next === nothing && return a
+    # Elements are overwritten from here on, so if `a` cannot be shrunk, throw now, while
+    # it is still intact. Otherwise, deleting an empty range does nothing.
+    a isa Vector || deleteat!(a, j:j-1)
+    next = iterate(a, next[2])
+    while next !== nothing
+        ai, state = next
         @inbounds a[j] = ai
         j = ifelse(f(ai)::Bool, nextind(a, j), j)
+        next = iterate(a, state)
     end
-    j > lastindex(a) && return a
     if a isa Vector
         resize!(a, j-1)
         sizehint!(a, j-1)
