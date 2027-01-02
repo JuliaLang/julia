@@ -127,13 +127,18 @@ end
 # 1. Push our own frame
 # 2. If there is a linetable, recurse on edges there (and not the linetable)
 # 3. Recurse on any of our own edges
-function _add_di_frames!(frames, pointer, di::Core.DebugInfo, pc::Int)
+#
+# Inference puts the MethodInstance in `di.def`. Otherwise `di.def` is a Symbol, such as the
+# file, and the frame belongs to `mi`, or to a macro expansion if `mi` is `nothing`.
+function _add_di_frames!(frames, pointer, di::Core.DebugInfo, pc::Int,
+                         mi::Union{MethodInstance, Nothing}=nothing)
     @assert pc > 0 "invalid pc"
+    def = di.def isa Symbol ? mi : di.def
     push!(frames, StackFrame(
-        di.def isa Symbol ? Symbol("macro expansion") : IRShow.method_name(di.def),
+        def === nothing ? Symbol("macro expansion") : IRShow.method_name(def),
         IRShow.debuginfo_file(di),
         @ccall(jl_cdi_firstxy(di::Any, pc::Int32)::NTuple{2, Int32})[1],
-        di.def isa Core.MethodInstance ? di.def : nothing,
+        def isa MethodInstance ? def : nothing,
         false, # we can assume C frames aren't inlined into julia
         !isempty(frames),
         pointer,
@@ -191,7 +196,7 @@ Base.@constprop :none function lookup(pointer::Ptr{Cvoid})
         end
     else
         out = Vector{StackFrame}()
-        _add_di_frames!(out, pointer, di, pc)
+        _add_di_frames!(out, pointer, di, pc, Base.get_ci_mi(frames[end][4]::CodeInstance))
         reverse!(out)
     end
     return out
