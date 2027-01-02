@@ -1680,7 +1680,8 @@ function rewrap_free_typevars(@nospecialize(t), pre=Core.svec())
     isvarargtype(t) && return t
     fv = find_free_typevars(t)
     for i in length(fv):-1:1
-        v = fv[i]::TypeVar
+        v = fv[i]
+        v isa TypeVar || continue # a deferred type application (`Core.TypeApp`)
         wrap = true
         for p in pre
             if p === v

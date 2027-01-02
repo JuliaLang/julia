@@ -3397,6 +3397,33 @@ for T in (Union{Int, Vector{Vector{C}} where C}, Union{Int, Vector{Vector{C}} wh
 end
 @test string(Union{Int64, Vector{Vector{C}} where C}) == "Union{Int64, Vector{Vector{C}} where C}"
 
+# Looking for an alias must not take exponential time to match the typevars of two types
+@testset "aliases with a typevar in several unions" begin
+    E{T} = NTuple{2,NTuple{2,Union{Nothing,T}}}
+    str = "Tuple{Tuple{Union{Nothing, T}, Union{Nothing, T}}, Tuple{Union{Nothing, T}, Union{Nothing, T}}}"
+    for (name, A) in ("Vector" => Vector, "AbstractMatrix" => AbstractMatrix,
+                      "VecOrMat" => VecOrMat, "StridedVector" => StridedVector)
+        @test string(A{E{T}} where T) == "$name{$str} where T"
+        @test startswith(repr("text/plain", A{E{T}} where T), "$name{$str} where T (alias for ")
+        x = Union{Nothing, A{E{T}}} where T
+        @test string(x) == repr("text/plain", x) == "Union{Nothing, $name{$str}} where T"
+        # only creating this type takes too long for `VecOrMat` in a build with assertions
+        A === VecOrMat && continue
+        @test string(Union{Nothing, A{E{T}} where T}) == "Union{Nothing, $name{$str} where T}"
+    end
+    @test string(Vector{Tuple{Vararg{Tuple{Vararg{Union{Nothing,T}}}}}} where T) ==
+        "Vector{Tuple{Vararg{Tuple{Vararg{Union{Nothing, T}}}}}} where T"
+    f(::Vector{E{T}} where T) = 1
+    @test occursin("(::Vector{$str} where T)", repr(only(methods(f))))
+end
+let T = TypeVar(:T), V = TypeVar(:V, Core.TypeApp(Ref, Int))
+    # `T` is free in one member of the union, and has a `where` in the other
+    @test string(UnionAll(T, Union{Matrix{T}, UnionAll(T, Vector{T})})) == "Union{Matrix{T}, Vector} where T"
+    # the bound of a typevar is a deferred type application
+    @test startswith(string(Vector{V}), "Vector{V}")
+    @test startswith(string(Union{Nothing, Set{V}, Vector{Int}}), "Union{Nothing, Set{V<:")
+end
+
 @test sprint(show, :(./)) == ":((./))"
 @test sprint(show, :((.|).(.&, b))) == ":((.|).((.&), b))"
 
