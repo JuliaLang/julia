@@ -13,10 +13,12 @@ mutable struct CachedTOMLDict
     mtime::Float64
     size::Int64
     hash::UInt32
+    time::Float64 # when the file was read
     d::Dict{String, Any}
 end
 
 function CachedTOMLDict(p::TOML.Parser, path::String)
+    t = time()
     s = stat(path)
     content = read(path)
     crc32 = _crc32c(content)
@@ -28,26 +30,28 @@ function CachedTOMLDict(p::TOML.Parser, path::String)
         s.mtime,
         s.size,
         crc32,
+        t,
         d,
    )
 end
 
 function get_updated_dict(p::TOML.Parser, f::CachedTOMLDict)
+    t = time()
     s = stat(f.path)
-    # note, this might miss very rapid in-place updates, such that mtime is
-    # identical but that is solvable by not doing in-place updates, and not
-    # rapidly changing these files
-    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size
+    # Some file systems store the time in units of up to 2 seconds. So if the file had just been
+    # changed when it was read, it can have been changed again and still have the same `mtime`.
+    if s.inode != f.inode || s.mtime != f.mtime || f.size != s.size || f.time - f.mtime < 2
         content = read(f.path)
         new_hash = _crc32c(content)
         if new_hash != f.hash
-            f.inode = s.inode
-            f.mtime = s.mtime
-            f.size = s.size
-            f.hash = new_hash
             TOML.reinit!(p, String(content); filepath=f.path)
-            return f.d = TOML.parse(p)
+            f.d = TOML.parse(p) # if this throws, the next call has to try again
+            f.hash = new_hash
         end
+        f.inode = s.inode
+        f.mtime = s.mtime
+        f.size = s.size
+        f.time = t
     end
     return f.d
 end
@@ -73,14 +77,16 @@ function parsed_toml(project_file::AbstractString, toml_cache::TOMLCache, toml_l
         # A file is checked for changes once during a load or a precompile session.
         stack = cached_env_stack()
         checked = stack !== nothing && project_file in stack.parsed_toml
-        stack === nothing || checked || push!(stack.parsed_toml, project_file)
         d = get(toml_cache.d, project_file, nothing)
         if d === nothing
             d = CachedTOMLDict(toml_cache.p, project_file)
             toml_cache.d[project_file] = d
-            return d.d
+        elseif !checked
+            get_updated_dict(toml_cache.p, d)
         end
-        return checked ? d.d : get_updated_dict(toml_cache.p, d)
+        # only now, as a file that can't be parsed has to throw each time
+        stack === nothing || checked || push!(stack.parsed_toml, project_file)
+        return d.d
     end
 end
 

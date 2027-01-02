@@ -4132,3 +4132,37 @@ end
         end
     end
 end
+
+@testset "changes of a cached TOML file" begin
+    mktempdir() do dir
+        file = joinpath(dir, "Project.toml")
+        cache = Base.TOMLCache(Base.TOML.Parser{nothing}())
+        parsed() = Base.parsed_toml(file, cache, ReentrantLock())
+        # Give each version of the file the same `mtime`, like changes in quick succession on a
+        # file system that stores full seconds. It is in the future, so that the test does not
+        # depend on the speed of the machine.
+        t = ceil(time()) + 1000
+        function write_at_t(str)
+            write(file, str)
+            io = Base.Filesystem.open(file, Base.JL_O_RDWR)
+            Base.Filesystem.futime(io, t, t)
+            close(io)
+        end
+        write_at_t("a = 1")
+        @test parsed() == Dict("a" => 1)
+        write_at_t("a = 2")
+        @test mtime(file) == t
+        @test parsed() == Dict("a" => 2)
+        # A file that can't be parsed throws each time
+        write_at_t("a = ")
+        @test_throws Base.TOML.ParserError parsed()
+        @test_throws Base.TOML.ParserError parsed()
+        # also within one load, which checks each file once
+        Base.ScopedValues.with(Base.SESSION_ENV_STACK => Base.EnvironmentStack()) do
+            @test_throws Base.TOML.ParserError parsed()
+            @test_throws Base.TOML.ParserError parsed()
+        end
+        write_at_t("a = 3")
+        @test parsed() == Dict("a" => 3)
+    end
+end
