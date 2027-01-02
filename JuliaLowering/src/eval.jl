@@ -117,6 +117,7 @@ function lower_step(iter::LoweringIterator, mod::Module, world::UInt,
         ex = top_ex
     end
 
+    set_toplevel_loc(ex)
     k = head(ex)
     if k !== :toplevel && k !== :module
         ex = rebase_layers(ex, mod)
@@ -166,6 +167,25 @@ function _error_to_throw(ex)
     @mknode(ex; head=:call, children=Syntax[
         newleaf(ex, :value, Core.throw), newleaf(ex, :value, exc)])
 end
+
+# The runtime names this location in crash reports and in the warning for a
+# deprecated binding.  `jl_eval_thunk` sets it for the code that it runs, but `st`
+# may run macros before there is a thunk.
+function set_toplevel_loc(st::SyntaxTree)
+    loc = first_linenode(st)
+    file = loc.file
+    (loc.line > 0 && file isa Symbol) || return
+    # Symbols are never freed, so the name stays valid
+    set_toplevel_loc(Base.unsafe_convert(Ptr{UInt8}, file), loc.line % Cint)
+end
+function set_toplevel_loc(file::Ptr{UInt8}, line::Cint)
+    unsafe_store!(cglobal(:jl_filename, Ptr{UInt8}), file, :monotonic)
+    unsafe_store!(cglobal(:jl_lineno, Cint), line, :monotonic)
+    nothing
+end
+get_toplevel_loc() =
+    (unsafe_load(cglobal(:jl_filename, Ptr{UInt8}), :monotonic),
+     unsafe_load(cglobal(:jl_lineno, Cint), :monotonic))
 
 function coverage_visit_line(mod, st)
     Base.JLOptions().code_coverage == 0 && return
@@ -841,6 +861,16 @@ __script_entry_end_module(mod::Module) =
 
 function _eval(mod::Module, iter::LoweringIterator,
                error_compat::Bool, softscope::Bool)
+    last_loc = get_toplevel_loc()
+    try
+        return _eval_steps(mod, iter, error_compat, softscope)
+    finally
+        set_toplevel_loc(last_loc...)
+    end
+end
+
+function _eval_steps(mod::Module, iter::LoweringIterator,
+                     error_compat::Bool, softscope::Bool)
     modules = Module[mod]
     result = nothing
     while true

@@ -1537,6 +1537,21 @@ let exename = `$(Base.julia_cmd()) --startup-file=no --color=no`
             (true, "true", "")
     end
 
+    # a deprecated macro is looked up before the code around it runs
+    let code = """
+        module Foo
+            macro new(x) esc(x) end
+            Base.@deprecate_binding var"@old" var"@new"
+        end
+
+        f(x) = Foo.@old x
+        f(true)
+        """
+
+        @test readchomperrors(`$exename -E "$code" --depwarn=yes`) ==
+            (true, "true", "WARNING: Use of Foo.@old is deprecated, use @new instead.\n  likely near none:6")
+    end
+
     # --inline
     @test readchomp(`$exename -E "Bool(Base.JLOptions().can_inline)"`) == "true"
     @test readchomp(`$exename --inline=yes -E "Bool(Base.JLOptions().can_inline)"`) == "true"
