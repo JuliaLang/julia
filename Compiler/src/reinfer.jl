@@ -340,6 +340,10 @@ function verify_method(codeinst::CodeInstance, validation_world::UInt, workspace
                             min_valid2 = min_world(wr)
                             max_valid2 = max_world(wr)
                         end
+                    elseif initial.callees[j+1] isa Core.TooManyMatches
+                        lim = (initial.callees[j+1]::Core.TooManyMatches).limit
+                        min_valid2, max_valid2 = verify_too_many_matches(edge, lim, world, workspace, initial.image)
+                        j += 2
                     else
                         callee = initial.callees[j+1]
                         if callee isa Core.MethodTable
@@ -774,6 +778,20 @@ function verify_call_lookup(@nospecialize(sig), lim::Int, world::UInt, workspace
         workspace.lookups[sig] = VerifyMethodLookup(lim, world, result, minworld[], maxworld[], has_ambig[])
     end
     return result, minworld[], maxworld[], has_ambig[]
+end
+
+# Inference gave up on a call to `sig` since more than `lim` methods matched. The code is correct
+# in any world, but reject it if fewer match now, since inferring it again could give better code.
+# All methods the image was built with are present, so only look if some method was deleted.
+function verify_too_many_matches(@nospecialize(sig), lim::Int, world::UInt, workspace::VerifyMethodWorkspace, image::UInt)
+    if ccall(:jl_any_method_deleted, Cint, ()) != 0 && sig_contributors_world(sig, Core.methodtable, image) == 0
+        result, _, _, _ = verify_call_lookup(sig, lim, world, workspace, true)
+        if result !== nothing
+            empty!(workspace.matches)
+            return UInt(1), UInt(0)
+        end
+    end
+    return UInt(1), typemax(UInt)
 end
 
 # Return true if a call to `sig` was the same matches as `expecteds` when run in `world` as it was in `image`.

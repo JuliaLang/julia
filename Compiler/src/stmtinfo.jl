@@ -64,7 +64,8 @@ inference_proof(result::SemiConcreteResult) = something(result.proof, result.edg
 edge_sig_hash(sig::Type) = ccall(:jl_type_hash, UInt, (Any,), sig)
 
 # Deduplicates pairs of a signature and its target, grouping the signatures by target. All
-# missing-method edges have the same target, so group those by signature hash instead.
+# missing-method edges have the same target, so group those by signature hash instead. The same
+# goes for edges with too many matches, where the limit keeps the two kinds apart.
 struct EdgeCacheIdDict
     # Most groups have one signature, stored bare. A second one promotes it to a `Vector{Any}`.
     groups::IdDict{Any,Any}
@@ -73,7 +74,8 @@ end
 
 # Returns whether the edge was not in the cache yet.
 function record_invoke_edge!(cache::EdgeCacheIdDict, @nospecialize(signature), @nospecialize(target))
-    key = target === Core.methodtable ? edge_sig_hash(signature) : target
+    key = target === Core.methodtable ? edge_sig_hash(signature) :
+        target isa TooManyMatches ? (edge_sig_hash(signature), target.limit) : target
     signatures = get(cache.groups, key, nothing)
     if signatures === nothing
         cache.groups[key] = signature
@@ -299,9 +301,9 @@ function add_method_match_proofs!(edges::Vector{Any}, info::MethodMatchInfo,
     return nothing
 end
 
-function has_missing_edge(edges::Vector{Any}, @nospecialize(atype))
+function has_paired_edge(edges::Vector{Any}, @nospecialize(atype), @nospecialize(target))
     for i in 2:length(edges)
-        edges[i] === Core.methodtable && edges[i-1] == atype && return true
+        edges[i] === target && edges[i-1] == atype && return true
     end
     return false
 end
@@ -315,7 +317,7 @@ function _add_edges_impl(edges::Vector{Any}, info::MethodMatchInfo, mi_edge::Boo
             new_lookup = !(key in seen)
             new_lookup && push!(seen, key)
         end
-        if new_lookup || !has_missing_edge(edges, info.atype)
+        if new_lookup || !has_paired_edge(edges, info.atype, Core.methodtable)
             push!(edges, info.atype, Core.methodtable)
         end
     end
