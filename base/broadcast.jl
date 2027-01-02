@@ -984,7 +984,10 @@ end
     # Typically, we must independently execute bc for every storage location in `dest`, but:
     # IF we're in the common no-op identity case with no nested args (like `dest .= val`),
     if bc.f === identity && bc.args isa Tuple{Any} && isflat(bc)
-        # THEN we can just extract the argument and `fill!` the destination with it
+        # THEN we can just extract the argument and `fill!` the destination with it,
+        # unless there is nothing to assign: `fill!` always converts the value, which may throw.
+        # (`length(dest)` can overflow to 0 for huge sparse arrays, so check the axes instead)
+        any(isempty, axes(dest)) && return dest
         return fill!(dest, bc.args[1][])
     else
         # Otherwise, fall back to the default implementation like above

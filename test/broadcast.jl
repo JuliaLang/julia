@@ -758,6 +758,29 @@ end
     @test_throws Base.CanonicalIndexError A[2] .= 0
 end
 
+@testset "issue #34002: scalar .= into an empty array converts nothing" begin
+    for A in (Int[], zeros(2, 0), falses(0, 3), view([1, 2], 1:0)), x in (missing, "a", Ref(missing), fill(missing))
+        @test (A .= x) === A
+        @test broadcast!(identity, A, x) === A
+    end
+    a = [1, 2]
+    a[Int[]] .= missing
+    @test a == [1, 2]
+    @test_throws MethodError a .= missing
+    @test_throws MethodError fill(1) .= missing
+
+    # not empty, although its length overflows to 0
+    struct Huge34002 <: AbstractMatrix{Int}
+        val::Base.RefValue{Int}
+    end
+    Base.size(::Huge34002) = (typemax(Int) ÷ 2 + 1, 4)
+    Base.fill!(A::Huge34002, x) = (A.val[] = x; A)
+    A = Huge34002(Ref(1))
+    @test length(A) == 0
+    A .= 2
+    @test A.val[] == 2
+end
+
 # Issue #22180
 @test convert.(Any, [1, 2]) == [1, 2]
 
