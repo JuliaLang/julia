@@ -40,34 +40,39 @@
                     (car ex_rest)
                     (make-and expr (car ex_rest))))))))
 
-(define (add-init arg arg2 expr)
-  (if (eq? arg arg2) expr
-      `(block (= ,arg2 ,arg) ,expr)))
+;; look ahead from a scalar comparison to the rest of its chain, `e` = (op b op c .op d ...).
+;; the last operand of the scalar comparisons (c) is also an argument to an eager (dot) op,
+;; so make sure we don't skip the initialization of its variable by short-circuiting.
+;; returns (inits . e), with the operand replaced by its variable
+(define (init-dotop-arg e)
+  (cond ((or (dotop-named? (car e)) (not (length> e 2)))
+         (cons '() e))
+        ((not (dotop-named? (caddr e)))
+         (let ((next (init-dotop-arg (cddr e))))
+           (cons (car next) (list* (car e) (cadr e) (cdr next)))))
+        ((or (not (pair? (cadr e))) (ssavalue? (cadr e)))
+         (cons '() e))
+        (else
+         (let ((s (make-ssavalue)))
+           (cons `((= ,s ,(cadr e)))
+                 (list* (car e) s (cddr e)))))))
 
 ;; generate first comparison call, converting e.g. (a < b < c)
 ;; to ((call < a b) b < c)
 (define (compare-one e)
   (let* ((arg   (caddr e))
-         (arg2  (if (and (pair? arg)
-                         (pair? (cdddr e)))
-                    (make-ssavalue) arg)))
-    (if (and (not (dotop-named? (cadr e)))
-             (length> e 5)
-             (pair? (cadddr (cdr e)))
-             (dotop-named? (cadddr (cddr e))))
-        ;; look ahead: if the 2nd argument of the next comparison is also
-        ;; an argument to an eager (dot) op, make sure we don't skip the
-        ;; initialization of its variable by short-circuiting
-        (let ((s (make-ssavalue)))
-          (cons `(block
-                  ,@(if (eq? arg arg2) '() `((= ,arg2 ,arg)))
-                  (= ,s ,(cadddr (cdr e)))
-                  (call ,(cadr e) ,(car e) ,arg2))
-                (list* arg2 (cadddr e) s (cddddr (cdr e)))))
-        (cons
-         (add-init arg arg2
-                   `(call ,(cadr e) ,(car e) ,arg2))
-         (cons arg2 (cdddr e))))))
+         (rest  (cdddr e))
+         (arg2  (if (and (pair? arg) (not (ssavalue? arg)) (pair? rest))
+                    (make-ssavalue) arg))
+         (next  (if (or (null? rest) (dotop-named? (cadr e)))
+                    (cons '() rest)
+                    (init-dotop-arg rest)))
+         (inits (if (eq? arg arg2)
+                    (car next)
+                    (cons `(= ,arg2 ,arg) (car next))))
+         (expr  `(call ,(cadr e) ,(car e) ,arg2)))
+    (cons (if (null? inits) expr `(block ,@inits ,expr))
+          (cons arg2 (cdr next)))))
 
 ;; convert a series of scalar comparisons into && expressions
 (define (expand-scalar-compare e)
