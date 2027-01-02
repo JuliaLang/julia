@@ -5091,6 +5091,33 @@ end
     end
 end
 
+# A package is not loaded with its own version of a dependency if another task has loaded another version
+# while the package was compiled, but is compiled again for that one
+@testset "loading another version of a dependency at the same time" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        signal = joinpath(depot, "signal")
+        dep = ("SharedPkg", "c2700000-0000-0000-0000-000000000001", String[])
+        project_path = write_precompile_env(depot, [dep, ("BlockingPkg", "c2700000-0000-0000-0000-000000000002", ["SharedPkg"])])
+        write_blocking_pkg(depot, "BlockingPkg", ["SharedPkg"], started, signal)
+        other_project_path = write_precompile_env(joinpath(depot, "other"), [dep])
+        with_precompile_env(depot, project_path) do
+            t = @async Base.require(Main, :BlockingPkg)
+            local shared
+            try
+                wait_until(() -> isfile(started) || istaskdone(t))
+                Base.set_active_project(other_project_path)
+                shared = Base.require(Main, :SharedPkg)
+            finally
+                touch(signal)
+            end
+            pkg = fetch(t)
+            @test @invokelatest(getglobal(pkg, :SharedPkg)) === shared
+            @test Base.pkgorigins[Base.PkgId(pkg)].cachepath !== nothing # not loaded from source
+        end
+    end
+end
+
 # A run keeps the cache files of another environment that is active when a package has been compiled
 @testset "precompilepkgs while another environment is active" begin
     mkdepottempdir() do depot
