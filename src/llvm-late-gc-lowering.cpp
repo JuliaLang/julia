@@ -2491,41 +2491,62 @@ bool LateLowerGCFrame::CleanupIR(Function &F, State *S, bool *CFGModified) {
     return ChangesMade;
 }
 
-// Compute the set of all objects that are live in from all predecessors
+// Compute the set of all objects that are live in from all predecessors. `LiveOuts` has the
+// objects that are live out of the predecessors without a safepoint.
 // TODO: reset any slots that contain values which are only live from some predecessors
-static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveIn, State &S)
+static void AddInPredecessorLiveOuts(BasicBlock *BB, LargeSparseBitVector &LiveIn, State &S,
+                                     const DenseMap<BasicBlock *, LargeSparseBitVector> &LiveOuts)
 {
+    // Nothing is live at function entry, which has no predecessors
     bool First = true;
-    std::set<BasicBlock *> Visited;
-    SmallVector<BasicBlock *, 0> WorkList;
-    WorkList.push_back(BB);
-    while (!WorkList.empty()) {
-        BB = &*WorkList.back();
-        WorkList.pop_back();
-        // Nothing is live at function entry
-        if (BB == &S.F->getEntryBlock()) {
-            LiveIn.clear();
-            return;
+    for (BasicBlock *Pred : predecessors(BB)) {
+        const BBState &PredBBS = S.BBStates[Pred];
+        const LargeSparseBitVector *LiveOut;
+        if (PredBBS.HasSafepoint) {
+            LiveOut = &S.LiveSets[PredBBS.LastSafepoint];
+        } else {
+            auto It = LiveOuts.find(Pred);
+            if (It == LiveOuts.end())
+                continue; // Not visited yet, or unreachable
+            LiveOut = &It->second;
         }
-        for (BasicBlock *Pred : predecessors(BB)) {
-            if (!Visited.insert(Pred).second)
+        if (First) {
+            LiveIn = *LiveOut;
+            First = false;
+        } else {
+            LiveIn &= *LiveOut;
+        }
+        if (LiveIn.empty()) // Just a compiler performance optimization
+            return;
+    }
+}
+
+// Compute the set of all objects that are live out of each reachable block without a
+// safepoint. No GC frame stores are placed in these blocks, so it is the same set that is
+// live in from their predecessors.
+static DenseMap<BasicBlock *, LargeSparseBitVector> ComputeLiveOutsWithoutSafepoint(State &S)
+{
+    // Iterate to the greatest fixpoint. In reverse post-order, only a back edge can come from a
+    // block that was not visited yet. The first pass ignores those edges, and later passes can
+    // only remove objects from the sets.
+    DenseMap<BasicBlock *, LargeSparseBitVector> LiveOuts;
+    ReversePostOrderTraversal<Function *> RPOT(S.F);
+    bool Changed = true;
+    while (Changed) {
+        Changed = false;
+        for (BasicBlock *BB : RPOT) {
+            if (S.BBStates[BB].HasSafepoint)
                 continue;
-            if (!S.BBStates[Pred].HasSafepoint) {
-                WorkList.push_back(Pred);
-                continue;
-            } else {
-                int LastSP = S.BBStates[Pred].LastSafepoint;
-                if (First) {
-                    LiveIn |= S.LiveSets[LastSP];
-                    First = false;
-                } else {
-                    LiveIn &= S.LiveSets[LastSP];
-                }
-                if (LiveIn.empty()) // Just a compiler performance optimization
-                    return;
+            LargeSparseBitVector LiveOut;
+            AddInPredecessorLiveOuts(BB, LiveOut, S, LiveOuts);
+            auto [It, Inserted] = LiveOuts.try_emplace(BB);
+            if (Inserted || It->second != LiveOut) {
+                It->second = std::move(LiveOut);
+                Changed = true;
             }
         }
     }
+    return LiveOuts;
 }
 
 void LateLowerGCFrame::PlaceGCFrameStore(State &S, unsigned R, unsigned MinColorRoot,
@@ -2566,12 +2587,13 @@ void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *G
 void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
                                           ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame)
 {
+    const auto LiveOuts = ComputeLiveOutsWithoutSafepoint(S);
     for (auto &BB : *S.F) {
         const BBState &BBS = S.BBStates[&BB];
         if (!BBS.HasSafepoint)
             continue;
         LargeSparseBitVector LiveIn;
-        AddInPredecessorLiveOuts(&BB, LiveIn, S);
+        AddInPredecessorLiveOuts(&BB, LiveIn, S, LiveOuts);
         const LargeSparseBitVector *LastLive = &LiveIn;
         for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
             const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];

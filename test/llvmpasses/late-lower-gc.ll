@@ -671,6 +671,44 @@ join:
   ret void
 }
 
+; `%header` and `%latch` have no safepoint, and form a loop with two entries. `%a` is in the GC
+; frame on every path through them and isn't stored again. `%b` is only stored in `%left`, so
+; `%exit` has to store it for the path from `%top` through `%latch`.
+define void @blocks_without_safepoint(i1 %c1, i1 %c2) {
+top:
+; CHECK-LABEL: @blocks_without_safepoint
+; CHECK: %gcframe = call ptr @julia.new_gc_frame(i32 2)
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %a = call ptr addrspace(10) @jl_box_int64(i64 signext 1)
+; CHECK: [[GEPA:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTA:[0-9]+]])
+; CHECK-NEXT: store ptr addrspace(10) %a, ptr [[GEPA]]
+; CHECK-NEXT: %b = call ptr addrspace(10) @jl_box_int64
+  %b = call ptr addrspace(10) @jl_box_int64(i64 signext 2)
+  br i1 %c1, label %left, label %latch
+
+left:
+; CHECK: left:
+; CHECK-NEXT: [[GEPB1:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTB:[0-9]+]])
+; CHECK-NEXT: store ptr addrspace(10) %b, ptr [[GEPB1]]
+; CHECK-NEXT: call void @jl_safepoint()
+  call void @jl_safepoint()
+  br label %header
+
+header:
+  br i1 %c2, label %latch, label %exit
+
+latch:
+  br label %header
+
+exit:
+; CHECK: exit:
+; CHECK-NEXT: [[GEPB2:%.*]] = call ptr @julia.get_gc_frame_slot(ptr %gcframe, i32 [[SLOTB]])
+; CHECK-NEXT: store ptr addrspace(10) %b, ptr [[GEPB2]]
+; CHECK-NEXT: call void @boxed_simple(ptr addrspace(10) %a, ptr addrspace(10) %b)
+  call void @boxed_simple(ptr addrspace(10) %a, ptr addrspace(10) %b)
+  ret void
+}
+
 attributes #10 = { nounwind willreturn memory(argmem: read) "julia.safepoint" }
 attributes #11 = { nounwind willreturn memory(read) "julia.safepoint" }
 attributes #12 = { nounwind willreturn memory(argmem: read) }
