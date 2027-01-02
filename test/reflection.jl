@@ -1592,6 +1592,8 @@ for T in (NamedTuple, NamedTuple{(:a,)}, NamedTuple{(:a,),<:Tuple{Any}}, NamedTu
 end
 @test Base.ismutationfree(@NamedTuple{a::Int})
 @test Base.isidentityfree(@NamedTuple{a::Int})
+@test !Base.isidentityfree(Core.SimpleVector)
+@test !Base.isidentityfree(Some{Core.SimpleVector})
 
 module TestNames
 
