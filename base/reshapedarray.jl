@@ -396,8 +396,10 @@ end
 
 _checkcontiguous(::Type{Bool}, A::AbstractArray) = false
 # `strides(A::DenseArray)` calls `size_to_strides` by default.
-# Thus it's OK to assume all `DenseArray`s are contiguously stored.
+# Thus it's OK to assume all `DenseArray`s are contiguously stored,
+# except for an `AtomicMemory` with a lock or padding for each element.
 _checkcontiguous(::Type{Bool}, A::DenseArray) = true
+_checkcontiguous(::Type{Bool}, A::AtomicMemory) = elsize(A) == aligned_sizeof(eltype(A))
 _checkcontiguous(::Type{Bool}, A::ReshapedArray) = _checkcontiguous(Bool, parent(A))
 _checkcontiguous(::Type{Bool}, A::FastContiguousSubArray) = _checkcontiguous(Bool, parent(A))
 

@@ -1101,3 +1101,16 @@ end
     @test isvalid(mi1)
     @test isvalid(mi2)
 end
+
+@testset "strides of a reinterpreted AtomicMemory" begin
+    mem = AtomicMemory{NTuple{4,Int}}(undef, 2) # has a lock before each element
+    @atomic mem[1] = (1, 2, 3, 4)
+    @atomic mem[2] = (5, 6, 7, 8)
+    a = reinterpret(Int, mem)
+    @test_throws ArgumentError strides(a)
+    @test_throws ArgumentError strides(reshape(a, 2, 4))
+    a = reinterpret(reshape, Int, mem)
+    @test strides(a) == (1, Base.elsize(mem) ÷ sizeof(Int))
+    @test GC.@preserve(mem, unsafe_load(pointer(a, 5))) == 5
+    @test strides(reinterpret(Int, AtomicMemory{NTuple{2,Int}}(undef, 2))) == (1,) # no lock
+end
