@@ -1749,6 +1749,55 @@ Base.@ccallable c51586_long()::Int = 3
     @test isempty(undoc)
 end
 
+# The docstring of a definition that a macro returns without `esc` belongs to the module of the
+# macro if the name does
+module UnescapedDefinitionDocs
+    module A
+        macro define()
+            quote
+                "doc for @m"
+                macro m(x) x end
+                "doc for @n"
+                macro n end
+                "doc for f"
+                global f() = 1
+            end
+        end
+        # the pattern in the docstring of `@__doc__`
+        macro define_and_use()
+            Expr(:toplevel,
+                macroexpand(__module__, :(Base.@__doc__ macro k() 2 end); recursive=false),
+                :(@k))
+        end
+        macro define_escaped()
+            esc(quote
+                "doc for escaped @m"
+                macro m(x) x end
+            end)
+        end
+        macro alias end
+    end
+    A.@define
+    "doc for @k"
+    A.@define_and_use
+    A.@define_escaped
+    # not a new macro, but the docstring is for this name of it
+    const var"@alias2" = A.var"@alias"
+    "doc for @alias2"
+    macro alias2() end
+end
+let M = UnescapedDefinitionDocs, A = M.A
+    documented = Dict((b.mod, b.var) => join(only(values(md.docs)).text) for (b, md) in meta(M))
+    @test documented == Dict(
+        (A, Symbol("@m")) => "doc for @m",
+        (A, Symbol("@n")) => "doc for @n",
+        (A, :f) => "doc for f",
+        (A, Symbol("@k")) => "doc for @k",
+        (M, Symbol("@m")) => "doc for escaped @m",
+        (M, Symbol("@alias2")) => "doc for @alias2")
+    @test docstrings_equal(@doc(UnescapedDefinitionDocs.A.@m), doc"doc for @m")
+end
+
 # Docing the macroception macro
 macro docmacroception()
     Expr(:toplevel, macroexpand(__module__, :(@Base.__doc__ macro docmacrofoo() 1 end); recursive=false), :(@docmacrofoo))
