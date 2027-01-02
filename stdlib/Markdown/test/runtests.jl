@@ -225,6 +225,21 @@ end
     @test occursin(".\\footnotemark[note]", latex)
     @test occursin("\n\\footnotetext[1]{Footnote text for", latex)
     @test occursin("\n\\footnotetext[note]{A longer footnote:\n", latex)
+
+    # No blank line is needed between a paragraph and a footnote.
+    for flavor in (:julia, :github, :common)
+        footnotes = [Footnote("1", Any[Paragraph("One.")]),
+                     Footnote("2", Any[Paragraph("Two."), Paragraph("Still two.")])]
+        text = "Text,[^1] and more.[^2]\n[^1]: One.\n[^2]: Two.\n\n    Still two.\n"
+        paragraph = Paragraph(["Text,", Footnote("1", nothing), " and more.", Footnote("2", nothing)])
+        @test Markdown.parse(text; flavor) == MD([paragraph; footnotes])
+        quoted = replace(text, r"^"m => "> ")
+        @test Markdown.parse(quoted; flavor) == MD(Markdown.BlockQuote([paragraph; footnotes]))
+
+        # A line that starts with a footnote reference is still part of the paragraph.
+        @test Markdown.parse("Text\n[^1] and more."; flavor) ==
+            MD(Paragraph(["Text\n", Footnote("1", nothing), " and more."]))
+    end
 end
 
 @testset "lists" begin

@@ -182,6 +182,7 @@ mutable struct Footnote <: MarkdownElement
     text
 end
 
+@breaking true ->
 function footnote(stream::IO, block::MD)
     withstream(stream) do
         regex = r"^\[\^(\w+)\]:"
