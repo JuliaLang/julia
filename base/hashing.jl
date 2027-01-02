@@ -262,11 +262,11 @@ end
 ## symbol & expression hashing ##
 if UInt === UInt64
     # conservatively hash using == equality of all of the data, even though == often uses === internally
-    hash(x::QuoteNode, h::UInt) = hash(x.value, h ⊻ 0x2c97bf8b3de87020)
+    hash(x::QuoteNode, h::UInt) = hash(x.value, h +% 0x2c97bf8b3de87020)
     hash(x::PhiNode, h::UInt) = hash(x.edges, hash(x.values, h ⊻ 0x2c97bf8b3de87020))
     hash(x::PhiCNode, h::UInt) = hash(x.values, h ⊻ 0x2c97bf8b3de87020)
 else
-    hash(x::QuoteNode, h::UInt) = hash(x.value, h ⊻ 0x469d72af)
+    hash(x::QuoteNode, h::UInt) = hash(x.value, h +% 0x469d72af)
     hash(x::PhiNode, h::UInt) = hash(x.edges, hash(x.values, h ⊻ 0x469d72af))
     hash(x::PhiCNode, h::UInt) = hash(x.values, h ⊻ 0x469d72af)
 end

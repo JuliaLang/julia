@@ -43,7 +43,7 @@ indexed_iterate(p::Pair, i::Int, state=1) = (getfield(p, i), i + 1)
 
 let seed = (UInt === UInt64) ? 0x94cb2bb20a28ce96 : 0x1f60a087
     global hash
-    hash(p::Pair, h::UInt) = hash(p.second, hash(p.first, xor(seed, h)))
+    hash(p::Pair, h::UInt) = hash(p.second, hash(p.first, h +% seed))
 end
 
 ==(p::Pair, q::Pair) = (p.first==q.first) & (p.second==q.second)

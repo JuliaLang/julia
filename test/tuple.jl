@@ -437,9 +437,9 @@ Base.:!(::NonBoolEq) = NonBoolEq()
     @test !isless((1,2), (1,2))
     @test !isless((2,1), (1,2))
 
-    @test hash(()) === Base.tuplehash_seed ⊻ Base.HASH_SEED
-    @test hash((1,)) === hash(1, Base.tuplehash_seed ⊻ Base.HASH_SEED)
-    @test hash((1,2)) === hash(1, hash(2, Base.tuplehash_seed ⊻ Base.HASH_SEED))
+    @test hash(()) === Base.HASH_SEED + Base.tuplehash_seed
+    @test hash((1,)) === hash(1, Base.HASH_SEED + Base.tuplehash_seed)
+    @test hash((1,2)) === hash(1, hash(2, Base.HASH_SEED + Base.tuplehash_seed))
 
     # `missing` elements
     @test ((1, missing) == (1, 2)) === missing
