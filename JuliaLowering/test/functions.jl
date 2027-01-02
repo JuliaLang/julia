@@ -2545,6 +2545,29 @@ end
         Base.Experimental.@overlay mt tan(x::T) where {T} = 3
     """) isa Method
 
+    # with keyword arguments, `@overlay` returns the method that takes none of them, but
+    # all optional positional arguments (#58700)
+    @testset "$run" for run in [fl_eval, jl_eval]
+        for (def, argtypes) in [
+                :(exp(x::Int8; k) = 1) => Tuple{Int8},
+                :(exp(x::Int16, y=1, z=y; k=1, kws...) = 1) => Tuple{Int16, Any, Any},
+                :(exp(x::T, y::S...; k::U=1) where {T<:Int32, S, U} = 1) =>
+                    Tuple{T, Vararg{S}} where {T<:Int32, S},
+                :(@generated exp(x::Int64; k=1) = 1) => Tuple{Int64}]
+            m = run(OverlayModule, :(Base.Experimental.@overlay mt $def))
+            @test m isa Method
+            @test m.sig == Base.signature_type(exp, argtypes)
+            @test m in Base.MethodList(OverlayModule.mt)
+        end
+    end
+    let m = JL.include_string(OverlayModule, """
+        let v = 1
+            Base.Experimental.@overlay mt exp(x::UInt8; k=v) = v
+        end
+        """)
+        @test m isa Method && m.sig == Tuple{typeof(exp), UInt8}
+    end
+
     let ms = Base._methods_by_ftype(
         Tuple{typeof(sin), Float64}, nothing, 1, Base.get_world_counter())
         @test only(ms).method.module === Base.Math
