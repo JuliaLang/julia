@@ -1079,6 +1079,22 @@ module RebindingAmbiguousSource
     @test_throws UndefVarError Ambiguous.get()
 end
 
+# An import is replaced by a constant with the same value. That only matters to code which asks
+# whether the global is defined here.
+module RebindingImportedConst
+    using Test
+    module Import; export x; const x = 5; end
+    using .Import
+    getx() = x
+    isdefined_here() = isdefinedglobal(@__MODULE__, :x, false)
+    @test getx() == 5
+    @test !isdefined_here()
+    const getx_ci = only(methods(getx)).specializations.cache
+    const x = 5
+    @test isdefined_here()
+    @test getx_ci.max_world == typemax(UInt)
+end
+
 # Test @reexport
 module ReexportTests
     using Test

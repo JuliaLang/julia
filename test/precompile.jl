@@ -8267,6 +8267,24 @@ end
 
 # Loading marks the accepted cache file as recently used, but only in the depot that
 # `compilecache` writes to: other depots may be read-only, shared, or bundled with Julia.
+precompile_test_harness("isdefinedglobal of a replaced import") do load_path
+    write(joinpath(load_path, "ReplacedImportA.jl"), "module ReplacedImportA; export x; const x = 5; end")
+    write(joinpath(load_path, "ReplacedImportB.jl"), "module ReplacedImportB; using ReplacedImportA; x; end")
+    write(joinpath(load_path, "ReplacedImportC.jl"), """
+        module ReplacedImportC
+        using ReplacedImportB
+        isdefined_in_b() = isdefinedglobal(ReplacedImportB, :x, false)
+        const during_precompile = isdefined_in_b()
+        end
+        """)
+    Base.compilecache(Base.PkgId("ReplacedImportC"))
+    @eval using ReplacedImportB
+    @eval Core.eval(ReplacedImportB, :(const x = 5)) # the same value as before
+    @eval using ReplacedImportC
+    @eval @test !ReplacedImportC.during_precompile
+    @eval @test ReplacedImportC.isdefined_in_b()
+end
+
 precompile_test_harness("cache files are only touched in the primary depot") do load_path
     function set_mtime(path, t)
         f = Base.Filesystem.open(path, Base.Filesystem.JL_O_WRONLY)

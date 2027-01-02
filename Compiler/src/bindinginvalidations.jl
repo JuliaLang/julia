@@ -3,9 +3,9 @@
 using ..Compiler: _uncompressed_ir, specializations, get_ci_mi, convert, generating_output, has_image_globalref,
     PARTITION_KIND_FAILED, PARTITION_FLAG_EXPORTED, PARTITION_FLAG_DEPRECATED,
     BINDING_FLAG_ANY_IMPLICIT_EDGES, binding_kind, partition_restriction,
-    is_some_explicit_imported, is_some_cyclic_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, lookup_binding_partition, walk_binding_partition, binding_access_key, userefs,
+    is_some_imported, is_some_explicit_imported, is_some_cyclic_imported, is_some_implicit, SizeUnknown, maybe_add_binding_backedge!, lookup_binding_partition, walk_binding_partition, binding_access_key, userefs,
     MaybeCompressed, LeafAccess, is_some_guard
-using .Core: SimpleVector, CodeInfo
+using .Core: SimpleVector, CodeInfo, ImportStatus
 
 function foreachgr(visit, src::CodeInfo)
     stmts = src.code
@@ -41,12 +41,12 @@ function should_invalidate_code_for_globalref(gr::GlobalRef, src::CodeInfo)
     return anygr(isgr, src)
 end
 
-function scan_edge_list(ci::Core.CodeInstance, binding::Core.Binding)
+function scan_edge_list(ci::Core.CodeInstance, edge::Union{Core.Binding,ImportStatus})
     isdefined(ci, :edges) || return false
     edges = ci.edges
     i = 1
     while i <= length(edges)
-        if isassigned(edges, i) && edges[i] === binding
+        if isassigned(edges, i) && edges[i] === edge
             return true
         end
         i += 1
@@ -64,13 +64,18 @@ function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalid
     if invalidate_all && !generating_output()
         @atomic method.did_scan_source |= 0x4
     end
+    return invalidate_method_with_edge!(method, binding, new_max_world, invalidate_all)
+end
+
+function invalidate_method_with_edge!(method::Method, edge::Union{Core.Binding,ImportStatus}, new_max_world::UInt,
+                                      invalidate_all::Bool=false)
     invalidated_any = false
     for mi in specializations(method)
         isdefined(mi, :cache) || continue
         ci = mi.cache
         invalidated = false
         while true
-            if ci.max_world > new_max_world && (invalidate_all || scan_edge_list(ci, binding))
+            if ci.max_world > new_max_world && (invalidate_all || scan_edge_list(ci, edge))
                 ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), ci, new_max_world)
                 invalidated = true
             end
@@ -81,6 +86,27 @@ function invalidate_method_for_globalref!(gr::GlobalRef, method::Method, invalid
         invalidated_any |= invalidated
     end
     return invalidated_any
+end
+
+# `b` was an import and now isn't anymore, or the other way around, but an access gives the same as before.
+# This only matters to code with an `ImportStatus` edge.
+function invalidate_code_for_import_status!(b::Core.Binding, new_max_world::UInt)
+    mod, status = b.globalref.mod, ImportStatus(b)
+    if (b.flags & BINDING_FLAG_ANY_IMPLICIT_EDGES) != 0
+        for i = 1:ccall(:jl_module_scanned_methods_length, Csize_t, (Any,), mod)
+            method = ccall(:jl_module_scanned_methods_getindex, Any, (Any, Csize_t), mod, i)::Method
+            invalidate_method_with_edge!(method, status, new_max_world)
+        end
+    end
+    for i = 1:ccall(:jl_binding_backedges_length, Csize_t, (Any,), b)
+        edge = ccall(:jl_binding_backedges_getindex, Any, (Any, Csize_t), b, i)
+        if edge isa CodeInstance
+            scan_edge_list(edge, status) && ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), edge, new_max_world)
+        elseif edge isa Method
+            invalidate_method_with_edge!(edge, status, new_max_world)
+        end
+    end
+    return nothing
 end
 
 # What matters to the resolution of this name in modules that are `using` this one. They ignore it if it is
@@ -127,6 +153,11 @@ function invalidate_code_for_globalref!(b::Core.Binding, invalidated_bpart::Core
 
     need_to_invalidate_export = export_affecting_partition_flags(invalidated_bpart, ileaf) !==
                                 export_affecting_partition_flags(new_bpart, nleaf)
+
+    if !need_to_invalidate_code &&
+       is_some_imported(binding_kind(invalidated_bpart)) != is_some_imported(binding_kind(new_bpart))
+        invalidate_code_for_import_status!(b, new_max_world)
+    end
 
     invalidated_any = false
     if need_to_invalidate_code

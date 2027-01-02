@@ -4993,10 +4993,11 @@ using .UndefGlobal54954: theglobal54954
 module ExtendedIsDefined
     using Test
     module Import
-        export x2, x3
+        export x2, x3, x5
         x2 = 2
         x3 = 3
         x4 = 4
+        const x5 = 5
     end
     const x1 = 1
     using .Import
@@ -5007,11 +5008,13 @@ module ExtendedIsDefined
         @test Core.isdefinedglobal(@__MODULE__, :x2)
         @test Core.isdefinedglobal(@__MODULE__, :x3)
         @test Core.isdefinedglobal(@__MODULE__, :x4)
+        @test Core.isdefinedglobal(@__MODULE__, :x5)
 
         @test Core.isdefinedglobal(@__MODULE__, :x1, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x2, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x3, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x4, false)
+        @test !Core.isdefinedglobal(@__MODULE__, :x5, false)
     end
 
     @eval begin
@@ -5020,17 +5023,25 @@ module ExtendedIsDefined
         @test Core.isdefinedglobal(@__MODULE__, :x2)
         @test Core.isdefinedglobal(@__MODULE__, :x3)
         @test Core.isdefinedglobal(@__MODULE__, :x4)
+        @test Core.isdefinedglobal(@__MODULE__, :x5)
 
         @test Core.isdefinedglobal(@__MODULE__, :x1, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x2, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x3, false)
         @test !Core.isdefinedglobal(@__MODULE__, :x4, false)
+        @test !Core.isdefinedglobal(@__MODULE__, :x5, false)
 
         @test Core.isdefinedglobal(@__MODULE__, :x1, true, :monotonic)
         @test Core.isdefinedglobal(@__MODULE__, :x1, false, :acquire)
         @test !Core.isdefinedglobal(@__MODULE__, :x2, false, :sequentially_consistent)
         @test_throws ConcurrencyViolationError Core.isdefinedglobal(@__MODULE__, :x1, true, :not_atomic)
     end
+
+    # `@test` makes the call itself, so inference can only fold it inside of a function
+    x5_defined_here() = Core.isdefinedglobal(@__MODULE__, :x5, false)
+    x5_defined_here(allow_import) = Core.isdefinedglobal(@__MODULE__, :x5, allow_import)
+    @test !x5_defined_here()
+    @test !x5_defined_here(Base.inferencebarrier(false)::Bool)
 end
 
 # Test importing the same module twice using two different paths
