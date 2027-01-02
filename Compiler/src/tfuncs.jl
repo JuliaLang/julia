@@ -1993,9 +1993,8 @@ function tuple_apply_type_nothrow(argtypes::Vector{Any})
 end
 
 function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospecialize(rt))
-    rt === Type && return false
     length(argtypes) >= 1 || return false
-    headtypetype = argtypes[1]
+    headtypetype = widenslotwrapper(argtypes[1])
     if isa(headtypetype, Const)
         headtype = headtypetype.val
     elseif isconstType(headtypetype)
@@ -2003,9 +2002,13 @@ function apply_type_nothrow(𝕃::AbstractLattice, argtypes::Vector{Any}, @nospe
     else
         return false
     end
-    # We know the apply_type is well formed. Otherwise our rt would have been
-    # Bottom (or Type).
-    (headtype === Union) && return true
+    if headtype === Union
+        for i = 2:length(argtypes)
+            ⊑(𝕃, widenconditional(argtypes[i]), Union{Type,TypeVar}) || return false
+        end
+        return true
+    end
+    rt === Type && return false
     headtype === TypeEq && return typeeq_apply_type_nothrow(𝕃, argtypes)
     headtype === Core.TypeEgal && return typeegal_apply_type_nothrow(𝕃, argtypes)
     # before looking at `rt`, which is also a `Const` if one arm of a union split throws
@@ -2064,6 +2067,60 @@ end
 const _tvarnames = Symbol[:_A, :_B, :_C, :_D, :_E, :_F, :_G, :_H, :_I, :_J, :_K, :_L, :_M,
                           :_N, :_O, :_P, :_Q, :_R, :_S, :_T, :_U, :_V, :_W, :_X, :_Y, :_Z]
 
+function union_apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any})
+    largs = length(argtypes)
+    largs == 1 && return Const(Bottom)
+    if largs == 2
+        ai = widenslotwrapper(argtypes[2])
+        isa(ai, PartialTypeVar) && return ai
+        return tmeet(𝕃, ai, Union{Type,TypeVar})
+    end
+    components = Any[]
+    allknown = allconst = true
+    anyeq = false
+    maytypevar = false
+    hasfreetypeeq = false
+    for i = 2:largs
+        ai = maybe_singleton_const(widenslotwrapper(argtypes[i]))
+        if isa(ai, Const)
+            v = ai.val
+            isa(v, Type) || isa(v, TypeVar) || return Bottom
+            maytypevar |= isa(v, TypeVar)
+        elseif isTypeEq(ai)
+            v = type_parameter(ai)
+            isa(v, Type) || isa(v, TypeVar) || return Bottom
+            # `Union` instantiation does not canonicalize its arguments the
+            # way datatype instantiation does (`Union{S}` is `S` itself), so
+            # an `==`-only argument leaves the result only `==`-certain
+            allconst = false
+            anyeq = true
+            hasfreetypeeq |= has_free_typevars(v)
+        elseif isa(ai, PartialTypeVar) && ai.lb_certain &&
+               (ai.ub_certain || !has_free_typevars(ai.tv.ub))
+            v = ai.tv
+            allconst = false
+            maytypevar = true
+        else
+            ai = widenconst(ai)
+            maybetv = hasintersect(ai, TypeVar)
+            maybetv || hasintersect(ai, Type) || return Bottom
+            maytypevar |= maybetv
+            allknown = false
+            continue
+        end
+        allknown && push!(components, v)
+    end
+    if !allknown || (maytypevar && hasfreetypeeq)
+        return maytypevar ? Union{Type,TypeVar} : Type
+    end
+    ty = apply_type(Union, components...)
+    allconst && return Const(ty)
+    (isa(ty, Type) || !maytypevar) && return Type{ty}
+    anyeq && return Union{Type,TypeVar}
+    i = findfirst(@nospecialize(v) -> v === ty, components)::Int
+    return widenslotwrapper(argtypes[i+1])
+end
+
 function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
                           max_union_splitting::Int=InferenceParams().max_union_splitting)
     if isempty(argtypes)
@@ -2084,53 +2141,16 @@ function apply_type_tfunc(𝕃::AbstractLattice, argtypes::Vector{Any};
     end
     largs = length(argtypes)
     if largs > 1 && isvarargtype(argtypes[end])
-        return isvarargtype(headtype) ? TypeofVararg : Type
+        if isvarargtype(headtype)
+            return TypeofVararg
+        elseif headtype === Union
+            return Union{Type,TypeVar}
+        else
+            return Type
+        end
     end
     if headtype === Union
-        largs == 1 && return Const(Bottom)
-        hasnonType = false
-        for i = 2:largs
-            ai = argtypes[i]
-            if isa(ai, Const)
-                if !isa(ai.val, Type)
-                    if isa(ai.val, TypeVar)
-                        hasnonType = true
-                    else
-                        return Bottom
-                    end
-                end
-            else
-                if !(isTypeEq(ai) || (isTypeEgal(ai) && type_parameter(ai) isa Type))
-                    if !isa(ai, Type) || hasintersect(ai, Type) || hasintersect(ai, TypeVar)
-                        hasnonType = true
-                    else
-                        return Bottom
-                    end
-                end
-            end
-        end
-        if largs == 2 # Union{T} --> T
-            return tmeet(widenconst(argtypes[2]), Union{Type,TypeVar})
-        end
-        hasnonType && return Type
-        ty = Union{}
-        allconst = true
-        for i = 2:largs
-            ai = argtypes[i]
-            if isTypeEgal(ai)
-                aty = type_parameter(ai)
-            elseif isTypeEq(ai)
-                aty = type_parameter(ai)
-                # `Union` instantiation does not canonicalize its arguments the
-                # way datatype instantiation does (`Union{S}` is `S` itself), so
-                # an `==`-only argument leaves the result only `==`-certain
-                allconst = false
-            else
-                aty = (ai::Const).val
-            end
-            ty = Union{ty, aty}
-        end
-        return allconst ? Const(ty) : Type{ty}
+        return union_apply_type_tfunc(𝕃, argtypes)
     end
     if headtype === TypeEq
         return typeeq_apply_type_tfunc(𝕃, argtypes)
