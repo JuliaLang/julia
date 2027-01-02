@@ -259,10 +259,12 @@ across its inner underscores.
 Escaped delimiters are not yet supported.
 
 Code spans are passed over whole, so a delimiter inside one doesn't close
-the run.
+the run. With `interpolation` enabled, so are interpolated expressions in
+brackets, such as `\$(x * y)`.
 """
 function parse_inline_wrapper(stream::IO, delimiter::AbstractString;
-                              rep::Bool = false, intraword::Bool = true)
+                              rep::Bool = false, intraword::Bool = true,
+                              interpolation::Bool = false)
     delimiter, nmin = string(delimiter[1]), length(delimiter)
     withstream(stream) do
         prev = peekprev(stream)
@@ -278,17 +280,21 @@ function parse_inline_wrapper(stream::IO, delimiter::AbstractString;
         !rep && n > nmin && return nothing
         !eof(stream) && ismarkdownspace(peek(stream, Char)) && return nothing
 
+        escapable = interpolation ? "\\`\$" : "\\`"
         buffer = IOBuffer()
         for char in readeach(stream, Char)
-            if char == '\\' && !eof(stream) && peek(stream, Char) in "\\`"
-                # an escaped backtick can't open a code span
+            if char == '\\' && !eof(stream) && peek(stream, Char) in escapable
+                # an escaped backtick can't open a code span, nor an escaped
+                # dollar sign an interpolation
                 write(buffer, char, read(stream, Char))
-            elseif char == '`'
-                # code spans bind more tightly than emphasis, so copy a whole
-                # span through: a delimiter inside it can't close this one
+            elseif char == '`' || (interpolation && char == '$')
+                # code spans and interpolations bind more tightly than emphasis, so
+                # copy a whole one through: a delimiter inside it can't close this one
                 skip(stream, -1)
                 start = position(stream)
-                read_code_span(stream) === nothing && skip(stream, 1)
+                skipped = char == '`' ? read_code_span(stream) !== nothing :
+                                        skip_bracketed_interp(stream)
+                skipped || skip(stream, 1)
                 stop = position(stream)
                 seek(stream, start)
                 write(buffer, read(stream, stop - start))
