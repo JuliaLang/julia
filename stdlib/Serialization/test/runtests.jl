@@ -1224,6 +1224,38 @@ end
     @test phi2.edges == phi.edges && phi2.values == phi.values
 end
 
+@testset "types that occur in the methods of their parameters" begin
+    # Anonymous functions from `Main` are sent with their methods. The signature of the method
+    # of `f` is `Tuple{typeof(f)}`, and that of the method of `g` is `Tuple{typeof(g),Int}`.
+    f = @eval Main () -> 42
+    g = @eval Main (x::Int) -> x + 1
+    f2 = serialize_roundtrip([(f,)])[1][1]
+    @test f2 !== f
+    @test invokelatest(f2) === 42
+    @test invokelatest(serialize_roundtrip((x = f,)).x) === 42
+    g2, y = serialize_roundtrip([(g, 1)])[1]
+    @test invokelatest(g2, y) === 2
+    T = serialize_roundtrip(Tuple{typeof(f)})
+    @test only(methods(T.parameters[1].instance)).sig === T
+    a, b = serialize_roundtrip(([(f,)], [(f,)]))
+    @test a[1] === b[1]
+
+    m = only(methods(f))
+    mi = serialize_roundtrip(Base.specialize_method(m, m.sig, Core.svec()))
+    @test mi.specTypes === mi.def.sig
+
+    # each function has a method that takes the other one
+    p = @eval Main () -> 1
+    q = @eval Main () -> 2
+    @eval Main (::$(typeof(p)))(::$(typeof(q))) = 3
+    @eval Main (::$(typeof(q)))(::$(typeof(p))) = 4
+    p2, q2 = serialize_roundtrip([(p, q)])[1]
+    @test invokelatest(p2) === 1
+    @test invokelatest(q2) === 2
+    @test invokelatest(p2, q2) === 3
+    @test invokelatest(q2, p2) === 4
+end
+
 @testset "finished Tasks" begin
     t = Task(() -> error("task failed"))
     schedule(t)
