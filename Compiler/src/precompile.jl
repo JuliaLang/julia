@@ -454,6 +454,10 @@ function _collect_and_infer_code(worlds::Vector{UInt}; trim::Bool, compile_all::
     # the output image.
     codeinfos, ci_order, on_load_callback_cis = typeinf_ext_toplevel(tocompile, worlds, trim, package_image;
                                                                      callbacks = on_load_callbacks)
+    if !trim && !package_image
+        # the method caches are rebuilt from `ci_order`, so keep the CIs of foreign interpreters
+        append!(ci_order, ccall(:jl_collect_foreign_cis, Any, ())::Vector{Any})
+    end
     return ImageCode(codeinfos, ci_order, ext_foreign_cis, package_image, on_load_callback_cis)
 
 end
