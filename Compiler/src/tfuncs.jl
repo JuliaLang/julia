@@ -1510,10 +1510,7 @@ end
 @nospecs function modifyfield!_tfunc(𝕃::AbstractLattice, o, f, op, v, order=Symbol)
     # the stored value is `op(o.f, v)`, so check only that `o.f` is writable at all
     setfield!_tfunc(𝕃, o, f, Any) === Bottom && return Bottom
-    o′ = widenconst(o)
-    exact = isconcretetype(o′)
-    egal = isa(o, Const) || exact
-    T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
+    T = fieldtype_tfunc(𝕃, typeof_tfunc(𝕃, o), f)
     T === Bottom && return Bottom
     PT = Const(Pair)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T, T]), true)[1]
@@ -1523,10 +1520,7 @@ end
     # non-writable field or a `v` that cannot be stored always throws (even when the
     # comparison would have failed)
     setfield!_tfunc(𝕃, o, f, v) === Bottom && return Bottom
-    o′ = widenconst(o)
-    exact = isconcretetype(o′)
-    egal = isa(o, Const) || exact
-    T = _fieldtype_tfunc(𝕃, o′, f, exact, egal)
+    T = fieldtype_tfunc(𝕃, typeof_tfunc(𝕃, o), f)
     T === Bottom && return Bottom
     PT = Const(ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T)
     return instanceof_tfunc(apply_type_tfunc(𝕃, Any[PT, T]), true)[1]

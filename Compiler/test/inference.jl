@@ -9663,4 +9663,9 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+@testset "modifyfield!/replacefield! on Type{T}" begin
+    @test Base.infer_return_type((T::Type{Int},) -> Core.replacefield!(T, :types, nothing, Core.svec(), :sequentially_consistent), (Type{Int},)) !== Union{}
+    @test Base.infer_return_type((T::Type{Int},) -> Core.modifyfield!(T, :types, (_, v) -> v, Core.svec(), :sequentially_consistent), (Type{Int},)) !== Union{}
+end
+
 end # module inference
