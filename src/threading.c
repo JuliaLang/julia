@@ -667,12 +667,18 @@ static void jl_delete_thread(void *value)
     // (which is the flag we currently use to check the liveness state of a thread).
 #ifdef _OS_WINDOWS_
     int havelock = jl_lock_profile_wr();
-    assert(havelock); (void)havelock;
+#ifndef __clang_safetyanalysis__
+    assert(havelock); // see the comment in jl_profile_atomic
+#endif
+    (void)havelock;
 #elif defined(JL_DISABLE_LIBUNWIND)
     // nothing
 #elif defined(__APPLE__)
     int havelock = jl_lock_profile_wr();
-    assert(havelock); (void)havelock;
+#ifndef __clang_safetyanalysis__
+    assert(havelock); // see the comment in jl_profile_atomic
+#endif
+    (void)havelock;
 #else
     pthread_mutex_lock(&in_signal_lock);
 #endif
