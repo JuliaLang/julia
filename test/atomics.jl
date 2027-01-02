@@ -1721,3 +1721,7 @@ mutable struct UnusedBitsPlain{T}; x::T; end
         end
     end
 end
+
+# the operation always throws, so there is no value to store in the field
+modify_throws(r) = modifyfield!(r, :x, (x, y) -> error("no value"), 1)
+@test_throws ErrorException("no value") modify_throws(Refxy(1, 2))
