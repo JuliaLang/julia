@@ -1027,6 +1027,28 @@ end
 @test typeof(tss[1]) == Test.DefaultTestSet
 @test tss[1].n_passed == 1
 
+# the generated description shows the values that are assigned to all-underscore variables (#45571)
+@testset "all-underscore loop variables" begin
+    descriptions(tss) = [ts.description for ts in tss]
+    tss = @testset for _ in 3:4
+        @test true
+    end
+    @test descriptions(tss) == ["_ = 3", "_ = 4"]
+    tss = @testset for _ in 1:2, j in 3:3, __ in 4:4
+        @test j == 3
+    end
+    @test descriptions(tss) == ["_ = 1, j = 3, __ = 4", "_ = 2, j = 3, __ = 4"]
+    tss = @testset for (_, (b, _), _...) in [(1, (2, 3), 4, 5)]
+        @test b == 2
+    end
+    @test descriptions(tss) == ["(_, (b, _), _...) = (1, (2, 3), 4, 5)"]
+    # the type in `_::T` has no effect
+    tss = @testset for (_::Int, b::Int) in [('a', 0x02)]
+        @test b === 2
+    end
+    @test descriptions(tss) == ["(_::Int, b::Int) = ('a', 2)"]
+end
+
 # Issue #17908 (return)
 testset_depth17908 = Test.get_testset_depth()
 @testset for i in 1:3
@@ -2731,6 +2753,18 @@ end
         @test recorded_error2 isa Test.Error
         @test recorded_error2.context !== nothing
         @test occursin("(x, y) = (42, \"hello\")", recorded_error2.context)
+    end
+
+    # All-underscore variables can be used too (#45571)
+    @testset "context shown for all-underscore variables" begin
+        fails = @testset NoThrowTestSet begin
+            @testset let _ = 42, (a, _) = (1, "hello")
+                @test a == 2
+            end
+        end
+        context = only(fails).context
+        @test occursin("_ = 42", context)
+        @test occursin("(a, _) = (1, \"hello\")", context)
     end
 
     # Unexpected pass (broken=true) should show context before "Got correct result" message
