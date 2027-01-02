@@ -331,9 +331,12 @@ function open(fname::String; lock = true,
     if !lock
         s._dolock = false
     end
-    if ccall(:ios_file, Ptr{Cvoid},
-             (Ptr{UInt8}, Cstring, Cint, Cint, Cint, Cint),
-             s.ios, fname, flags.read, flags.write, flags.create, flags.truncate) == C_NULL
+    # GC-safe, since this may block for long: on a slow filesystem, or on a FIFO until its other
+    # end is opened too. It must not hold up garbage collection, and with it every other thread.
+    ret = @ccall gc_safe=true ios_file(s::Ptr{Cvoid}, fname::Cstring, flags.read::Cint,
+                                       flags.write::Cint, flags.create::Cint,
+                                       flags.truncate::Cint)::Ptr{Cvoid}
+    if ret == C_NULL
         systemerror("opening file $(repr(fname))")
     end
     if flags.append

@@ -1002,6 +1002,51 @@ end
     @test longest_wait < compile_time / 4
 end
 
+Sys.isunix() && @testset "GC does not wait for a thread that opens a FIFO" begin
+    # Opening a FIFO waits until the other end is opened too, here only after the collections.
+    # If this fails, the child hangs in the first of them, so kill it.
+    program = raw"""
+        const FS = Base.Filesystem
+        function test(open_end, open_other_end, path)
+            started = Threads.Atomic{Bool}(false)
+            t = Threads.@spawn begin
+                started[] = true
+                open_end(path)
+            end
+            while !started[]
+                Libc.systemsleep(0.001) # doesn't yield, so `t` runs on another thread
+            end
+            for _ in 1:20
+                Libc.systemsleep(0.01)
+                GC.gc(false)
+            end
+            istaskdone(t) && error("did not wait for the other end")
+            other = open_other_end(path)
+            close(fetch(t))
+            close(other)
+        end
+        reader(path) = open(path, "r")
+        writer(path) = open(path, "w")
+        fs_reader(path) = FS.open(path, FS.JL_O_RDONLY)
+        mktempdir() do dir
+            # compile the functions before a thread waits in them
+            file = joinpath(dir, "file")
+            foreach(f -> close(f(file)), (writer, reader, fs_reader))
+            fifo = Libc.mkfifo(joinpath(dir, "fifo"))
+            test(reader, writer, fifo)
+            test(writer, reader, fifo)
+            test(fs_reader, writer, fifo)
+        end
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
+end
+
 @testset "event loop thread wakeup with busy workers" begin
     # A timer or `@threadcall` started on a pool whose threads never sleep must still
     # get serviced by the event loop thread (#63882).
