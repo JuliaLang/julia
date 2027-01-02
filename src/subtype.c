@@ -260,6 +260,10 @@ typedef struct JL_GC_TRACKED_TYPE jl_stenv_t {
     int vararg_elements;
     // Set for an element of two Varargs that can both be empty, also in a nested intersect_all
     int8_t optional_element;
+    // Should `x <: Union{A,B}` try both `A` and `B` and merge the bounds that they give? 2: compare a variable with the next union as a whole
+    int8_t all_members;
+    int8_t other_choices;     // did a check with `<:` only try a part of the choices for unions?
+    int8_t merge_choices;     // should the checks in this intersection merge the bounds for all choices? See `intersect_outermost`
 } jl_stenv_t;
 
 // state manipulation utilities
@@ -495,6 +499,7 @@ static jl_svec_t *saved_env_svec(jl_savedenv_t *se) JL_NOTSAFEPOINT
 static jl_value_t **saved_env_roots(jl_savedenv_t *se, int *nroots) JL_NOTSAFEPOINT
 {
     jl_svec_t *sv = saved_env_svec(se);
+    JL_GC_PROMISE_ROOTED(sv); // clang-sagc doesn't know this came from our GC frame
     *nroots = sv ? jl_svec_len(sv) : JL_GC_DECODE_NROOTS(se->gcframe.nroots);
     return sv ? jl_svec_data(sv) : se->roots;
 }
@@ -1190,6 +1195,8 @@ static jl_value_t *widen_intersect(jl_value_t *t) JL_CANSAFEPOINT
 // main subtyping algorithm
 
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
+static int subtype_all_members(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
+static int merge_env(jl_stenv_t *e, jl_savedenv_t *me, jl_savedenv_t *se, int count) JL_CANSAFEPOINT;
 
 static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param, int limit_slow) JL_CANSAFEPOINT;
 static int forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT;
@@ -3491,6 +3498,72 @@ static NOINLINE int subtype_or_restore(jl_value_t *x, jl_value_t *y, jl_stenv_t 
     return sub;
 }
 
+// Is `x` a subtype of a member of the union `y`? Try each member with the same bounds of variables, and then merge the bounds of those that
+// are possible: the common part of the lower ones and the union of the upper ones. So there is no need to come back for another choice.
+static int subtype_all_members(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param) JL_CANSAFEPOINT
+{
+    jl_savedenv_t se, me;
+    save_env(e, &se, 1);
+    jl_varbinding_t *xb = jl_is_typevar(x) ? lookup(e, (jl_tvar_t*)x) : NULL;
+    int16_t depth = e->Lunions.depth, more = e->Lunions.more, maxdepth = depth, maxmore = more;
+    int count = 0, envidx = e->envidx;
+    // `Q` isn't diagonal in `Tuple{Union{P,Q},Q}` if the first element can be in `P`, so only count the occurrences that all choices have
+    int8_t *cov = (int8_t*)alloca(2 * current_env_length(e));
+    int whole = jl_is_typevar(x); // first compare a variable with the whole union
+    while (y != NULL) {
+        jl_value_t *yi = y;
+        if (whole) {
+            e->all_members = 2;
+        }
+        else if (jl_is_uniontype(y)) {
+            yi = ((jl_uniontype_t*)y)->a;
+            y = ((jl_uniontype_t*)y)->b;
+        }
+        else {
+            y = NULL;
+        }
+        int sub = subtype(x, yi, e, param);
+        e->all_members = 1;
+        if (sub) {
+            if (maxdepth < e->Lunions.depth)
+                maxdepth = e->Lunions.depth;
+            if (maxmore < e->Lunions.more)
+                maxmore = e->Lunions.more;
+            int i = 0;
+            for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev, i += 2) {
+                if (count == 0 || cov[i] > v->occurs_cov)
+                    cov[i] = v->occurs_cov;
+                if (count == 0 || cov[i+1] > v->cov_diag)
+                    cov[i+1] = v->cov_diag;
+            }
+            count = merge_env(e, &me, &se, count);
+            // The bound `x <: y` allows everything that `x <: yi` does
+            if (whole && xb != NULL && xb->existential)
+                y = NULL;
+        }
+        whole = 0;
+        e->envidx = e->envsz; // keep `envout`
+        restore_env(e, &se, 1);
+        e->envidx = envidx;
+        e->Lunions.depth = depth;
+        e->Lunions.more = more;
+    }
+    if (count > 0) {
+        e->envidx = e->envsz;
+        restore_env(e, &me, 1);
+        e->envidx = envidx;
+        free_env(&me);
+        for (jl_varbinding_t *v = e->vars; v != NULL; v = v->prev) {
+            v->occurs_cov = *cov++;
+            v->cov_diag = *cov++;
+        }
+        e->Lunions.depth = maxdepth;
+        e->Lunions.more = maxmore;
+    }
+    free_env(&se);
+    return count > 0;
+}
+
 static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t param)
 {
     if (param == PARAM_INVARIANT && is_union_and_value(x, y))
@@ -3553,8 +3626,17 @@ static int subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_param_pos_t p
             // variables lurking inside.
             // note: for forall var, there's no need to split y if it has no free typevars.
             jl_varbinding_t *xx = lookup(e, (jl_tvar_t *)x);
-            ui = ((xx && xx->existential) || jl_has_free_typevars(y)) && pick_union_decision(e, 1);
+            ui = (xx && xx->existential) || jl_has_free_typevars(y);
+            if (e->all_members == 2) {
+                e->all_members = 1; // only for this union
+                ui = 0;
+            }
+            else if (!e->all_members) {
+                ui = ui && pick_union_decision(e, 1);
+            }
         }
+        if (ui == 1 && e->all_members)
+            return subtype_all_members(x, y, e, param);
         if (ui == 1)
             y = pick_union_element(y, e, 1);
     }
@@ -3988,6 +4070,8 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
             if (!sub || !next_union_state(e, 0))
                 break;
             if (limited || e->Runions.more == oldRmore) {
+                if (e->Runions.more > oldRmore)
+                    e->other_choices = 1;
                 // re-save env and freeze the ∃decision for previous ∀Union
                 ini_count = count;
                 push_unionstate(&latestLunions, &e->Lunions);
@@ -4007,10 +4091,13 @@ static int local_forall_exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t 
         set_occurs_cov(e, cov_max);
     if (!sub)
         assert(e->Runions.more == oldRmore);
-    else if (e->Runions.more > oldRmore && (limited || env_unchanged(e, &se)))
+    else if (e->Runions.more > oldRmore && (limited || env_unchanged(e, &se))) {
+        if (limited)
+            e->other_choices = 1;
         // Ignore the rest ∃Union decisions if env is unchanged/limited.
         // As otherwise it might cause combinatorial explosion without making any difference to the result.
         e->Runions.more = oldRmore;
+    }
     free_env(&se);
     pop_unionstate(&e->Lunions, &oldLunions);
     return sub;
@@ -4100,7 +4187,7 @@ static int forall_exists_equal(jl_value_t *x, jl_value_t *y, jl_stenv_t *e)
         // For 2 unions, first try a more efficient greedy algorithm that compares the unions
         // componentwise. If failed, `exists_subtype` would memorize that this branch should be skipped.
         // Note: this is valid because the normal path checks `>:` locally.
-        if (pick_union_decision(e, 1) == 0) {
+        if (!e->all_members && pick_union_decision(e, 1) == 0) {
             return forall_exists_equal(((jl_uniontype_t *)x)->a, ((jl_uniontype_t *)y)->a, e) &&
                    forall_exists_equal(((jl_uniontype_t *)x)->b, ((jl_uniontype_t *)y)->b, e);
         }
@@ -4140,8 +4227,11 @@ static int exists_subtype(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_savede
         e->Runions.more = 0;
         e->Lunions.depth = 0;
         e->Lunions.more = 0;
-        if (subtype(x, y, e, param))
+        if (subtype(x, y, e, param)) {
+            if (has_next_union_state(e, 1))
+                e->other_choices = 1;
             return 1;
+        }
         if (next_union_state(e, 1)) {
             // We preserve `envout` here as `subtype_unionall` needs previous assigned env values.
             int oldidx = e->envidx;
@@ -4201,6 +4291,9 @@ static void init_stenv(jl_stenv_t *e, jl_value_t *x, jl_value_t *y, jl_value_t *
         assert(env != NULL);
         memset(env, 0, envsz*sizeof(void*));
     }
+    e->all_members = 0;
+    e->other_choices = 0;
+    e->merge_choices = 0;
     e->envidx = 0;
     e->invdepth = 0;
     e->check_invdepth = 0;
@@ -4697,7 +4790,7 @@ JL_DLLEXPORT int jl_subtype_env(jl_value_t *x, jl_value_t *y, jl_value_t **env, 
     return subtype;
 }
 
-static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+static int subtype_in_env_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int all_members, int8_t *other_choices) JL_CANSAFEPOINT
 {
     jl_stenv_t e2;
     init_stenv(&e2, x, y, NULL, 0);
@@ -4715,12 +4808,43 @@ static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAF
     e2.Loffset = e->Loffset;
     e2.cchecks = e->cchecks;
     e2.gave_up = e->gave_up;
+    e2.all_members = all_members;
     // As in `subtype_ccheck`, covariant occurrences in here don't count for the surrounding scope
     int8_t *saved_cov = (int8_t*)alloca(current_env_length(e));
     int nsaved_cov = push_consistency_scope(e, saved_cov);
     int sub = subtype_unless_unfinished(x, y, &e2, PARAM_NONE, 0);
     pop_consistency_scope(e, saved_cov, nsaved_cov);
     e->gave_up = e2.gave_up;
+    if (other_choices != NULL)
+        *other_choices = e2.other_choices;
+    return sub;
+}
+
+static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    return subtype_in_env_(x, y, e, 0, NULL);
+}
+
+// Like `subtype_in_env`, for a check in an intersection that keeps the bounds. A later part of the intersection can need another choice for
+// a union: with `Ref{<:Union{P,Q}}` and `Ref{Union{Int,Char}}`, each of `Int` and `Char` can be in `P` or in `Q`. So if there are other
+// choices, `intersect_outermost` starts again, and then only what they have in common is used.
+static int subtype_in_env_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
+{
+    int8_t other_choices = 0;
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int sub = subtype_in_env_(x, y, e, 0, &other_choices);
+    // For the next member of a union in `x`, `<:` doesn't go back to the choice for the previous one, so `sub` can be 0 because of that
+    if (other_choices && (!sub || !env_unchanged(e, &se))) {
+        if (e->merge_choices) {
+            restore_env(e, &se, 1);
+            sub = subtype_in_env_(x, y, e, 1, NULL);
+        }
+        else {
+            e->other_choices = 1;
+        }
+    }
+    free_env(&se);
     return sub;
 }
 
@@ -6817,10 +6941,10 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
     save_env(e, &se, 1);
     // first try normal flip.
     if (flip) flip_vars(e);
-    ccheck = easy_check1 || subtype_in_env(xlb, yub, e);
+    ccheck = easy_check1 || subtype_in_env_all(xlb, yub, e);
     if (ccheck && !easy_check2) {
         flip_offset(e);
-        ccheck = subtype_in_env(ylb, xub, e);
+        ccheck = subtype_in_env_all(ylb, xub, e);
         flip_offset(e);
     }
     if (flip) flip_vars(e);
@@ -6828,10 +6952,10 @@ static int intersect_var_ccheck_in_env(jl_value_t *xlb, jl_value_t *xub, jl_valu
         // then try reverse flip.
         restore_env(e, &se, 1);
         if (!flip) flip_vars(e);
-        ccheck = easy_check1 || subtype_in_env(xlb, yub, e);
+        ccheck = easy_check1 || subtype_in_env_all(xlb, yub, e);
         if (ccheck && !easy_check2) {
             flip_offset(e);
-            ccheck = subtype_in_env(ylb, xub, e);
+            ccheck = subtype_in_env_all(ylb, xub, e);
             flip_offset(e);
         }
         if (!flip) flip_vars(e);
@@ -7415,6 +7539,24 @@ static jl_value_t *intersect_all(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, in
 
 // type intersection entry points
 
+// The intersection of the types that the caller has asked for. If a check with `<:` had other choices for unions, the result can lack the types
+// that need these. Then intersect again with bounds that hold for all choices. That gives a result that can be wider than necessary.
+static jl_value_t *intersect_outermost(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int emptiness_only) JL_CANSAFEPOINT
+{
+    jl_value_t *res = intersect_all(x, y, e, emptiness_only);
+    if (!e->other_choices || (emptiness_only && res != jl_bottom_type))
+        return res;
+    jl_value_t **is;
+    JL_GC_PUSHARGS(is, 2);
+    is[0] = res;
+    e->merge_choices = 1;
+    is[1] = intersect_all(x, y, e, emptiness_only);
+    if (!jl_subtype(is[1], is[0])) // otherwise, keep the first result
+        res = jl_subtype(is[0], is[1]) ? is[1] : jl_type_union(is, 2);
+    JL_GC_POP();
+    return res;
+}
+
 static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_only) JL_CANSAFEPOINT
 {
     jl_stenv_t e;
@@ -7430,7 +7572,7 @@ static jl_value_t *intersect_types(jl_value_t *x, jl_value_t *y, int emptiness_o
     }
     init_stenv(&e, x, y, NULL, 0);
     e.intersection = 1;
-    jl_value_t *ans = intersect_all(x, y, &e, emptiness_only);
+    jl_value_t *ans = intersect_outermost(x, y, &e, emptiness_only);
     free_stenv(&e);
     return ans;
 }
@@ -7746,7 +7888,7 @@ jl_value_t *jl_type_intersection_env_s(jl_value_t *a, jl_value_t *b, jl_svec_t *
         if (szb)
             memset(env, 0, szb*sizeof(void*));
         e.envsz = szb;
-        *ans = intersect_all(a, b, &e, 0);
+        *ans = intersect_outermost(a, b, &e, 0);
         free_stenv(&e);
         if (*ans == jl_bottom_type) goto bot;
         // TODO: code dealing with method signatures is not able to handle unions, so if
