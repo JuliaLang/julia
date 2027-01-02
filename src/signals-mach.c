@@ -311,7 +311,6 @@ static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread
         ptls2->bt_size =
             rec_backtrace_ctx(ptls2->bt_data, JL_MAX_BT_SIZE, (bt_context_t *)state,
                             NULL /*current_task?*/);
-        ptls2->sig_exception = exception;
         ptls2->io_wait = 0;
         jl_task_t *ct = jl_atomic_load_relaxed(&ptls2->current_task);
         // This redirect abandons every frame between the interrupted context
@@ -322,7 +321,7 @@ static void jl_throw_in_state(jl_ptls_t ptls2, thread_port_t thread, host_thread
         // published in an abandoned frame.
         jl_atomic_store_release(&ct->reset_ctx, NULL);
         jl_atomic_store_release(&ct->cancel_handler_ctx, NULL);
-        jl_handler_t *eh = ct->eh;
+        jl_handler_t *eh = jl_set_sig_exception(ptls2, ct, exception);
         if (eh != NULL) {
             asan_unpoison_task_stack(ct, &eh->eh_ctx);
             jl_longjmp_in_thread(thread, state, eh->eh_ctx, 1);

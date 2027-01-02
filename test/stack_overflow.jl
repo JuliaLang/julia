@@ -34,3 +34,21 @@ end
 
     @test (try take!(ch) catch e; e; end) isa StackOverflowError
 end
+
+# For some of these `n`, a handler of `recurse` is so close to the end of the stack that popping it
+# overflows the stack again. The Windows code has no fix for this.
+if !Sys.iswindows()
+    code = """
+        overflow() = overflow()
+        recurse() = try
+            Base.inferencebarrier(recurse)()
+        catch
+        end
+        shifted(n) = n == 0 ? recurse() : (shifted(n - 1); nothing)
+        # The first caught overflow allocates `ct->excstack`. Do that far from the end of the stack:
+        # if the GC uses `malloc` (not mimalloc), another overflow inside of it leaves its lock held.
+        try overflow() catch end
+        foreach(shifted, 0:47)
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) -e $code`; stderr=devnull))
+end

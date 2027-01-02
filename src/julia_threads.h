@@ -252,6 +252,9 @@ typedef struct _jl_tls_states_t {
     size_t stacksize;
     // Temp storage for exception thrown in signal handler. Not rooted.
     struct _jl_value_t *sig_exception;
+    // The handler that `sig_exception` was last thrown to (not set on Windows). Its frame may be
+    // gone, so only compare it.
+    struct _jl_handler_t *sig_eh;
     // Temporary backtrace buffer. Scanned for gc roots when bt_size > 0.
     struct _jl_bt_element_t *bt_data; // JL_MAX_BT_SIZE + 1 elements long
     size_t bt_size;    // Size for backtrace in transit in bt_data
