@@ -238,11 +238,18 @@ end
 # zeros, then pad with zeros to the width of the code: 500 milliseconds is "5" under `n`
 # and "500000000" under `nnnnnnnnn`. A fixed-width `n` field keeps only its leading digits.
 function format_fraction(io, d::DatePart, frac, precision)
-    str = rstrip(string(frac, pad = precision), '0')
-    if d isa DatePart{'n'} && d.fixed && length(str) > d.width
-        str = SubString(str, 1, d.width)
+    str = string(frac, pad = precision)
+    stop = ncodeunits(str)
+    while stop > 0 && codeunit(str, stop) == UInt8('0')
+        stop -= 1
     end
-    print(io, rpad(str, d.width, '0'))
+    if d isa DatePart{'n'} && d.fixed && stop > d.width
+        stop = d.width
+    end
+    print(io, SubString(str, 1, stop))
+    for _ in (stop + 1):d.width
+        print(io, '0')
+    end
 end
 
 format(io, d::DatePart{'s'}, dt) = format_fraction(io, d, millisecond(dt), 3)
@@ -818,6 +825,85 @@ backslash. The string "1996y01m" can be produced with the format raw"yyyy\\ymm\\
 """
 function format(dt::TimeType, f::AbstractString; locale::Locale=ENGLISH)
     format(dt, DateFormat(f, locale))
+end
+
+const _BUILTIN_SPECIFIERS = ('y', 'Y', 'm', 'u', 'U', 'e', 'E', 'd', 'H', 'I', 'M', 'S', 's', 'n', 'p')
+
+function _format_part(io::IO, c::Char, w::Int, fixed::Bool, dt::TimeType, locale::DateLocale)
+    if c == 'y'
+        format(io, DatePart{'y'}(w, fixed), dt, locale)
+    elseif c == 'Y'
+        format(io, DatePart{'Y'}(w, fixed), dt, locale)
+    elseif c == 'm'
+        format(io, DatePart{'m'}(w, fixed), dt, locale)
+    elseif c == 'u'
+        format(io, DatePart{'u'}(w, fixed), dt, locale)
+    elseif c == 'U'
+        format(io, DatePart{'U'}(w, fixed), dt, locale)
+    elseif c == 'e'
+        format(io, DatePart{'e'}(w, fixed), dt, locale)
+    elseif c == 'E'
+        format(io, DatePart{'E'}(w, fixed), dt, locale)
+    elseif c == 'd'
+        format(io, DatePart{'d'}(w, fixed), dt, locale)
+    elseif c == 'H'
+        format(io, DatePart{'H'}(w, fixed), dt, locale)
+    elseif c == 'I'
+        format(io, DatePart{'I'}(w, fixed), dt, locale)
+    elseif c == 'M'
+        format(io, DatePart{'M'}(w, fixed), dt, locale)
+    elseif c == 'S'
+        format(io, DatePart{'S'}(w, fixed), dt, locale)
+    elseif c == 's'
+        format(io, DatePart{'s'}(w, fixed), dt, locale)
+    elseif c == 'n'
+        format(io, DatePart{'n'}(w, fixed), dt, locale)
+    elseif c == 'p'
+        format(io, DatePart{'p'}(w, fixed), dt, locale)
+    end
+    return nothing
+end
+
+function _format_string(io::IO, dt::TimeType, f::AbstractString, locale::DateLocale)
+    i = firstindex(f)
+    n = lastindex(f)
+    prev_backslash = false
+    while i <= n
+        c = f[i]
+        if !prev_backslash && c in _BUILTIN_SPECIFIERS
+            w = 1
+            j = nextind(f, i)
+            while j <= n && f[j] == c
+                w += 1
+                j = nextind(f, j)
+            end
+            fixed = j <= n && f[j] in _BUILTIN_SPECIFIERS
+            _format_part(io, c, w, fixed, dt, locale)
+            i = j
+            prev_backslash = false
+        elseif c == '\\' && i < n
+            i = nextind(f, i)
+            c2 = f[i]
+            print(io, c2)
+            prev_backslash = (c2 == '\\')
+            i = nextind(f, i)
+        else
+            print(io, c)
+            prev_backslash = false
+            i = nextind(f, i)
+        end
+    end
+    return nothing
+end
+
+# Built-in TimeTypes format directly without constructing a dynamic DateFormat, avoiding
+# per-format specialization and allowing `--trim=safe` compilation. External TimeType
+# subtypes (e.g. ZonedDateTime with custom CONVERSION_SPECIFIERS) fall back to DateFormat.
+function format(dt::Union{Date, DateTime, Time, Timestamp}, f::AbstractString; locale::Locale=ENGLISH)
+    loc = locale isa DateLocale ? locale : LOCALES[locale]
+    io = IOBuffer(Vector{UInt8}(undef, max(12, ncodeunits(f))), read=true, write=true)
+    _format_string(io, dt, f, loc)
+    return String(io.data[1:io.ptr - 1])
 end
 
 # show
