@@ -592,6 +592,54 @@ let x = JuliaLowering.include_string(test_mod, """
     @test x === 3
 end
 
+# Variables assigned in a loop with a label may be undefined after the loop
+let ex = quote
+        function f_labeled_loop(n)
+            local v
+            while n > 0
+                @label retry
+                n -= 1
+                n == 5 && @goto retry
+                v = n
+            end
+            (v, 1)
+        end
+        function f_labeled_loop_captured(n)
+            local v
+            while n > 0
+                @label retry
+                n -= 1
+                n == 5 && @goto retry
+                v = n
+            end
+            (() -> (v, 1))()
+        end
+        function f_labeled_loop_repeated(n)
+            defined = Bool[]
+            for _ in 1:2
+                local v
+                while n > 0
+                    @label retry
+                    n -= 1
+                    n == 5 && @goto retry
+                    v = n
+                end
+                push!(defined, @isdefined(v))
+            end
+            defined
+        end
+    end
+    for ev in (jl_eval, fl_eval)
+        m = Module()
+        ev(m, ex)
+        for f in (:f_labeled_loop, :f_labeled_loop_captured)
+            @test ev(m, :($f(6))) == (0, 1)
+            @test_throws UndefVarError(:v, :local) ev(m, :($f(0)))
+        end
+        @test ev(m, :(f_labeled_loop_repeated(6))) == [true, false]
+    end
+end
+
 let keep = JuliaLowering.include_string(test_mod, """
     begin
         function f_for_after_capture(cond)

@@ -4335,8 +4335,8 @@ f(x) = yt(x)
                                          (cdr e))))
                  (leave-loop! old-decls)
                  (if result
-                    #t
-                    (begin (restore prev) #f)))))
+                     (begin (kill) #t)
+                     (begin (restore prev) #f)))))
             ((eq? (car e) '=)
              (begin0 (visit (caddr e))
                      (assign! (cadr e))))
