@@ -10004,6 +10004,40 @@ let A = Tuple{Int,Vararg{Int}}, A′ = Tuple{Int,Vararg{Int,N}} where N,
     @test !(Tuple{Val{3},Val{3}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N})
     @test Tuple{Val{1},Val{1}} <: Union{Tuple{}, Tuple{Val{N},Vararg{Val{N},N}} where N}
 end
+# the result doesn't depend on the order in which the components are added
+let A = Tuple{Int,Vararg{Int}}, B = Tuple{Float64,Vararg{Float64}}
+    for (components, U) in (
+            # a shorter tuple that fits more than one vararg tuple
+            ((Tuple{}, A, B), Union{Tuple{Vararg{Int}}, Tuple{Vararg{Float64}}}),
+            # a shorter tuple that is contained in another component
+            ((Tuple{}, A, Tuple{Vararg{String}}), Union{Tuple{Vararg{Int}}, Tuple{Vararg{String}}}),
+            ((Tuple{}, A, NTuple{N,String} where N), Union{Tuple{Vararg{Int}}, NTuple{N,String} where N}),
+            ((Tuple{Int}, Tuple{Real}, Tuple{Int,Int,Vararg{Int}}), Union{Tuple{Real}, A}),
+            ((Tuple{Int}, Tuple{Int,Vararg{Real}}, Tuple{Int,Int,Vararg{Int}}), Tuple{Int,Vararg{Real}}),
+            # a component that becomes redundant
+            ((Tuple{Real}, A, Tuple{Real,Real,Vararg{Real}}), Tuple{Real,Vararg{Real}}),
+            # unrelated components that are sorted between the tuples
+            ((Tuple{}, Int, A), Union{Int, Tuple{Vararg{Int}}}),
+            ((Tuple{Int,Int}, Tuple{String}, Tuple{Int,Int,Int,Vararg{Int}}), Union{Tuple{String}, Tuple{Int,Int,Vararg{Int}}}))
+        @test Union{components...} == U
+        for (i, j, k) in ((1, 2, 3), (2, 3, 1), (3, 1, 2))
+            a, b, c = components[i], components[j], components[k]
+            @test Union{Union{a, b}, c} == Union{c, Union{b, a}} == U
+        end
+    end
+    @test (Union{Union{Tuple{}, A}, Tuple{T,Vararg{T}}} where T) == (Union{Union{Tuple{}, Tuple{T,Vararg{T}}}, A} where T)
+    # except if a vararg tuple is removed before a shorter one is added, as subtyping doesn't
+    # compare vararg tuples length by length
+    @test_broken Union{Union{Tuple{Int}, Tuple{Int,Int,Vararg{Int}}}, Tuple{Real,Real,Vararg{Real}}} ==
+        Union{Tuple{Int}, Union{Tuple{Int,Int,Vararg{Int}}, Tuple{Real,Real,Vararg{Real}}}}
+    # nor does it depend on how a component is written
+    let T = Union{Int,Float64}
+        @test Union{Tuple{T}, Tuple{T,T,Vararg{T}}} == Union{Tuple{Int}, Tuple{Float64}, Tuple{T,T,Vararg{T}}} == Tuple{T,Vararg{T}}
+    end
+    # tuples are not merged if there is a gap between their lengths
+    @test Union{Tuple{}, Tuple{Int,Int,Vararg{Int}}} != Tuple{Vararg{Int}}
+    @test !(Tuple{Int} <: Union{Tuple{}, B, Tuple{Int,Int,Vararg{Int}}})
+end
 
 @test sizeof(Pair{Union{typeof(Union{}),Nothing}, Union{Type{Union{}},Nothing}}(Union{}, Union{})) == 2
 

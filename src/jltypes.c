@@ -1130,49 +1130,101 @@ static void unbind_vararg_lengths(jl_value_t **temp, size_t nt) JL_CANSAFEPOINT
     }
 }
 
-// merge Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}} into Tuple{Vararg{T}}
-// assumes temp is already sorted by number of type parameters
-STATIC_INLINE void merge_vararg_unions(jl_value_t **temp, size_t nt) JL_CANSAFEPOINT
+// If `tt` is `Tuple{t, ..., t}` or `Tuple{t, ..., Vararg{t}}`, return how many `t` are in front
+// of the `Vararg`, else -1. `Tuple{}` is of this form for every `t`.
+static ssize_t uniform_tuple_length(jl_value_t *tt, jl_value_t *t) JL_NOTSAFEPOINT
 {
-    for (size_t i = nt-1; i > 0; i--) {
-        // match types of form Tuple{T, ..., Vararg{T}}
-        jl_value_t *tt = temp[i];
-        if (!(tt && jl_is_tuple_type(tt))) continue;
-        size_t nfields = jl_nparams(tt);
-        if (nfields <= 1) continue;
-        jl_value_t *va = jl_tparam(tt, nfields-1);
-        if (jl_vararg_kind(va) != JL_VARARG_UNBOUND) continue;
-        jl_value_t *t = jl_unwrap_vararg(va);
-        size_t min_elements = nfields-1;
-        for (size_t j = 0; j < nfields-1; j++)
-            if (!jl_egal(jl_tparam(tt, j), t)) goto outer_loop;
-
-        // look for Tuple{T, T, ...} then Tuple{T, ...}, etc; other components may be in between
-        for (long j = i-1; j >= 0; j--) {
-            jl_value_t *ttj = temp[j];
-            if (!(ttj && jl_is_tuple_type(ttj))) continue;
-            size_t nfieldsj = jl_nparams(ttj);
-            if (nfieldsj != min_elements-1) continue;
-            for (size_t k = 0; k < nfieldsj; k++)
-                if (!jl_egal(jl_tparam(ttj, k), t)) goto inner_loop;
-
-            temp[j] = NULL;
-            min_elements--;
- inner_loop:
-            continue;
-        }
-
-        if (min_elements == nfields-1) continue;
-        jl_value_t** params;
-        JL_GC_PUSHARGS(params, min_elements+1);
-        for (size_t j = 0; j < min_elements; j++)
-            params[j] = t;
-        params[min_elements] = va;
-        temp[i] = jl_apply_type((jl_value_t*)jl_tuple_type, params, min_elements+1);
-        JL_GC_POP();
- outer_loop:
-        continue;
+    if (!jl_is_tuple_type(tt))
+        return -1;
+    size_t n = jl_nparams(tt);
+    if (jl_is_va_tuple((jl_datatype_t*)tt)) {
+        jl_value_t *va = jl_tparam(tt, --n);
+        if (jl_vararg_kind(va) != JL_VARARG_UNBOUND || !jl_egal(jl_unwrap_vararg(va), t))
+            return -1;
     }
+    for (size_t i = 0; i < n; i++)
+        if (!jl_egal(jl_tparam(tt, i), t))
+            return -1;
+    return n;
+}
+
+// Return `Tuple{t, ..., t}` with `n` times `t`, followed by the `Vararg` `va` if it isn't NULL.
+static jl_value_t *make_uniform_tuple(jl_value_t *t, size_t n, jl_value_t *va) JL_CANSAFEPOINT
+{
+    jl_value_t **params;
+    JL_GC_PUSHARGS(params, n+1);
+    for (size_t i = 0; i < n; i++)
+        params[i] = t;
+    params[n] = va;
+    jl_value_t *tt = jl_apply_tuple_type_v(params, va == NULL ? n : n+1);
+    JL_GC_POP();
+    return tt;
+}
+
+// Whether the union of all components except `temp[i]` contains `Tuple{t, ..., t}`, with `n` times `t`.
+static int union_contains_uniform_tuple(jl_value_t **temp, size_t nt, size_t i, jl_value_t *t, size_t n) JL_CANSAFEPOINT
+{
+    int has_free = jl_has_free_typevars(t);
+    int found = 0;
+    jl_value_t *rest = jl_bottom_type, *tt = NULL;
+    JL_GC_PUSH2(&rest, &tt);
+    for (size_t j = 0; j < nt && !found; j++) {
+        jl_value_t *ttj = temp[j];
+        if (j == i || ttj == NULL) continue;
+        jl_value_t *body = jl_unwrap_unionall(ttj);
+        if (!jl_is_tuple_type(body)) continue;
+        // skip tuples that can't have this length
+        size_t nfieldsj = jl_nparams(body);
+        int isva = jl_is_va_tuple((jl_datatype_t*)body);
+        if (isva ? nfieldsj-1 > n : nfieldsj != n) continue;
+        // these are easy to see, also if there are free typevars
+        found = uniform_tuple_length(ttj, t) >= 0 ||
+            (n == 0 && isva && jl_vararg_kind(jl_tparam(body, 0)) == JL_VARARG_UNBOUND);
+        if (!has_free && !jl_has_free_typevars(ttj))
+            rest = rest == jl_bottom_type ? ttj : jl_new_struct(jl_uniontype_type, ttj, rest);
+    }
+    if (!found && rest != jl_bottom_type) {
+        tt = make_uniform_tuple(t, n, NULL);
+        found = jl_subtype(tt, rest);
+    }
+    JL_GC_POP();
+    return found;
+}
+
+// Merge `Union{Tuple{}, Tuple{T}, Tuple{T, T, Vararg{T}}}` into `Tuple{Vararg{T}}`.
+//
+// Subtyping doesn't see that these are equal, so the result must not depend on the order in which
+// the components were added. A shorter tuple can fit more than one `Vararg` tuple, and it may be
+// contained in another component already, e.g. in a `Vararg` tuple that has been merged with it.
+// So every `Tuple{T, ..., Vararg{T}}` starts at the least length for which the union has all
+// longer `Tuple{T, ..., T}`, also if this makes some components overlap.
+static void merge_vararg_unions(jl_value_t **temp, size_t nt) JL_CANSAFEPOINT
+{
+    jl_value_t *tt = NULL;
+    JL_GC_PUSH1(&tt);
+    for (size_t i = 0; i < nt; i++) {
+        // match types of form Tuple{T, ..., Vararg{T}}
+        tt = temp[i];
+        if (!(tt && jl_is_tuple_type(tt) && jl_is_va_tuple((jl_datatype_t*)tt))) continue;
+        jl_value_t *va = jl_tparam(tt, jl_nparams(tt)-1);
+        jl_value_t *t = jl_unwrap_vararg(va);
+        ssize_t nfixed = uniform_tuple_length(tt, t);
+        ssize_t n = nfixed;
+        while (n > 0 && union_contains_uniform_tuple(temp, nt, i, t, n-1))
+            n--;
+        if (n == nfixed) continue;
+        temp[i] = make_uniform_tuple(t, n, va);
+
+        // remove the components that are now redundant
+        int has_free = jl_has_free_typevars(temp[i]);
+        for (size_t j = 0; j < nt; j++) {
+            if (j == i || temp[j] == NULL) continue;
+            int has_free2 = jl_has_free_typevars(temp[j]) | (has_free << 1);
+            if (uniform_tuple_length(temp[j], t) >= n || simple_subtype(temp[j], temp[i], has_free2, 1))
+                temp[j] = NULL;
+        }
+    }
+    JL_GC_POP();
 }
 
 JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
@@ -1208,8 +1260,8 @@ JL_DLLEXPORT jl_value_t *jl_type_union(jl_value_t **ts, size_t n)
         }
     }
     unbind_vararg_lengths(temp, nt);
-    isort_union(temp, nt);
     merge_vararg_unions(temp, nt);
+    isort_union(temp, nt);
     jl_value_t **ptu = &temp[nt];
     *ptu = jl_bottom_type;
     int k;
@@ -1315,8 +1367,8 @@ jl_value_t *simple_union(jl_value_t *a, jl_value_t *b)
         }
     }
     unbind_vararg_lengths(temp, nt);
-    isort_union(temp, nt);
     merge_vararg_unions(temp, nt);
+    isort_union(temp, nt);
     temp[nt] = jl_bottom_type;
     size_t k;
     for (k = nt; k-- > 0; ) {
