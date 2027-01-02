@@ -14,8 +14,8 @@ function github_paragraph(stream::IO, md::MD)
             char = '\n'
         end
         if char == '\n'
-            eof(stream) && break
-            if blankline(stream) || _parse(stream, md, breaking = true)
+            if eof(stream) ? !addlazyline!(stream, md) :
+                    blankline(stream) || _parse(stream, md, breaking = true)
                 break
             else
                 write(buffer, '\n')

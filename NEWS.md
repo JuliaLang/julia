@@ -218,6 +218,10 @@ Standard library changes
 
 #### Markdown
 
+* In a list item or block quote, a line that continues a paragraph no longer has to be indented or
+  start with `>`, as in CommonMark. A line that follows a list or block quote therefore belongs to
+  its last paragraph; leave a blank line between them to begin a new one ([#30198]).
+
 #### Mmap
 
 #### Profile

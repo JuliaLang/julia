@@ -29,6 +29,7 @@ FinalizerUse(idx::Int) = SSAUse(:finalizer, idx)
 This struct keeps track of all uses of some mutable struct allocated in the current function:
 - `du.uses::Vector{SSAUse}` are some "usages" (like `getfield`) of the struct
 - `du.defs::Vector{Int}` are all instances of `setfield!` on the struct
+
 The terminology refers to the uses/defs of the "slot bundle" that the mutable struct represents.
 
 `du.uses` tracks all instances of `getfield` and `isdefined` calls on the struct.

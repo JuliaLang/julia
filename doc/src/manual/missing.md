@@ -33,6 +33,7 @@ achieved by:
  - adding a specific method defined for arguments of type `Missing`,
  - accepting arguments of this type, and passing them to functions
    which propagate them (like standard math operators).
+
 Packages should consider
 whether it makes sense to propagate missing values when defining new functions,
 and define methods appropriately if this is the case. Passing a `missing` value

@@ -126,6 +126,7 @@ const DenseVecOrMat{T} = Union{DenseVector{T}, DenseMatrix{T}}
 This internal macro converts:
 - `getindex(xs::Tuple, i::Int)` -> `__inbounds_getindex(xs, i)`
 - `setindex!(xs::Vector{T}, x, i::Int)` -> `__inbounds_setindex!(xs, x, i)`
+
 to tell the compiler that indexing operations within the applied expression are always
 inbounds and do not need to taint `:noub`. The assertion is made on each call, rather than
 on these methods, since it holds only where this macro is applied, not for any input.

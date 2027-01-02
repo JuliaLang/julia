@@ -104,6 +104,7 @@ following meanings:
   * `NOUB_IF_NOINBOUNDS`: this method is guaranteed to not execute any undefined behavior
     under the assumption that its `@boundscheck` code is not elided (which happens when the
     caller does not set nor propagate the `@inbounds` context)
+
   Note that undefined behavior may technically cause the method to violate any other effect
   assertions (such as `:consistent` or `:effect_free`) as well, but we do not model this,
   and they assume the absence of undefined behavior.

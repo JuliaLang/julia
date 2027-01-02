@@ -609,6 +609,7 @@ an `Int`.
 * `newindex(I, keep, default)` constrains `I` using the pre-computed tuples `keep` and `default`.
     * `keep` is a tuple of `Bool`s, where `keep[d] == true` means that dimension `d` in `I` should be preserved as is
     * `default` is a tuple of Integers, specifying what index to use in dimension `d` when `keep[d] == false`.
+
     Any remaining indices in `I` beyond the length of the `keep` tuple are truncated. The `keep` and `default`
     tuples may be created by `newindexer(argument)`.
 """

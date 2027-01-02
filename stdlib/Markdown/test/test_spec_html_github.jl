@@ -39,7 +39,6 @@ known_broken = BitSet([
     89,
     90,
     91,
-    93,
     95,
     96,
     102,
@@ -87,13 +86,7 @@ known_broken = BitSet([
     217,
     218,
     226,
-    232,
-    233,
     237,
-    238,
-    247,
-    250,
-    251,
     254,
     257,
     263,
@@ -107,7 +100,6 @@ known_broken = BitSet([
     287,
     288,
     290,
-    291,
     292,
     293,
     294,
@@ -987,12 +979,12 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 93 (known broken)
+    # Example 93
     input = "> foo\nbar\n===\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<p>foo\nbar\n===</p>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 93)
+    @test expected == actual
 
     # Example 94
     input = "- Foo\n---\n"
@@ -2009,19 +2001,19 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 232 (known broken)
+    # Example 232
     input = "> # Foo\n> bar\nbaz\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<h1>Foo</h1>\n<p>bar\nbaz</p>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 232)
+    @test expected == actual
 
-    # Example 233 (known broken)
+    # Example 233
     input = "> bar\nbaz\n> foo\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<p>bar\nbaz\nfoo</p>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 233)
+    @test expected == actual
 
     # Example 234
     input = "> foo\n---\n"
@@ -2051,12 +2043,12 @@ end
     actual = Markdown.html(md)
     expected == actual && push!(now_passing, 237)
 
-    # Example 238 (known broken)
+    # Example 238
     input = "> foo\n    - bar\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<p>foo\n- bar</p>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 238)
+    @test expected == actual
 
     # Example 239
     input = ">\n"
@@ -2114,12 +2106,12 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 247 (known broken)
+    # Example 247
     input = "> bar\nbaz\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<p>bar\nbaz</p>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 247)
+    @test expected == actual
 
     # Example 248
     input = "> bar\n\nbaz\n"
@@ -2135,19 +2127,19 @@ end
     actual = Markdown.html(md)
     @test expected == actual
 
-    # Example 250 (known broken)
+    # Example 250
     input = "> > > foo\nbar\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<blockquote>\n<blockquote>\n<p>foo\nbar</p>\n</blockquote>\n</blockquote>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 250)
+    @test expected == actual
 
-    # Example 251 (known broken)
+    # Example 251
     input = ">>> foo\n> bar\n>>baz\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<blockquote>\n<blockquote>\n<blockquote>\n<p>foo\nbar\nbaz</p>\n</blockquote>\n</blockquote>\n</blockquote>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 251)
+    @test expected == actual
 
     # Example 252
     input = ">     code\n\n>    not code\n"
@@ -2429,12 +2421,12 @@ end
     actual = Markdown.html(md)
     expected == actual && push!(now_passing, 290)
 
-    # Example 291 (known broken)
+    # Example 291
     input = "  1.  A paragraph\n    with two lines.\n"
     md = Markdown.parse(input; flavor=:github)
     expected = "<ol>\n<li>A paragraph\nwith two lines.</li>\n</ol>\n"
     actual = Markdown.html(md)
-    expected == actual && push!(now_passing, 291)
+    @test expected == actual
 
     # Example 292 (known broken)
     input = "> 1. > Blockquote\ncontinued here.\n"

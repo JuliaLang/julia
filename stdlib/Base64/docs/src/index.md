@@ -8,6 +8,7 @@ The Base64 standard library implements encoding and decoding of the [base64](htt
 - Non-alphabet characters are ignored when decoding (see [section 3.3 of RFC 4648](https://datatracker.ietf.org/doc/html/rfc4648#section-3.3)).
 - When decoding, if the data has padding outside of its specified location in the last 0-2 characters of the last group of four alphabet characters (e.g. `"A==="`, `"AAAA="`, `"A=AA"`), the data is rejected with `ArgumentError: malformed base64 sequence`.
 - Padding is optional when decoding (`"AA"` and `"AA=="` are equally valid), and is always inserted when encoding.
+
 The following alphabet is used:
 
 | Value | Encoding | Value | Encoding | Value | Encoding | Value   | Encoding |
