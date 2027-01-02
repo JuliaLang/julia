@@ -4691,10 +4691,11 @@ static jl_code_instance_t *jl_compile_method_very_internal(jl_method_instance_t 
     uint64_t inference_start = jl_typeinf_timing_begin(); // Special-handling for reentrancy
 
     // Is a recompile if there is cached code, and it was compiled (not only inferred) before
+    // Code of another cache owner (see `cache_owner`) can't be called here, so it doesn't count
     int is_recompile = 0;
     jl_code_instance_t *codeinst_old = jl_atomic_load_relaxed(&mi->cache);
     while (codeinst_old != NULL) {
-        if (jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
+        if (codeinst_old->owner == jl_nothing && jl_atomic_load_relaxed(&codeinst_old->invoke) != NULL) {
             is_recompile = 1;
             break;
         }
