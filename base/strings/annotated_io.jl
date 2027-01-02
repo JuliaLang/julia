@@ -248,6 +248,9 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
         write(out, str)
         return out
     end
+    # Keep the last value returned by a replacement function, since it can have annotations.
+    lastvalue = Ref{Any}()
+    replacers = map(r -> r isa Function ? x -> (lastvalue[] = r(x)) : r, replacers)
     # Modelled after `Base.annotated_chartransform`, but needing
     # to handle a bit more complexity.
     isappending = eof(out)
@@ -255,10 +258,12 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
     bytepos = bytestart = firstindex(str.string)
     replacements = [(region = (bytestart - 1):(bytestart - 1), offset = position(out))]
     nrep = 1
-    while nrep <= count
+    atend = false
+    while nrep <= count && !atend
         repspans, ridx, xspan, newbytes, bytepos = @inline _replace_once(
             out.io, str.string, bytestart, e1, patterns, replacers, repspans, count, nrep, bytepos)
-        first(xspan) >= e1 && break
+        first(xspan) > e1 && break
+        atend = first(xspan) == e1 # an empty match at the end is the last one
         nrep += 1
         # NOTE: When the replaced pattern ends with a multi-codeunit character,
         # `xspan` only covers up to the start of that character. However,
@@ -271,7 +276,10 @@ function replace(out::AnnotatedIOBuffer, str::AnnotatedString, pat_f::Pair...; c
         thisrep = (region = xspan, offset = drift + newbytes - length(xspan))
         destoff = first(xspan) - 1 + drift
         push!(replacements, thisrep)
+        # no bytes are added if an empty match right after another match was skipped
+        newbytes > 0 || continue
         replacement = replacers[ridx]
+        replacement isa Function && (replacement = lastvalue[])
         _isannotated(replacement) || continue
         annots = annotations(replacement)
         annots′ = if eltype(annots) == Annotation # When it's a char not a string

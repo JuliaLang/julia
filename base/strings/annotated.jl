@@ -360,12 +360,18 @@ function repeat(c::AnnotatedChar, r::Integer)
 end
 
 function reverse(s::AnnotatedString)
-    lastind = lastindex(s)
+    len = ncodeunits(s)
+    unannot = reverse(s.string)
+    # the region of the whole string ends at the start of the last character
+    fullregion, newfullregion = firstindex(s):lastindex(s), firstindex(unannot):lastindex(unannot)
+    # index after the region, which for an empty region is its start
+    stop(region) = isempty(region) ? first(region) : nextind(s, last(region))
     AnnotatedString(
-        reverse(s.string),
+        unannot,
         [@inline(setindex(annot,
-                  UnitRange(1 + lastind - last(annot.region),
-                            1 + lastind - first(annot.region)),
+                  annot.region == fullregion ? newfullregion :
+                  UnitRange(2 + len - stop(annot.region),
+                            1 + len - first(annot.region)),
                   :region))
          for annot in s.annotations])
 end

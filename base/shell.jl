@@ -970,8 +970,8 @@ function shell_escape_csh(io::IO, args::AbstractString...)
         i = 1
         while true
             for (r,e) = (r"^[A-Za-z0-9/\._-]+\z"sa => "",
-                         r"^[^']*\z"sa => "'", r"^[^\$\`\"]*\z"sa => "\"",
-                         r"^[^']+"sa  => "'", r"^[^\$\`\"]+"sa  => "\"")
+                         r"^[^']*\z"sa => "'", r"^[^\$\`\"\\]*\z"sa => "\"",
+                         r"^[^']+"sa  => "'", r"^[^\$\`\"\\]+"sa  => "\"")
                 if ((m = match(r, SubString(arg, i))) !== nothing)
                     write(io, e)
                     write(io, replace(m.match, '\n' => "\\\n"))

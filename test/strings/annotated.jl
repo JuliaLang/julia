@@ -160,6 +160,16 @@ end
     @test repeat(str1[1], 3) == Base.AnnotatedString("ttt", [(1:3, :label, 5)])
     @test reverse(str1) == Base.AnnotatedString("tset", [(1:4, :label, 5)])
     @test reverse(str2) == Base.AnnotatedString("esac", [(2:3, :label, "oomph")])
+    # an empty region stays empty
+    @test Base.annotations(reverse(Base.AnnotatedString("éa", [(3:2, :a, 1)]))) == [(region=2:1, label=:a, value=1)]
+    @test isempty(only(Base.annotations(reverse(Base.AnnotatedString("aé", [(2:1, :a, 1)])))).region)
+    # the last character of the string or of a region can have several code units
+    @test reverse(Base.AnnotatedString("aéb🍕", [(1:1, :a, 1), (2:3, :é, 2), (2:4, :éb, 3), (1:5, :all, 4)])) ==
+        Base.AnnotatedString("🍕béa", [(8:8, :a, 1), (6:7, :é, 2), (5:7, :éb, 3), (1:8, :all, 4)])
+    let str = Base.annotate!(Base.AnnotatedString("aé"), :a, 1)
+        @test reverse(reverse(str)) == str
+        @test isempty(Base.annotations(Base.annotate!(reverse(str), :a, nothing)))
+    end
 end
 
 @testset "Unicode" begin
@@ -410,6 +420,17 @@ end
     end
 
     @testset "Pattern Types" begin
+        @testset "Function replacement" begin
+            @test replace(astr("a bc", (1:4, :red)), r"\w+" => s -> astr(uppercase(s), (1:ncodeunits(s), :blue))) ==
+                astr("A BC", (2:2, :red), (1:1, :blue), (3:4, :blue))
+            @test replace(astr("abc"), islowercase => c -> Base.AnnotatedChar(c, [(label=:face, value=:blue)]), count=2) ==
+                astr("abc", (1:2, :blue))
+            @test replace(astr("abc", (1:3, :red)), "a" => uppercase, "c" => s -> astr("X", (1:1, :blue))) ==
+                astr("AbX", (2:2, :red), (3:3, :blue))
+            # the function is not called for an empty match right after another match
+            @test replace(astr("a"), 'a' => "A", r"$" => uppercase) == astr("A")
+        end
+
         @testset "Char" begin
             @test replace(astr("hello", (1:5, :red)), 'l' => 'L') ==
                 astr("heLLo", (1:2, :red), (5:5, :red))
@@ -436,6 +457,16 @@ end
                 astr("heLo", (3:3, :red))
             @test replace(astr("ab", (1:2, :red)), r"" => "^") ==
                 astr("^a^b^", (2:2, :red), (4:4, :red))
+            @test replace(astr("ab", (1:2, :red)), r"$" => astr("X", (1:1, :blue))) ==
+                astr("abX", (1:2, :red), (3:3, :blue))
+            @test replace(astr("abc"), r"b" => "", r"$" => astr("X", (1:1, :blue)), count=2) ==
+                astr("acX", (3:3, :blue))
+            @test replace(astr(""), "" => astr("X", (1:1, :blue))) == astr("X", (1:1, :blue))
+            # annotations are only added for text that was inserted
+            let str = replace(astr("abc"), r"b*" => astr("X", (1:1, :blue)))
+                @test all(a -> String(str)[a.region] == "X", Base.annotations(str))
+                @test length(Base.annotations(str)) == count('X', String(str))
+            end
             @test replace(astr("abc", (1:3, :red)), r"b?" => "X") ==
                 astr("XaXcX", (2:2, :red), (4:4, :red))
             @test replace(astr("aaa", (1:3, :red)), r"a+" => "b") ==

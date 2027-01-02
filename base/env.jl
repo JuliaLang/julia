@@ -274,9 +274,10 @@ been restored.
     Changing the environment is not thread-safe. For running external commands with a different
     environment from the parent process, prefer using [`addenv`](@ref) over `withenv`.
 """
-function withenv(f, keyvals::Pair{T}...) where T<:AbstractString
-    old = Dict{T,Any}()
-    for (key,val) in keyvals
+function withenv(f, keyvals::Pair{<:AbstractString}...)
+    old = Dict{String,Any}()
+    for (k,val) in keyvals
+        key = String(k)
         haskey(old, key) || (old[key] = get(ENV,key,nothing))
         val !== nothing ? (ENV[key]=val) : delete!(ENV, key)
     end

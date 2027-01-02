@@ -1454,6 +1454,19 @@ end
     end
 end
 
+@testset "parsed_toml after a parse error" begin
+    mktempdir() do dir
+        file = joinpath(dir, "Project.toml")
+        write(file, "a = 1\n")
+        @test Base.parsed_toml(file) == Dict("a" => 1)
+        write(file, "not valid\n")
+        @test_throws Base.TOML.ParserError Base.parsed_toml(file)
+        @test_throws Base.TOML.ParserError Base.parsed_toml(file)
+        write(file, "a = 23\n")
+        @test Base.parsed_toml(file) == Dict("a" => 23)
+    end
+end
+
 # TOML reads `deps = []` as a `Vector{Any}`, which must still count as no dependencies
 @testset "Manifest entry with an empty deps list" begin
     mkdepottempdir() do depot

@@ -1605,6 +1605,8 @@ if Sys.iswindows()
         @test Base.cwstring(str_0) == UInt16[0x0000]
         @test_throws ArgumentError Base.cwstring(str_1)
         @test_throws ArgumentError Base.cwstring(str_2)
+        # overlong encoding of NUL
+        @test_throws ArgumentError Base.cwstring("a\xc0\x80b")
         @test Base.cwstring(str_3) == UInt16[0x0061, 0x0723, 0xd808, 0xdc00, 0x0000]
     end
 end
