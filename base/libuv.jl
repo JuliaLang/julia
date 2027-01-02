@@ -89,6 +89,13 @@ struct IOError <: Exception
     IOError(msg::AbstractString, code::Integer) = new(msg, code)
 end
 
+# Whether a path in the message `msg` starts with a `~`, which a shell might have expanded.
+# Paths in messages are quoted. `/cwd/~/x` counts too, as `abspath("~/x")` returns it.
+# Anywhere else, as in `RUNNER~1` or `file.txt~`, the `~` is just a part of a name.
+function has_leading_tilde(msg::String)
+    return startswith(msg, '~') || any(occursin(msg), ("\"~", "'~", "/~/", "\\~\\"))
+end
+
 function showerror(io::IO, e::IOError)
     print(io, "IOError: ", e.msg)
     e.code == UV_ENOENT && show_tilde_hint(io, e.msg)
@@ -97,7 +104,7 @@ end
 
 # Explain a "no such file" error if a `~` in the path may be the reason for it.
 function show_tilde_hint(io::IO, msg::String)
-    if '~' in msg
+    if has_leading_tilde(msg)
         print(io, "\nMany shells expand '~' to the home directory in unquoted strings. To replicate this behavior, call",
                   " `expanduser` to expand the '~' character to the user’s home directory.")
     end
