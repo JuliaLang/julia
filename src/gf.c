@@ -1803,17 +1803,16 @@ static void cache_insert(
             min_valid == jl_atomic_load_relaxed(&definition->primary_world) &&
             !(jl_atomic_load_relaxed(&newmeth->dispatch_status) & METHOD_SIG_LATEST_ONLY);
 
-        // Combined trylock for both dispatch_status setting and max_world restoration
-        if ((should_set_dispatch_status || unconstrained_max) &&
+        // Combined trylock for both dispatch_status setting and max_world restoration,
+        // which are both right only if the result holds in the latest world
+        if (unconstrained_max &&
             jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
             JL_LOCK(&world_counter_lock);
             if (jl_atomic_load_relaxed(&jl_world_counter) == current_world) {
                 if (should_set_dispatch_status) {
                     jl_atomic_store_relaxed(&newmeth->dispatch_status, METHOD_SIG_LATEST_ONLY);
                 }
-                if (unconstrained_max) {
-                    jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
-                }
+                jl_atomic_store_relaxed(&newentry->max_world, ~(size_t)0);
             }
             JL_UNLOCK(&world_counter_lock);
         }
@@ -1935,6 +1934,12 @@ static void recache_method(
         // a UnionAll or free-typevar signature (e.g. the specTypes of a sig-widened
         // MethodInstance) can never serve as an exact-dispatch cache key
         cache_with_orig = 1;
+    // An entry keyed by the compilation signature would run every call it matches
+    // with `newmeth`'s static parameters. When `tt` does not determine them
+    // (such as `T` for `::Type{T}` given a `Type`), another call may still
+    // determine them, and `newmeth` cannot serve it.
+    for (size_t i = 0; !cache_with_orig && i < jl_svec_len(newmeth->sparam_vals); i++)
+        cache_with_orig = jl_is_svec(jl_svecref(newmeth->sparam_vals, i));
     if (cache_with_orig && (orig_in_cache || tt == NULL)) {
         if (mc) JL_UNLOCK(&mc->writelock);
         return; // the entry for `tt` alone is sufficient (or no orig tt to cache with)
@@ -2087,15 +2092,6 @@ JL_DLLEXPORT void jl_recache_method_by_type(jl_value_t *tt, jl_svec_t *sparams,
         // that `tt` determines, so `newmeth` cannot serve this call. Leave it
         // to dispatch to cache a MethodInstance with the call's parameters.
         return;
-    // The entry is keyed by the compilation signature, so every call it matches
-    // would run with `newmeth`'s static parameters. When `tt` does not determine
-    // them either (such as `T` for `::Type{T}` given a `Type`), a call may still
-    // determine them, and `newmeth` cannot serve it.
-    for (size_t i = 0; i < jl_svec_len(newmeth->sparam_vals); i++) {
-        jl_value_t *sp = jl_svecref(newmeth->sparam_vals, i);
-        if (jl_is_svec(sp))
-            return;
-    }
     jl_method_t *definition = newmeth->def.method;
     if (!jl_is_dispatch_tupletype(tt))
         tt = NULL;
@@ -2511,8 +2507,9 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // it is more specific than the new method (below): skip the subtype tests otherwise
         if (m == m2 || (!ambig && !morespec[k]))
             continue;
-        // see if m2 also fully covered this intersection
-        if (!(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
+        // see if m2 also fully covered this intersection, and m was not already dominant over it
+        if (method_morespecific_recorded(m, m2) ||
+            !(jl_subtype(isect, m2->sig) || (isect2 && jl_subtype(isect2, m2->sig))))
             continue;
         if (morespec[k])
             // not actually shadowing this--m2 will still be better
@@ -2520,9 +2517,8 @@ static int is_replacing(char ambig, jl_value_t *type, jl_method_t *m, jl_method_
         // if type is not more specific than m (thus now dominating it)
         // then there is a new ambiguity here,
         // since m2 was also a previous match over isect,
-        // see if m was previously dominant over all m2
-        // or if this was already ambiguous before
-        if (ambig && !jl_type_morespecific(m->sig, m2->sig)) {
+        // see if this was already ambiguous before
+        if (ambig) {
             // m and m2 were previously ambiguous over the full intersection of mi with type, and will still be ambiguous with addition of type
             return 0;
         }
@@ -3769,8 +3765,18 @@ static int invalidate_deleted_dispatch(jl_typemap_entry_t *deleted, size_t max_w
     JL_GC_PUSH1(&shadowed);
     for (size_t j = 0, n = jl_array_nrows(shadowed); j < n; j++) {
         jl_method_t *m = (jl_method_t*)jl_array_ptr_ref(shadowed, j);
-        if (!jl_type_morespecific(m->sig, type)) // otherwise m wins wherever both match
-            invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, NULL);
+        if (jl_type_morespecific(m->sig, type)) {
+            // m wins wherever both match, unless a method that beats m was ambiguous with `deleted`
+            size_t k;
+            for (k = 0; k < n; k++) {
+                jl_method_t *m2 = (jl_method_t*)jl_array_ptr_ref(shadowed, k);
+                if (method_morespecific_recorded(m2, m) && !method_morespecific_recorded(m2, method))
+                    break;
+            }
+            if (k == n)
+                continue;
+        }
+        invalidate_method_dispatch(&env, m, type, NULL, 0, 0, NULL, NULL);
     }
     JL_GC_POP();
     return env.invalidated;
