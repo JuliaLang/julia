@@ -956,6 +956,47 @@ end
 struct S22624{A,B,C} <: Ref{S22624{Int,A}}; end
 @test sizeof(S22624) == sizeof(S22624{Int,Int,Int}) == 0
 
+# a type applied, in its own definition, to one of its variables in another position:
+# the variables that are left free in the wrapper must not capture it
+struct SelfField{A,B,C}
+    v::Vector{SelfField{B}}
+    w::SelfField{B,A}
+end
+@test fieldtype(SelfField{Int,String,Bool}, :v) == Vector{SelfField{String}}
+@test fieldtype(SelfField{Int,String,Bool}, :w) == SelfField{String,Int}
+@test fieldtype(SelfField, :v) == Vector{SelfField{T}} where T
+abstract type SelfSuper{A,B} <: Ref{SelfSuper{B}} end
+@test supertype(SelfSuper{Int,String}) == Ref{SelfSuper{String}}
+@test supertype(SelfSuper) == Ref{SelfSuper{T}} where T
+abstract type SelfSuper3{A,B,C} <: Ref{SelfSuper3{B,C}} end
+@test supertype(SelfSuper3{Int,String,Bool}) == Ref{SelfSuper3{String,Bool}}
+@test supertype(SelfSuper3{Int,String}) == Ref{SelfSuper3{String,C}} where C
+@test supertype(SelfSuper3) == Ref{SelfSuper3{B,C}} where {B,C}
+abstract type SelfSuper4{A,B,C,D} <: Ref{Tuple{SelfSuper4{B,C},SelfSuper4{D,A}}} end
+@test supertype(SelfSuper4{Int,String,Bool,Char}) == Ref{Tuple{SelfSuper4{String,Bool},SelfSuper4{Char,Int}}}
+# the same if the bounds of a variable change, too
+abstract type SelfBound{A,B,C} <: Ref{SelfBound{D,C} where D<:Union{C,Int}} end
+@test supertype(SelfBound{Bool,String,Char}) == Ref{SelfBound{D,Char} where D<:Union{Char,Int}}
+abstract type SelfBound2{A,B,C} <: Ref{SelfBound2{A,B,C} where C<:Union{B,Int}} end
+@test supertype(SelfBound2{Bool,String,Char}) == Ref{SelfBound2{Bool,String,C} where C<:Union{String,Int}}
+abstract type SelfBound3{A,B<:Vector{A}} <: Ref{SelfBound3{B}} end
+@test supertype(SelfBound3{Int,Vector{Int}}) == Ref{SelfBound3{Vector{Int}}}
+# looking up the `Vector` compares it with the one in progress
+abstract type SelfSuper5{A,B,C} <: Ref{Vector{SelfSuper5{C}}} end
+@test supertype(SelfSuper5{Int,String,Bool}) == Ref{Vector{SelfSuper5{Bool}}}
+# `SelfNested{String,C}` needs its supertype while that of `SelfNested{String,B}` is computed
+abstract type SelfParam{T} end
+struct SelfNeeds{A,B<:SelfParam} end
+struct SelfNested{A,B} <: SelfParam{SelfNested{A,Int}}
+    x::Vector{SelfNeeds{A,SelfNested{A,C} where C}}
+end
+@test supertype(SelfNested{String}) == SelfParam{SelfNested{String,Int}}
+@test fieldtype(SelfNested{String,Int}, :x) == Vector{SelfNeeds{String,SelfNested{String}}}
+let X = TypeVar(:X), T = TypeVar(:T), U = UnionAll(X, UnionAll(T, Pair{X,T}))
+    @test UnionAll(T, U{T}) == Pair
+    @test UnionAll(T, U{Vector{T}}) == Pair{Vector{T}} where T
+end
+
 # issue #42297
 mutable struct Node42297{T, V}
     value::V

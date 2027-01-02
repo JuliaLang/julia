@@ -272,6 +272,12 @@ JL_DLLEXPORT int jl_types_struct_equiv(jl_value_t *a, jl_value_t *b)
     return egal_types(a, b, NULL, 0);
 }
 
+// the same if each `var` of `env`, free in `a`, stands for its `val`, free in `b`
+int jl_types_struct_equiv_env(jl_value_t *a, jl_value_t *b, jl_typeenv_t *env)
+{
+    return egal_types(a, b, env, 0);
+}
+
 #ifndef JL_LIBRARY_STATIC
 // in the static build the public jl_egal is an alias of ijl_egal (julia.h)
 JL_DLLEXPORT int (jl_egal)(const jl_value_t *a JL_MAYBE_UNROOTED, const jl_value_t *b JL_MAYBE_UNROOTED) JL_NOTSAFEPOINT
