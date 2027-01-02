@@ -279,6 +279,34 @@ let x = [1,2,3]
     @. f(x) = x^2
     @test f(x) == [1,4,9]
 end
+@testset "@. with a return type or `where` in the signature" begin
+    x = [1,2,3]
+    @. f1(x::T) where {T} = x^2
+    @. f2(x)::Vector{Float64} = x^2
+    @. (f3(x::T)::T) where {T} = x^2
+    @. function f4(x::Vector{T}, y::S=1)::Vector{T} where {T<:Real, Int<:S<:Real}; x^2 + y; end
+    @. function f5(x::Vector{T}) where T<:S where S>:Int; x^2; end
+    @. function f6(x)::Vector{Float64}; x^2; end
+    @test f1(x) == f3(x) == f5(x) == [1,4,9]
+    @test f2(x)::Vector{Float64} == f6(x)::Vector{Float64} == [1,4,9]
+    @test f4(x) == [2,5,10]
+    @test (@. let f(x)::Vector{Float64} = x^2; $f(x); end)::Vector{Float64} == [1,4,9]
+    # a spliced call is not a signature
+    y = copy(x)
+    @. $view(y, 2:3)::AbstractVector = x[1:2] + 10
+    @test y == [1,11,12]
+    @. $view(y, 2:3) = 0
+    @test y == [1,0,0]
+end
+@testset "@. with bounds of type parameters" begin
+    x = [1,2,3]
+    @test (@. function (x::Vector{T}) where {T<:Real}; x^2; end)(x) == [1,4,9]
+    @test (@. function (x::Vector{T}) where {Int<:T<:Real}; x^2; end)(x) == [1,4,9]
+    @test (@. ((x::Vector{T}) where {T>:Int}) -> x^2)(x) == [1,4,9]
+    @test (@. (x::Vector{<:Real}) -> x^2)(x) == [1,4,9]
+    @test (@. [x, 1] isa Vector{<:Real}) == [true, false]
+    @test (@. $Ref(x) isa (Vector{T} where T<:$eltype(x)))
+end
 
 # Issue #23622: @. with chained comparisons
 let x = [1,2,3]
