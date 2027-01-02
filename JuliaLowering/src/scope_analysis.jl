@@ -678,6 +678,15 @@ function _resolve_scopes(ctx::ScopeResolutionContext, ex::SyntaxTree,
                 e = ex[2][1]
                 throw(LoweringError(e, "this syntax is only allowed in top level code"))
             end
+        elseif etype == "nospecialize" || etype == "specialize"
+            v = ex[2]
+            b = resolve_name(ctx, v)
+            is_own = !isnothing(b) && b.lambda_id == enclosing_lambda(ctx, scope).id
+            # flisp only rejects locals, and ignores other non-arguments
+            if is_own && b.kind === :local ||
+                !(is_own && b.kind === :argument) && !is_flisp_compat(v)
+                throw(LoweringError(v, "`@$etype` applied to `$(syntax_name(v))`, which is not an argument of this function"))
+            end
         else
             @jl_assert false (ex, "unknown syntax assertion")
         end

@@ -1091,7 +1091,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
                     int sn = (int)jl_slot_number(aj) - 2;
                     if (sn < 0) // @nospecialize on self is valid but currently ignored
                         continue;
-                    if (sn > (m->nargs - 2)) {
+                    if (sn + 2 > m->nargs) {
                         jl_error("@nospecialize annotation applied to a non-argument");
                     }
                     if (sn >= sizeof(m->nospecialize) * 8) {
@@ -1114,7 +1114,7 @@ JL_DLLEXPORT void jl_method_set_source(jl_method_t *m, jl_code_info_t *src) JL_C
                     int sn = (int)jl_slot_number(aj) - 2;
                     if (sn < 0) // @specialize on self is valid but currently ignored
                         continue;
-                    if (sn > (m->nargs - 2)) {
+                    if (sn + 2 > m->nargs) {
                         jl_error("@specialize annotation applied to a non-argument");
                     }
                     if (sn >= sizeof(m->nospecialize) * 8) {
