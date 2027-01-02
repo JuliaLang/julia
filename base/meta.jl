@@ -345,8 +345,14 @@ function _parse_string(text::AbstractString, filename::AbstractString,
         throw(BoundsError(text, index))
     end
     ex, offset::Int = _parse(text, filename, lineno, index-1, options)
-    if isdefined(Base, :Syntax) && type == Expr && ex isa Base.Syntax
-        ex = Base.syntax_to_expr(ex)
+    if isdefined(Base, :Syntax)
+        if type == Expr && ex isa Base.Syntax
+            ex = Base.syntax_to_expr(ex)
+        elseif type == Base.Syntax && !(ex isa Base.Syntax) && ex !== nothing
+            # Not every parser knows `Syntax`: flisp and registered versions of
+            # JuliaSyntax return `Expr`. (`nothing` means end of input for all.)
+            ex = Base.expr_to_syntax(ex, LineNumberNode(lineno, filename))
+        end
     end
     ex, offset+1
 end
