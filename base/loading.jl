@@ -96,6 +96,19 @@ end
 search_stopenv(stopenv::Union{Nothing, String}) =
     (loading_extension || precompiling_extension) ? nothing : stopenv
 
+# If a search for `pkg` that ends at the load path entry `stopenv` found nothing, name the environment
+# where it ended, for use after "Run `Pkg.instantiate()`": the first one that records `pkg` without
+# having its files, or else `stopenv`. Return an empty string if there is none with a project file.
+function uninstantiated_env_hint(pkg::PkgId, stopenv::Union{String, Nothing})
+    pkg.uuid === nothing && return "" # never in a manifest
+    for (env, root) in loading_env_stack()
+        if root == stopenv || _locate_package(env, pkg) !== nothing
+            return env isa ExplicitEnv ? " in the environment $(repr(dirname(env.path)))" : ""
+        end
+    end
+    return ""
+end
+
 # Let codegen map the source paths recorded in the system image (see `find_source_file`
 # and `fixup_stdlib_path`) onto the installed sources, so that the debug info of
 # JIT-compiled code refers to files that exist on this machine.
@@ -2205,9 +2218,10 @@ function package_not_found_message(pkg::PkgId, stopenv::Union{String, Nothing}, 
     # unlike `_locate_package`, this finds the package also if the file does not exist
     found = @lock require_lock _search_package(loading_env_stack(), pkg, search_stopenv(stopenv))
     if found === nothing
+        env_hint = @lock require_lock uninstantiated_env_hint(pkg, stopenv)
         return """
             Package $pkgstr is required but does not seem to be installed:
-             - Run `Pkg.instantiate()` to install all recorded dependencies.
+             - Run `Pkg.instantiate()`$env_hint to install all recorded dependencies.
             """
     end
     # An environment says where the file should be, and `Pkg.instantiate()` would not add it.
