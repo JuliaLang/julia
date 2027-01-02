@@ -1002,6 +1002,15 @@ function type_value_to_egal(@nospecialize(v), @nospecialize(fallback))
     return Core.TypeEgal{v}
 end
 
+# Whether a TypeVar `X` with the bounds `Union{} <: X <: ub` can match a value that is not a type.
+# Subtyping lets `X<:S` match the same value as `S`, or any value if `S` is `Any`. It is enough
+# if one member of a `Union` allows this. No other lower bound than `Union{}` does.
+function admits_nontype(@nospecialize(ub))
+    ub = unwrap_unionall(unwraptv_ub(ub))
+    isa(ub, Union) && return admits_nontype(ub.a) || admits_nontype(ub.b)
+    return ub === Any
+end
+
 # Compute the abstract value `ty` for a sparam whose inferred env entry carries
 # a TypeVar (either the sig's own `vᵢ` for unspecialized MIs, or a possibly
 # narrowed `output_tvar` from subtyping). First try to sharpen via
@@ -1021,8 +1030,8 @@ function sptype_for_tvar(vᵢ::TypeVar, output_tvar::TypeVar, sigtypes::Core.Sim
             end
         end
     end
-    if Any === output_tvar.ub && Bottom === output_tvar.lb
-        # `Bottom <: T <: Any` additionally allows non-Type tvars
+    if Bottom === output_tvar.lb && admits_nontype(output_tvar.ub)
+        # the static parameter can be a value that is not a type, such as `:a`
         return Any
     end
     if output_tvar.lb === output_tvar.ub
