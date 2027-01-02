@@ -1000,11 +1000,10 @@ JL_DLLEXPORT jl_binding_t *jl_get_binding_wr(jl_module_t *m JL_PROPAGATES_ROOT, 
     return b;
 }
 
-// return module of binding
-JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
+// Follow the imports of `b` in `world`, including implicit imports of constants, and return the
+// binding at the end. Its name can differ from that of `b` (`using A: x as y`).
+JL_DLLEXPORT jl_binding_t *jl_get_ultimate_binding(jl_binding_t *b, size_t world) JL_CANSAFEPOINT
 {
-    size_t world = jl_current_task->world_age;
-    jl_binding_t *b = jl_get_module_binding(m, var, 1);
     jl_binding_partition_t *bpart = jl_get_binding_partition(b, world);
     jl_walk_binding_inplace(&b, &bpart, world);
     if (jl_binding_kind(bpart) == PARTITION_KIND_IMPLICIT_CONST) {
@@ -1013,7 +1012,14 @@ JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var
             jl_error("Constant binding was imported from multiple modules");
         b = resolution.debug_only_ultimate_binding;
     }
-    return b ? b->globalref->mod : m;
+    return b;
+}
+
+// return module of binding
+JL_DLLEXPORT jl_module_t *jl_get_module_of_binding(jl_module_t *m, jl_sym_t *var) JL_CANSAFEPOINT
+{
+    jl_binding_t *b = jl_get_module_binding(m, var, 1);
+    return jl_get_ultimate_binding(b, jl_current_task->world_age)->globalref->mod;
 }
 
 static NOINLINE void print_backdate_admonition(jl_binding_t *b) JL_NOTSAFEPOINT

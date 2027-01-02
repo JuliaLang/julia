@@ -304,6 +304,13 @@ function lookup_binding_partition(world::UInt, gr::Core.GlobalRef)
     return lookup_binding_partition(world, b)
 end
 
+# The binding that `gr` refers to in `world` after following all imports. Unlike `binding_module`,
+# this also tells its name, which differs from `gr.name` if an import renamed it.
+function ultimate_binding(world::UInt, gr::Core.GlobalRef)
+    b = convert(Core.Binding, gr)
+    return ccall(:jl_get_ultimate_binding, Ref{Core.Binding}, (Any, UInt), b, world)
+end
+
 partition_restriction(bpart::Core.BindingPartition) = ccall(:jl_bpart_get_restriction_value, Any, (Any,), bpart)
 
 # Recover the `Core.Binding` that owns `bpart` by walking the chain to its end: the
