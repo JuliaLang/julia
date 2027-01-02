@@ -434,6 +434,26 @@ end
     end
 end
 
+# Functions that several threads compile at once are not registered in the order of their
+# addresses. Backtraces through them must be complete.
+@testset "backtraces through functions compiled in parallel" begin
+    script = raw"""
+        struct Tag{N} end
+        @noinline outer(tag) = trace(tag)
+        @noinline trace(::Tag{N}) where {N} = (backtrace(), N)[1]
+        @noinline work(::Tag{N}, x) where {N} = (s = x; Base.Cartesian.@nexprs 12 i -> (s = s * x + sin(s) + N); s)
+        compile(n) = (Base.invokelatest(outer, Tag{n}()); Base.invokelatest(work, Tag{n}(), 0.5))
+        foreach(wait, [Threads.@spawn(foreach(compile, k:16:3000)) for k in 1:16])
+        lost = count(1:3000) do n
+            frames = stacktrace(Base.invokelatest(outer, Tag{n}()))
+            i = findfirst(frame -> frame.func === :trace, frames)
+            i === nothing || i == length(frames) || frames[i + 1].func !== :outer
+        end
+        lost == 0 || error("$lost of 3000 backtraces end too early")
+        """
+    @test success(pipeline(`$(Base.julia_cmd()) --startup-file=no -t4 -e $script`; stderr))
+end
+
 # Recording backtraces while the JIT registers code used to deadlock on 32-bit
 # Windows, the only platform where this can deadlock; the timeout also catches severe
 # starvation of the JIT by the throwing threads. Runs in a child process, so that a hang

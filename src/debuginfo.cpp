@@ -1580,6 +1580,87 @@ static DW_EH_PE parseCIE(const uint8_t *Addr, const uint8_t *End) JL_NOTSAFEPOIN
     return DW_EH_PE_absptr;
 }
 
+struct jit_function_t {
+    uintptr_t start;
+    uintptr_t end;
+    const char *fde;
+};
+
+// libunwind walks its list of tables for every frame that its cache lacks, but bisects each
+// table. Functions that are close to each other share a table to keep the list short.
+struct UnwindTable {
+    static constexpr size_t max_capacity = 1024;
+    static constexpr uintptr_t max_gap = 4096; // from one function to the next
+
+    unw_dyn_info_t info{};
+    size_t length = 0;
+    const size_t capacity;
+    unw_table_entry *const entries;
+
+    UnwindTable(const uint8_t *eh_frame, uintptr_t start_ip, size_t capacity) JL_NOTSAFEPOINT
+        : capacity(capacity), entries(new unw_table_entry[capacity])
+    {
+        info.format = UNW_INFO_FORMAT_IP_OFFSET; // a table of FDEs and IPs
+        info.u.rti.segbase = (unw_word_t)eh_frame;
+        info.u.rti.table_data = (unw_word_t)entries;
+        info.start_ip = start_ip;
+        info.end_ip = start_ip;
+    }
+
+    bool is_near(const jit_function_t &f) const JL_NOTSAFEPOINT
+    {
+        return f.start - info.end_ip <= max_gap;
+    }
+
+    bool has_room(const jit_function_t &f) const JL_NOTSAFEPOINT
+    {
+        return length < capacity && isInt<32>(f.end - info.start_ip) &&
+               isInt<32>((intptr_t)f.fde - (intptr_t)info.u.rti.segbase);
+    }
+
+    void append(const jit_function_t &f) JL_NOTSAFEPOINT
+    {
+        entries[length].start_ip_offset = (int32_t)(f.start - info.start_ip);
+        entries[length].fde_offset = (int32_t)((intptr_t)f.fde - (intptr_t)info.u.rti.segbase);
+        length++;
+        // Other threads search the table meanwhile, so publish the entry before the length.
+        __atomic_store_n(&info.u.rti.table_len, length * sizeof(*entries) / sizeof(unw_word_t), __ATOMIC_RELEASE);
+        __atomic_store_n(&info.end_ip, f.end, __ATOMIC_RELEASE);
+    }
+};
+
+static UnwindTable *new_unwind_table(const uint8_t *eh_frame, const jit_function_t &f, size_t capacity) JL_NOTSAFEPOINT
+{
+    UnwindTable *table = new UnwindTable(eh_frame, f.start, capacity);
+    table->append(f);
+    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
+        _U_dyn_register(&table->info);
+    });
+    return table;
+}
+
+static void register_unwind_info(const uint8_t *eh_frame, ArrayRef<jit_function_t> functions) JL_NOTSAFEPOINT
+{
+    static std::mutex lock;
+    static auto &tables = *new std::map<uintptr_t, UnwindTable *>(); // by start address, without overlaps
+    std::lock_guard<std::mutex> guard(lock);
+    for (const jit_function_t &f : functions) {
+        auto next = tables.upper_bound(f.start);
+        UnwindTable *below = next == tables.begin() ? nullptr : std::prev(next)->second;
+        if (below && below->info.end_ip > f.start) {
+            // Links can finish out of order, and then `f` is in a gap of `below`. libunwind uses
+            // the newest table around an address, so this one must never cover more than `f`.
+            new_unwind_table(eh_frame, f, 1);
+            continue;
+        }
+        bool near = below && below->is_near(f);
+        if (near && below->has_room(f))
+            below->append(f);
+        else
+            tables[f.start] = new_unwind_table(eh_frame, f, near ? std::min(4 * below->capacity, UnwindTable::max_capacity) : 16);
+    }
+}
+
 void register_eh_frames(uint8_t *Addr, size_t Size)
 {
     // System unwinder
@@ -1587,33 +1668,8 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
         __register_frame(Addr);
     });
 
-    // Now first count the number of FDEs
-    size_t nentries = 0;
-    processFDEs((char*)Addr, Size, [&](const char*) JL_NOTSAFEPOINT { nentries++; });
-    if (nentries == 0)
-        return;
-
     // Our unwinder
-    unw_dyn_info_t *di = new unw_dyn_info_t();
-    // In a shared library, this is set to the address of the PLT.
-    // For us, just put 0 to emulate a static library. This field does
-    // not seem to be used on our supported architectures.
-    di->gp = 0;
-    // I'm not a great fan of the naming of this constant, but it means the
-    // right thing, which is a table of FDEs and IPs.
-    di->format = UNW_INFO_FORMAT_IP_OFFSET;
-    di->u.rti.name_ptr = 0;
-    di->u.rti.segbase = (unw_word_t)Addr;
-
-    uintptr_t start_ip = (uintptr_t)-1;
-    uintptr_t end_ip = 0;
-
-    // Then allocate a table and fill in the information
-    // While we're at it, also record the start_ip and size,
-    // which we fill in the table
-    unw_table_entry *table = new unw_table_entry[nentries];
-    SmallVector<uintptr_t, 0> start_ips(nentries);
-    size_t cur_entry = 0;
+    SmallVector<jit_function_t, 0> functions;
     // Cache the previously parsed CIE entry so that we can support multiple
     // CIE's (may not happen) without parsing it every time.
     const uint8_t *cur_cie = nullptr;
@@ -1691,29 +1747,13 @@ void register_eh_frames(uint8_t *Addr, size_t Size)
                 }
             }
 
-            if (start < start_ip)
-                start_ip = start;
-            if (end_ip < (start + size))
-                end_ip = start + size;
-            table[cur_entry].fde_offset =
-                safe_trunc<int32_t>((intptr_t)Entry - (intptr_t)Addr);
-            start_ips[cur_entry] = start;
-            cur_entry++;
+            if (size != 0)
+                functions.push_back({start, start + size, Entry});
         });
-    for (size_t i = 0; i < nentries; i++) {
-        table[i].start_ip_offset =
-            safe_trunc<int32_t>((intptr_t)start_ips[i] - (intptr_t)start_ip);
-    }
-    assert(end_ip != 0);
-
-    di->u.rti.table_len = nentries * sizeof(*table) / sizeof(unw_word_t);
-    di->u.rti.table_data = (unw_word_t)table;
-    di->start_ip = start_ip;
-    di->end_ip = end_ip;
-
-    jl_profile_atomic([&]() JL_NOTSAFEPOINT {
-        _U_dyn_register(di);
+    llvm::sort(functions, [](const jit_function_t &a, const jit_function_t &b) JL_NOTSAFEPOINT {
+        return a.start < b.start;
     });
+    register_unwind_info(Addr, functions);
 }
 
 void deregister_eh_frames(uint8_t *Addr, size_t Size)
