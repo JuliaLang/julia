@@ -27,6 +27,8 @@ Language changes
 * Global variables defined in the LLVM IR of an `llvmcall` must have `internal` or `private`
   linkage, except in code compiled into a system image. Other definitions now throw an error;
   they could previously crash Julia with a duplicate symbol ([#66330]).
+* A static parameter can no longer have the name of the global function whose method declares it,
+  as in `f(x::f) where f = x`. This used to add the method to `TypeVar` and not to `f` ([#32531]).
 
 Compiler/Runtime improvements
 -----------------------------

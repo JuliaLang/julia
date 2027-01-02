@@ -266,6 +266,24 @@ function f(x::x) where x
 end
 
 ########################################
+# Error: static parameter colliding with the function name
+f(x::f) where f = x
+#---------------------
+syntax: function name conflicts with static parameter `f`
+@ :1
+f(x::f) where f = x
+#             ⊔
+
+########################################
+# Error: static parameter colliding with the first part of the function name
+T.name(x) where {S, T<:S} = x
+#---------------------
+syntax: function name conflicts with static parameter `T`
+@ :1
+T.name(x) where {S, T<:S} = x
+#                   ⊔
+
+########################################
 # Error: duplicate destructure args
 function f((x,), (x,))
 end

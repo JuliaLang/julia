@@ -2524,3 +2524,36 @@ end
         @test only(ms).method.module === Base
     end
 end
+
+# Static parameters are visible in the whole signature, so a method for one of
+# these names would be added to `TypeVar`, or to the type of one of its fields
+@testset "function name that is also a static parameter (#32531)" for edition in (
+        JL_OLD_EDITION, JL_NEW_EDITION)
+    mod = @newmod()
+    Core.eval(mod, :(Base.Experimental.@MethodTable mt))
+    n_typevar_methods = length(methods(TypeVar(:T)))
+    for ex in Any[
+            :(f(::Type{Vector{f}}) where {f} = f),
+            :(f() where f = 2),
+            :(function f(x::T, y=1)::T where {T, f>:T}; x; end),
+            :(f(x; k::f=1) where f = x),
+            :(@generated f(x::f) where f = :x),
+            :(Base.Experimental.@overlay mt f(x::f) where f = x),
+            :(let; global f(x::f) where f = x; end),
+            :(T.name(x) where T = x),
+            :(T.name.sub(x::T; k=1) where T = x)]
+        @test_throws "function name conflicts with static parameter" jl_eval(mod, ex; edition)
+    end
+    @test length(methods(TypeVar(:T))) == n_typevar_methods
+
+    # Not an error for a local function
+    @test jl_lower(mod, :(let; f(x::f) where f = x; end); edition) isa SyntaxTree
+
+    # The names look the same, but the static parameter doesn't hide the function
+    jl_eval(mod, Expr(:(=), Expr(:where, Expr(
+        :call, GlobalRef(mod, :g), :(x::g)), :g), :((x, g))); edition)
+    @test @invokelatest(mod.g(1)) === (1, Int)
+    fl_eval(mod, :(macro def(f); :($(esc(f))(x::h) where h = (x, h)); end))
+    jl_eval(mod, :(@def h); edition)
+    @test @invokelatest(mod.h(1)) === (1, Int)
+end
