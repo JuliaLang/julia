@@ -770,6 +770,7 @@ end
 # The environments of the load path. Each one is read when a search first gets to it.
 struct EnvironmentStack
     load_path::Vector{String}
+    active_project::Union{Nothing, String}
     # For each load path entry: `missing` until it is looked at, `nothing` if it is not an
     # environment, and the project file of an explicit environment until its manifest is read.
     envs::Vector{Union{Missing, Nothing, String, ExplicitEnv, ImplicitEnv}}
@@ -785,10 +786,10 @@ struct EnvironmentStack
 end
 
 function EnvironmentStack()
-    paths = load_path()
+    paths = load_path(nothing)
     envs = Union{Missing, Nothing, String, ExplicitEnv, ImplicitEnv}[missing for _ in paths]
     located = Dict{Tuple{PkgId, Union{Nothing, String}}, LocatedPackage}()
-    return EnvironmentStack(paths, envs, located, Set{String}(), Dict{String, Union{Nothing, String}}(),
+    return EnvironmentStack(paths, active_project(), envs, located, Set{String}(), Dict{String, Union{Nothing, String}}(),
                             copy(LOAD_PATH), ACTIVE_PROJECT[], copy(DEPOT_PATH))
 end
 
@@ -829,14 +830,16 @@ IteratorSize(::Type{EnvironmentStack}) = SizeUnknown()
 # is done, and a precompile process against one stack throughout, as what code does to the
 # environment while it is loaded cannot be redone when it is loaded from a cache file.
 const ENV_STACK = Ref{Union{Nothing, EnvironmentStack}}(nothing) # protected by require_lock
-# a stack for the lookups of one task, such as those of a precompile session
+# A stack for the lookups of some tasks, such as those for one request to a precompile session.
+# It takes precedence, as the request can be for another environment than the load in progress.
 const SESSION_ENV_STACK = ScopedValues.ScopedValue{Union{Nothing, EnvironmentStack}}(nothing)
 
-# The stack of the load or precompile session in progress, unless the environment has changed since.
+# The stack of the request to a precompile session, or that of the load in progress, unless the
+# environment has changed since. A request keeps its environment if another one is activated.
 function cached_env_stack()
-    stack = ENV_STACK[]
-    stack !== nothing && is_current(stack) && return stack
     stack = SESSION_ENV_STACK[]
+    stack === nothing || return stack
+    stack = ENV_STACK[]
     stack !== nothing && is_current(stack) && return stack
     return nothing
 end
@@ -845,7 +848,7 @@ end
 current_env_stack() = @something cached_env_stack() EnvironmentStack()
 
 # What `require` resolves against.
-loading_env_stack() = @something ENV_STACK[] current_env_stack()
+loading_env_stack() = @something SESSION_ENV_STACK[] ENV_STACK[] EnvironmentStack()
 
 # Pins the stack that `require` resolves against to the environment as it is now. Returns
 # whether this call pinned it, and so whether the caller is the one to unpin it.
