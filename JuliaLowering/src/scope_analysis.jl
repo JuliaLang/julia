@@ -223,9 +223,27 @@ function ensure_captured!(
         @jl_assert !isnothing(s2) (
             binding_ex(ctx, b),
             "tried to capture local before declaration in any parent")
-        ensure_captured!(ctx, b, s2)
+        is_from_lifted_scope(ctx, b, lam) || ensure_captured!(ctx, b, s2)
     end
     nothing
+end
+
+# Whether the closure with the lambda `lam` gets the local `b` from lifted code
+# around it, e.g. from the signature of another method.  That code runs in the
+# top-level thunk, so the function which the method is in has nothing to capture.
+function is_from_lifted_scope(ctx, b, lam::ScopeInfo)
+    scope = parent(ctx, lam)
+    # The closure is created outside of the `method_defs` that `lam` is a method
+    # of.  The lambda of an opaque closure isn't a method.
+    if head(scope.node_id) === :method_defs &&
+            !getmeta(lam.node_id[1][1], :is_opaque_closure_self, false)
+        scope = parent(ctx, scope)
+    end
+    while scope.is_lifted
+        b.id in values(scope.vars) && return true
+        scope = parent(ctx, scope)
+    end
+    return false
 end
 
 function needs_resolution(ex)
