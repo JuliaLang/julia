@@ -4858,6 +4858,40 @@ end
     end
 end
 
+# A cancelled `require` waits for `require_lock` to clean up. Otherwise the package stays marked as
+# being loaded, and can't be loaded any more.
+@testset "loading is cancelled while another task has `require_lock`" begin
+    mkdepottempdir() do depot
+        started = joinpath(depot, "started")
+        block = "touch($(repr(started))); sleep(60)"
+        sources = [
+            "PrecompiledPkg" => "module PrecompiledPkg; $block; end",
+            "SourcePkg" => "__precompile__(false); module SourcePkg; $block; end",
+            "InitPkg" => "module InitPkg; __init__() = ($block); end",
+        ]
+        project_path = write_precompile_env(depot, [
+            (name, "c3300000-0000-0000-0000-00000000000$i", String[]) for (i, (name, _)) in pairs(sources)])
+        with_precompile_env(depot, project_path) do
+            for (name, source) in sources
+                write(joinpath(depot, "dev", name, "src", "$name.jl"), source)
+                pkg = Base.identify_package(name)
+                token_source = Base.CancellationTokenSource()
+                t = Base.ScopedValues.with(Base.CANCEL_TOKEN => Base.CancellationToken(token_source)) do
+                    @async Base.require(pkg)
+                end
+                wait_until(() -> isfile(started) || istaskdone(t))
+                @lock Base.require_lock begin
+                    Base.cancel!(token_source)
+                    timedwait(() -> istaskdone(t), 0.5) # a task that doesn't wait for the lock ends now
+                end
+                @test_throws TaskFailedException wait(t)
+                @test !haskey(Base.package_locks, pkg)
+                rm(started)
+            end
+        end
+    end
+end
+
 # A run stopped before any package finished still reports, and keeps the report for later
 @testset "stop_background_precompile with nothing finished" begin
     mkdepottempdir() do depot
