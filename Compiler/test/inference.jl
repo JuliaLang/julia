@@ -7838,6 +7838,13 @@ Base.@assume_effects :foldable _recur_irinterp2(x, y) = @noinline recur_irinterp
     recur_irinterp2(0, y)
 end |> only === Tuple{Int,Symbol}
 @test last(recur_irinterp2(0, :y)) === :y
+# no semi-concrete interpretation if the recursion limit widened the signature
+Base.@assume_effects :foldable function recur_irinterp3(t::Tuple, acc, x)
+    isempty(t) && return acc
+    return recur_irinterp3(Base.tail(t), (t[1], acc), 1)
+end
+@test Base.infer_return_type(t -> recur_irinterp3(t, (), 1), (Tuple{Int,Int},)) <: Tuple{Int,Any}
+@test recur_irinterp3((1, 2), (), 1) === (2, (1, ()))
 
 # irinterp must terminate if a type in a loop can always be refined one level deeper (`x`), or if
 # constants depend on each other (`n`), but it must not stop before other refinements got

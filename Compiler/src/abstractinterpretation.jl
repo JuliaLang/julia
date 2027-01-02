@@ -1404,6 +1404,8 @@ function semi_concrete_eval_call(interp::I,
     inf_result = call_result.result
     edge = result.edge
     edge isa CodeInstance || return nothing
+    # if the recursion limit widened the signature, this source is not the one of `mi`
+    get_ci_mi(edge) === mi || return nothing
     proof = inference_proof(call_result)
     inferred = inf_result.src
     src_inlining_policy(interp, mi, inferred, NoCallInfo(), IR_FLAG_NULL) || return nothing # hack to work-around test failures caused by #58183 until both it and #48913 are fixed
