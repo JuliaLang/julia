@@ -4138,7 +4138,7 @@ function merge_override_effects!(interp::AbstractInterpreter, effects::Effects, 
     # but these will be recomputed during SSA construction later.
     override = decode_statement_effects_override(sv)
     effects = override_effects(effects, override)
-    set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_EFFECTS)
+    set_curr_ssaflag!(sv, flags_for_effects(effects), IR_FLAGS_FOR_EFFECTS)
     merge_effects!(interp, sv, effects)
     return effects
 end
