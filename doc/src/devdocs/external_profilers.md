@@ -59,7 +59,7 @@ run(TracyProfiler_jll.tracy())
 To run a "headless" instance that saves the trace to disk, use
 
 ```julia
-run(`$(TracyProfiler_jll.capture()) -o mytracefile.tracy`)
+run(`$(TracyProfiler_jll.tracy_capture()) -o mytracefile.tracy`)
 ```
 
 instead.
