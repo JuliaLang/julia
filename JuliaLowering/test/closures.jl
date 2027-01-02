@@ -2518,6 +2518,37 @@ end
     end
 end
 
+@testset "captured variable with locals in its declared type" begin
+    for ev in (fl_eval, jl_eval)
+        @test ev(Module(), """
+        function f()
+            x::(Vector{T} where T<:Real) = [1]
+            g() = (x = [2.0])
+            g()
+            x
+        end
+        f()
+        """)::Vector{Float64} == [2.0]
+        @test ev(Module(), """
+        let
+            x::(let S = Int; Vector{S}; end) = [1]
+            g() = (h() = (x = [2.0]); h(); x)
+            g()
+        end
+        """)::Vector{Int} == [2]
+    end
+
+    # Each function has its own copy of the local
+    @test jl_eval(Module(), """
+    function f()
+        local x::(Vector{T} where T<:Real)
+        g() = (x = [1]; nothing)
+        (fieldnames(typeof(g)), g(), x)
+    end
+    f()
+    """) == ((:x,), nothing, [1])
+end
+
 @testset "captured type declarations" begin
    JuliaLowering.include_string(test_mod, """
    function f_boxed_typed_capture(v, k)
