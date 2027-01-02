@@ -2165,6 +2165,28 @@ end
     close(udp)
 end
 
+@testset "Libc.systemsleep" begin
+    @test (@elapsed Libc.systemsleep(0.25)) >= 0.25
+
+    src = CancellationTokenSource()
+    cancel!(src)
+    @test_throws CancellationRequest with(() -> Libc.systemsleep(0), CANCEL_TOKEN => CancellationToken(src))
+
+    # It blocks the thread, so the cancellation has to come from another one.
+    if Threads.nthreads(:default) >= 2
+        started = Threads.Atomic{Bool}(false)
+        t, src = cancellable_spawn() do
+            started[] = true
+            Libc.systemsleep(60)
+        end
+        @test timedwait(() -> started[], 30.0) == :ok
+        sleep(0.2)
+        cancel!(src)
+        @test timedwait(() -> istaskdone(t), 30.0) == :ok
+        @test t.result isa CancellationRequest
+    end
+end
+
 const libccalltest = "libccalltest"
 
 # A Julia foreign-call cancellation handler, C-callable via @cfunction. It
@@ -2607,6 +2629,20 @@ Sys.isunix() && @testset "^C" begin
     # Uncaught ^C produces a proper error report
     output, p = run_with_sigint("sleep(100)", [1.0])
     @test occursin("CancellationRequest: Safe Cancellation (CANCEL_REQUEST_SAFE)", output)
+    @test p.exitcode == 1
+
+    # ^C ends `Libc.systemsleep`, although that blocks the thread
+    output, p = run_with_sigint("Libc.systemsleep(20)", [1.0])
+    @test occursin("CancellationRequest", output)
+    @test p.exitcode == 1
+
+    # The same while another thread waits for this one to start a garbage
+    # collection, which ^C in turn has to wait for
+    output, p = run_with_sigint("""
+        Threads.@spawn :default (Libc.systemsleep(0.3); GC.gc())
+        Libc.systemsleep(20)
+        """, [1.0]; threads=2)
+    @test occursin("CancellationRequest", output)
     @test p.exitcode == 1
 
     # ^C propagates through @sync, cancelling compute-bound and sleeping tasks
