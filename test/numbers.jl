@@ -227,6 +227,11 @@ end
         @test one_eps256 * one_eps256 - 1 != BigFloat(one_eps * one_eps - 1)
         @test fma(one_eps256, one_eps256, -1) == BigFloat(one_eps * one_eps - 1)
     end
+
+    # irrationals are converted to `Float64`, also when all have the same type
+    for x in (π, ℯ, γ, catalan, φ), y in (π, ℯ, γ, catalan, φ), z in (π, ℯ, γ, catalan, φ)
+        @test fma(x, y, z) === fma(Float64(x), Float64(y), Float64(z))
+    end
 end
 @testset "muladd" begin
     let eps = 1//BigInt(2)^30, one_eps = 1+eps,
