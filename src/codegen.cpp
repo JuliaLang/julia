@@ -5028,13 +5028,16 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
             SmallVector<OperandBundleDef, 1> bundles;
             if (!roots.empty())
                 bundles.emplace_back("jl_roots", roots);
-            Value *r;
+            LLVMContext &C = ctx.builder.getContext();
+            AttrBuilder span_attrs(C, Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}));
+            CallInst *call;
             if (nspans == 1) {
                 Value *len = lens[0];
 #ifdef _P64
-                len = ctx.builder.CreateTrunc(len, getInt32Ty(ctx.builder.getContext()));
+                len = ctx.builder.CreateTrunc(len, getInt32Ty(C));
 #endif
-                r = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, data[0], len }, bundles);
+                call = ctx.builder.CreateCall(prepare_call(jlapplygeneric_func), { theF, data[0], len }, bundles);
+                call->addParamAttrs(1, span_attrs);
             }
             else {
                 SmallVector<Value*, 8> args{theF, ConstantInt::get(ctx.types().T_size, nspans)};
@@ -5042,14 +5045,11 @@ static bool emit_builtin_call(jl_codectx_t &ctx, jl_cgval_t *ret, jl_value_t *f,
                     args.push_back(data[i]);
                     args.push_back(lens[i]);
                 }
-                CallInst *call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
-                LLVMContext &C = ctx.builder.getContext();
+                call = ctx.builder.CreateCall(prepare_call(jlapplygenericspans_func), args, bundles);
                 for (size_t i = 0; i < nspans; i++)
-                    call->setAttributes(call->getAttributes().addParamAttributes(C, 2 + 2 * i,
-                        AttrBuilder(C, Attributes(C, {Attribute::NoAlias, Attribute::ReadOnly, Attribute::NoUndef}, {NoCaptureAttr(C)}))));
-                r = call;
+                    call->addParamAttrs(2 + 2 * i, span_attrs);
             }
-            *ret = mark_julia_type(ctx, r, true, jl_any_type);
+            *ret = mark_julia_type(ctx, call, true, jl_any_type);
             return true;
         }
     }

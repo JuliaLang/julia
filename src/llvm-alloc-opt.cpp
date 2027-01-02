@@ -143,7 +143,9 @@ private:
                                  Instruction *orig_i, Instruction *new_i);
     void removeWriteBarrierUse(CallInst *call, Instruction *val);
     void removeAlloc(CallInst *orig_inst);
-    void moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocFnKind allockind);
+    void replaceRootUse(CallInst *call, Instruction *orig_i, ArrayRef<Value*> new_roots);
+    void moveToStack(CallInst *orig_inst, size_t sz, bool root_alloca, AllocFnKind allockind, ArrayRef<Value*> roots = {});
+    bool collectStoredRefs(SmallVectorImpl<Value*> &refs);
     void initializeAlloca(IRBuilder<> &prolog_builder, AllocaInst *buff, AllocFnKind allockind);
     bool forwardMemoryData(CallInst *orig_inst, Value *data);
     void splitOnStack(CallInst *orig_inst);
@@ -314,11 +316,15 @@ void Optimizer::optimizeAll()
             splitOnStack(orig);
             continue;
         }
+        SmallVector<Value*, 4> refs;
+        bool move_readonly_refs = !is_memory && has_ref && !use_info.hasunknownmem &&
+                                  use_info.addrescaped_readonly && !use_info.refload &&
+                                  collectStoredRefs(refs);
         // The move to stack code below, if has_ref is set, changes the allocation to an array of jlvalue_t's. This is fine
         // if all objects are jlvalue_t's. However, if part of the allocation is an unboxed value (e.g. it is a { float, jlvaluet }),
         // then moveToStack will create a [2 x jlvaluet] bitcast to { float, jlvaluet }.
         // This later causes the GC rooting pass to mischaracterize the float as a pointer to a GC value
-        if (has_ref && (has_unboxed || use_info.addrescaped)) {
+        if (has_ref && !move_readonly_refs && (has_unboxed || use_info.addrescaped)) {
             REMARK([&]() {
                 std::string str;
                 llvm::raw_string_ostream rso(str);
@@ -337,8 +343,8 @@ void Optimizer::optimizeAll()
             return OptimizationRemark(DEBUG_TYPE, "Stack Move Allocation", orig)
                 << "GC allocation moved to stack " << ore::NV("GC Allocation", StringRef(str));
         });
-        // The object has no fields with mix reference access
-        moveToStack(orig, sz, has_ref, use_info.allockind);
+        moveToStack(orig, sz, has_ref && !move_readonly_refs, use_info.allockind,
+                    move_readonly_refs ? ArrayRef<Value*>(refs) : ArrayRef<Value*>{});
     }
 }
 
@@ -805,10 +811,95 @@ bool Optimizer::forwardMemoryData(CallInst *orig_inst, Value *data)
     return false;
 }
 
-// This function should not erase any safepoint so that the lifetime marker can find and cache
-// all the original safepoints.
-void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocFnKind allockind)
+void Optimizer::replaceRootUse(CallInst *call, Instruction *orig_i, ArrayRef<Value*> new_roots)
 {
+    if (call->getCalledOperand() == pass.gc_preserve_begin_func) {
+        SmallVector<Value*, 8> operands;
+        for (auto &arg: call->args()) {
+            if (arg.get() != orig_i && !isa<Constant>(arg.get()))
+                operands.push_back(arg.get());
+        }
+        operands.append(new_roots.begin(), new_roots.end());
+        IRBuilder<> builder(call);
+        auto new_call = builder.CreateCall(pass.gc_preserve_begin_func, operands);
+        new_call->takeName(call);
+        call->replaceAllUsesWith(new_call);
+        call->eraseFromParent();
+        return;
+    }
+    SmallVector<OperandBundleDef, 2> bundles;
+    call->getOperandBundlesAsDefs(bundles);
+    bool rooted = false;
+    for (auto &bundle: bundles) {
+        if (bundle.getTag() != "jl_roots")
+            continue;
+        SmallVector<Value*, 0> operands;
+        for (auto op: bundle.inputs()) {
+            if (op != orig_i && !isa<Constant>(op))
+                operands.push_back(op);
+        }
+        if (!rooted)
+            operands.append(new_roots.begin(), new_roots.end());
+        rooted = true;
+        bundle = OperandBundleDef("jl_roots", std::move(operands));
+    }
+    auto new_call = CallInst::Create(call, bundles, call->getIterator());
+    new_call->takeName(call);
+    call->replaceAllUsesWith(new_call);
+    call->eraseFromParent();
+}
+
+bool Optimizer::collectStoredRefs(SmallVectorImpl<Value*> &refs)
+{
+    for (auto call: use_info.readonlycalls) {
+        if (!use_info.rootcalls.count(call))
+            return false;
+    }
+    for (auto call: use_info.rootcalls) {
+        if (getGCAllocSize(call) != -1)
+            return false;
+    }
+    SmallVector<Instruction*, 8> sites(use_info.rootcalls.begin(), use_info.rootcalls.end());
+    sites.append(use_info.preserves.begin(), use_info.preserves.end());
+    assert(!sites.empty());
+    auto &DT = getDomTree();
+    for (auto site: sites) {
+        if (!DT.isReachableFromEntry(site->getParent()))
+            return false;
+    }
+    SmallPtrSet<Value*, 4> seen;
+    for (auto &memop: use_info.memops) {
+        auto &field = memop.second;
+        if (!field.hasobjref)
+            continue;
+        for (auto &access: field.accesses) {
+            auto store = cast<StoreInst>(access.inst);
+            // Every store to a reference field must dominate every root/preserve site so the
+            // stored SSA values are guaranteed to be the values live in the buffer at each site.
+            for (auto site: sites) {
+                if (!DT.dominates(store, site))
+                    return false;
+            }
+            Value *val = store->getValueOperand();
+            assert(isa<PointerType>(val->getType()) &&
+                   val->getType()->getPointerAddressSpace() == AddressSpace::Tracked);
+            if (isa<Constant>(val) || !seen.insert(val).second)
+                continue;
+            if (auto inst = dyn_cast<Instruction>(val)) {
+                if (use_info.uses.count(inst))
+                    return false;
+            }
+            refs.push_back(val);
+        }
+    }
+    return true;
+}
+
+// When `roots` is non-empty, `root_alloca` must be false and `roots` are rooted at each
+// root/preserve site in place of `orig_inst`.
+void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool root_alloca, AllocFnKind allockind, ArrayRef<Value*> roots)
+{
+    assert(!root_alloca || roots.empty());
     ++RemovedAllocs;
     ++StackAllocs;
     auto tag = orig_inst->getArgOperand(2);
@@ -825,7 +916,7 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
     if (sz == 0) {
         ptr = buff = prolog_builder.CreateAlloca(Type::getInt8Ty(prolog_builder.getContext()), ConstantInt::get(Type::getInt64Ty(prolog_builder.getContext()), 0));
     }
-    else if (has_ref) {
+    else if (root_alloca) {
         // Allocate with the correct type so that the GC frame lowering pass will
         // treat this as a non-mem2reg'd alloca
         // The ccall root and GC preserve handling below makes sure that
@@ -859,7 +950,7 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
     }
     if (orig_inst->getCalledOperand() == pass.alloc_memory_func) {
         // Initialize the header like the allocation would have; the data was zeroed above.
-        assert(!has_ref && (allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown);
+        assert(!root_alloca && (allockind & AllocFnKind::Uninitialized) == AllocFnKind::Unknown);
         IRBuilder<> builder(orig_inst);
         auto T_int8 = builder.getInt8Ty();
         auto length_field = builder.CreateConstInBoundsGEP1_64(T_int8, buff, offsetof(jl_genericmemory_t, length));
@@ -938,12 +1029,12 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
             }
             // Also remove the preserve intrinsics so that it can be better optimized.
             if (pass.gc_preserve_begin_func == callee) {
-                if (has_ref) {
+                if (root_alloca)
                     call->replaceUsesOfWith(orig_i, buff);
-                }
-                else {
+                else if (!roots.empty())
+                    replaceRootUse(call, orig_i, roots);
+                else
                     removeGCPreserve(call, orig_i);
-                }
                 return;
             }
             if (pass.isWriteBarrierFunc(callee)) {
@@ -957,7 +1048,11 @@ void Optimizer::moveToStack(CallInst *orig_inst, size_t sz, bool has_ref, AllocF
                 }
             }
             // remove from operand bundle
-            Value *replace = has_ref ? (Value*)buff : Constant::getNullValue(orig_i->getType());
+            if (!roots.empty()) {
+                replaceRootUse(call, orig_i, roots);
+                return;
+            }
+            Value *replace = root_alloca ? (Value*)buff : Constant::getNullValue(orig_i->getType());
             user->replaceUsesOfWith(orig_i, replace);
         }
         else if (isa<AddrSpaceCastInst>(user) || isa<BitCastInst>(user)) {
@@ -1378,59 +1473,20 @@ void Optimizer::splitOnStack(CallInst *orig_inst)
                 removeWriteBarrierUse(call, orig_i);
                 return;
             }
-            if (pass.gc_preserve_begin_func == callee) {
-                SmallVector<Value*,8> operands;
-                for (auto &arg: call->args()) {
-                    if (arg.get() == orig_i || isa<Constant>(arg.get()))
-                        continue;
-                    operands.push_back(arg.get());
-                }
-                IRBuilder<> builder(call);
-                for (auto &slot: slots) {
-                    if (!slot.isref)
-                        continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, Align(sizeof(void*)));
-                    // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
-                    ref->setOrdering(AtomicOrdering::NotAtomic);
-                    operands.push_back(ref);
-                }
-                auto new_call = builder.CreateCall(pass.gc_preserve_begin_func, operands);
-                new_call->takeName(call);
-                call->replaceAllUsesWith(new_call);
-                call->eraseFromParent();
-                return;
-            }
-            // remove from operand bundle
-            assert(call->isBundleOperand(use->getOperandNo()));
-            assert(call->getOperandBundleForOperand(use->getOperandNo()).getTagName() ==
-                   "jl_roots");
-            SmallVector<OperandBundleDef,2> bundles;
-            call->getOperandBundlesAsDefs(bundles);
-            for (auto &bundle: bundles) {
-                if (bundle.getTag() != "jl_roots")
+            assert(pass.gc_preserve_begin_func == callee ||
+                   (call->isBundleOperand(use->getOperandNo()) &&
+                    call->getOperandBundleForOperand(use->getOperandNo()).getTagName() == "jl_roots"));
+            SmallVector<Value*, 8> new_roots;
+            IRBuilder<> builder(call);
+            for (auto &slot: slots) {
+                if (!slot.isref)
                     continue;
-                SmallVector<Value*, 0> operands;
-                for (auto op: bundle.inputs()) {
-                    if (op == orig_i || isa<Constant>(op))
-                        continue;
-                    operands.push_back(op);
-                }
-                IRBuilder<> builder(call);
-                for (auto &slot: slots) {
-                    if (!slot.isref)
-                        continue;
-                    LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, Align(sizeof(void*)));
-                    // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
-                    ref->setOrdering(AtomicOrdering::NotAtomic);
-                    operands.push_back(ref);
-                }
-                bundle = OperandBundleDef("jl_roots", std::move(operands));
-                break;
+                LoadInst *ref = builder.CreateAlignedLoad(pass.T_prjlvalue, slot.slot, Align(sizeof(void*)));
+                // since we're moving heap-to-stack, it is safe to downgrade the atomic level to NotAtomic
+                ref->setOrdering(AtomicOrdering::NotAtomic);
+                new_roots.push_back(ref);
             }
-            auto new_call = CallInst::Create(call, bundles, call->getIterator());
-            new_call->takeName(call);
-            call->replaceAllUsesWith(new_call);
-            call->eraseFromParent();
+            replaceRootUse(call, orig_i, new_roots);
             return;
         }
         else if (isa<AddrSpaceCastInst>(user) || isa<BitCastInst>(user)) {
