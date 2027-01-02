@@ -231,6 +231,13 @@ let d = [:a=>1, :b=>2, :c=>3]   # use an array to preserve order
     @test NamedTuple(d) === (a=1, b=2, c=3)
 end
 
+# computed names that are not Symbols (issue #49084)
+for key in ("a", 1)
+    err = TypeError(Symbol("named tuple field name"), "", Symbol, key)
+    @test_throws err (; key => 1)
+    @test_throws err (; b=2, key => 1)
+end
+
 # inference tests
 
 namedtuple_get_a(x) = x.a

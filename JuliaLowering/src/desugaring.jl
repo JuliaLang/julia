@@ -1712,6 +1712,21 @@ function _named_tuple_expr(ctx, srcref, names, values)
     end
 end
 
+# The name in `name => value` is only known at run time. Check it here, because
+# `NamedTuple{(name,)}` cannot tell in its error what the name was meant for.
+function _check_field_name(ctx, name, field_name)
+    head(name) == :symbol && return name
+    @ast ctx name [:block
+        key_tmp := name
+        [:if [:call "isa"::core key_tmp "Symbol"::core]
+            (::nothing)
+            [:call "throw"::core
+                [:new "TypeError"::core
+                    "$field_name name"::symbol
+                    ""::value "Symbol"::core key_tmp]]]
+        key_tmp]
+end
+
 function _merge_named_tuple(ctx, srcref, old, new)
     if isnothing(old)
         new
@@ -1755,7 +1770,8 @@ function expand_named_tuple(ctx, ex, kws; field_name="named tuple field",
         elseif k == :call && numchildren(kw) == 3 &&
                 is_same_identifier_like(kw[1], "=>")
             # a=>b   ==>  $a=b
-            appended_nt = _named_tuple_expr(ctx, kw, (kw[2],), (kw[3],))
+            key = _check_field_name(ctx, kw[2], field_name)
+            appended_nt = _named_tuple_expr(ctx, kw, (key,), (kw[3],))
             nothing, nothing
         elseif k == :...
             # args...  ==> splat pairs

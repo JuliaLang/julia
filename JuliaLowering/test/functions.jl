@@ -114,6 +114,12 @@ let
 end
 """) == (a=1, b=2, c=3)
 
+# computed names must be Symbols
+@test_throws(TypeError(Symbol("keyword argument name"), "", Symbol, "a"),
+             jl_eval(test_mod, "kwtest(; \"a\" => 1)"))
+@test_throws(TypeError(Symbol("named tuple field name"), "", Symbol, "a"),
+             jl_eval(test_mod, "(; \"a\" => 1)"))
+
 # positional and kwargs should always be evaluated left-to-right
 @test jl_eval(test_mod, """
 let
