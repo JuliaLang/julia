@@ -66,9 +66,15 @@ function show(io::IO, ::MIME"text/plain", f::Function)
         n = length(methods(f))
         m = n==1 ? "method" : "methods"
         sname = string(name)
-        ns = (_isself(ft) || '#' in sname) ? sname : string("(::", ft, ")")
-        what = startswith(ns, '@') ? "macro" : "generic function"
-        print(io, ns, " (", what, " with $n $m)")
+        if _isself(ft) || '#' in sname
+            print(io, sname)
+        elseif was_global_function(ft.name)
+            show_global_name(io, ft.name, true)
+        else
+            print(io, string("(::", ft, ")"))
+        end
+        what = startswith(sname, '@') ? "macro" : "generic function"
+        print(io, " (", what, " with $n $m)")
     end
 end
 
@@ -624,6 +630,8 @@ function show_function(io::IO, f::Function, compact::Bool, fallback::Function)
             print(io, fname.module, ".")
         end
         show_sym(io, fname.singletonname)
+    elseif was_global_function(fname)
+        show_global_name(io, fname, true, get(io, :module, UsesBaseOnly)::Union{Module,Nothing})
     else
         fallback(io, f)
     end
@@ -1296,23 +1304,35 @@ end
 function is_global_function(tn::Core.TypeName, globname::Union{Symbol,Nothing})
     if globname !== nothing && isconcretetype(tn.wrapper) && tn !== DataType.name # ignore that typeof(DataType)===DataType, since it is valid but not useful
         globname_str = string(globname::Symbol)
-        if '#' ∉ globname_str && '@' ∉ globname_str && isdefined(tn, :module) &&
-                isdefinedglobal(tn.module, globname) && isconst(tn.module, globname) &&
-                isa(getglobal(tn.module, globname), tn.wrapper)
-            return true
+        if '#' ∉ globname_str && '@' ∉ globname_str && isdefined(tn, :module)
+            if isdefinedglobal(tn.module, globname) && isconst(tn.module, globname) &&
+                    isa(getglobal(tn.module, globname), tn.wrapper)
+                return true
+            end
+            return was_global_function(tn)
         end
     end
     return false
 end
 
-function check_world_bounded(tn::Core.TypeName)
-    bnd = ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint), tn.module, tn.name, true)
+# Whether `tn` is the type of a function that was bound to its global name in earlier worlds only.
+# Such a function can be shown with `show_global_name(io, tn, true)`.
+function was_global_function(tn::Core.TypeName)
+    return tn.name !== tn.singletonname && issingletontype(tn.wrapper) && isdefined(tn, :module) &&
+        check_world_bounded(tn, true) !== nothing
+end
+
+# Find the last worlds in which the type `tn`, or its instance if `globfunc`, was bound to its global
+# name. Return `nothing` if it still is in the latest world, or if it never was.
+function check_world_bounded(tn::Core.TypeName, globfunc::Bool=false)
+    name = globfunc ? tn.singletonname : tn.name
+    bnd = ccall(:jl_get_module_binding, Ref{Core.Binding}, (Any, Any, Cint), tn.module, name, true)
     isdefined(bnd, :partitions) || return nothing
     partition = @atomic bnd.partitions
     while true
         if is_defined_const_binding(binding_kind(partition))
             cval = partition_restriction(partition)
-            if isa(cval, Type) && cval <: tn.wrapper
+            if globfunc ? isa(cval, tn.wrapper) : (isa(cval, Type) && cval <: tn.wrapper)
                 max_world = @atomic partition.max_world
                 max_world == typemax(UInt) && return nothing
                 return Int(partition.min_world):Int(max_world)
@@ -1331,22 +1351,31 @@ function show_type_name(io::IO, tn::Core.TypeName)
         # intercept this case and print `UnionAll` instead.
         return print(io, "UnionAll")
     end
-    globname = tn.singletonname
-    globfunc = is_global_function(tn, globname)
-    sym = (globfunc ? globname : tn.name)::Symbol
+    globfunc = is_global_function(tn, tn.singletonname)
     globfunc && print(io, "typeof(")
+    show_global_name(io, tn, globfunc)
+    globfunc && print(io, ")")
+    nothing
+end
+
+# Print the global name of the type `tn`, or that of its instance if `globfunc`. If the name has
+# another value now, print it with `@world`, so that it can still be evaluated.
+# `@constprop :none` since the name of a type is almost always a constant for inference, which would
+# then analyze all of this once more for each new type that something shows.
+@constprop :none function show_global_name(io::IO, tn::Core.TypeName, globfunc::Bool,
+                          from::Union{Module,Nothing}=get(io, :module, Main)::Union{Module,Nothing})
+    sym = (globfunc ? tn.singletonname : tn.name)::Symbol
     quo = false
-    world = check_world_bounded(tn)
+    world = check_world_bounded(tn, globfunc)
     world !== nothing && print(io, "@world(")
     if !(get(io, :compact, false)::Bool)
         # Print module prefix unless type is visible from module passed to
         # IOContext If :module is not set, default to Main.
         # nothing can be used to force printing prefix
-        from = get(io, :module, Main)
-        if isdefined(tn, :module) && (from === nothing || !isvisible(sym, tn.module, from::Module))
+        if isdefined(tn, :module) && (from === nothing || !isvisible(sym, tn.module, from))
             show(io, tn.module)
             print(io, ".")
-            if globfunc && !is_id_start_char(first(string(sym)))
+            if globfunc && isoperator(sym)
                 print(io, ':')
                 if sym in quoted_syms
                     print(io, '(')
@@ -1356,9 +1385,8 @@ function show_type_name(io::IO, tn::Core.TypeName)
         end
     end
     show_sym(io, sym)
+    quo && print(io, ")")
     world !== nothing && print(io, ", ", world, ")")
-    quo      && print(io, ")")
-    globfunc && print(io, ")")
     nothing
 end
 
@@ -2925,6 +2953,9 @@ function show_signature_function(io::IO, @nospecialize(ft), demangle=false, farg
             print_within_stacktrace(io, uwmod, '.', bold=true)
         end
         s = sprint(show_sym, (demangle ? demangle_function_name : identity)(uw.name.singletonname), context=io)
+        print_within_stacktrace(io, html ? htmlescape(s) : s, bold=true)
+    elseif ft <: Function && isa(uw, DataType) && was_global_function(uw.name)
+        s = sprint(show_global_name, uw.name, true, context=io)
         print_within_stacktrace(io, html ? htmlescape(s) : s, bold=true)
     elseif isType(ft) && (f = type_parameter(ft); !isa(f, TypeVar))
         uwf = unwrap_unionall(f)

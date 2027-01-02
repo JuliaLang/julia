@@ -93,6 +93,75 @@ module Rebinding
     @test_throws UndefVarError f_return_delete_me_implicit()
 end
 
+# Functions that are no longer bound to their name are shown with `@world`, as types are (#58669)
+module RebindingFunctionShow
+    using Test
+
+    f(x::Int) = x
+    function redefined end
+    function deleted end
+    macro m end
+    module Operator; function == end; end
+    make_captured(x) = (captured() = x; captured)
+    const captured = make_captured(1)
+
+    const old_f = f
+    const old_equal = Operator.:(==)
+    const old_functions = Any[f, redefined, deleted, var"@m", old_equal]
+    const old_captured = captured
+
+    show_here(x) = sprint(show, x; context=:module=>@__MODULE__)
+    show_here(m::MIME, x) = sprint(show, m, x; context=:module=>@__MODULE__)
+    for x in old_functions
+        @test !contains(show_here(x), "@world")
+        @test !contains(show_here(typeof(x)), "@world")
+    end
+
+    const f = 1
+    Base.delete_binding(@__MODULE__, :redefined)
+    function redefined end
+    Base.delete_binding(@__MODULE__, :deleted)
+    const var"@m" = 2
+    const captured = 3
+    Core.eval(Operator, :(const == = 4))
+
+    for x in old_functions
+        @test Core.eval(@__MODULE__, Meta.parse(show_here(x))) === x
+        @test Core.eval(@__MODULE__, Meta.parse(show_here(typeof(x)))) === typeof(x)
+    end
+    @test occursin(r"^@world\(f, \d+:\d+\)$", show_here(old_f))
+    @test occursin(r"^typeof\(@world\(f, \d+:\d+\)\)$", show_here(typeof(old_f)))
+    @test sprint(show, old_f; context=:compact=>true) == string(old_f) == "f"
+    @test occursin(r"^@world\(.*\.Operator\.:\(==\), \d+:\d+\)$", show_here(old_equal))
+
+    text = MIME"text/plain"()
+    @test occursin(r"^@world\(f, \d+:\d+\) \(generic function with 1 method\)$", show_here(text, old_f))
+    @test occursin(r"^@world\(var\"@m\", \d+:\d+\) \(macro with 0 methods\)$", show_here(text, old_functions[4]))
+    @test occursin(r"\] @world\(\S*f, \d+:\d+\)\(x::Int", show_here(text, methods(old_f)))
+    @test occursin(r"^MethodError: no method matching @world\(f, \d+:\d+\)\(::String\)\n",
+                   sprint(showerror, MethodError(old_f, ("",)); context=:module=>@__MODULE__))
+
+    # The new function has the name now
+    @test show_here(redefined) == "redefined"
+    @test show_here(typeof(redefined)) == "typeof(redefined)"
+
+    # Other closures of the same type were never bound to the name
+    for x in (old_captured, make_captured(2))
+        @test !contains(show_here(x), "@world")
+        @test !contains(show_here(text, x), "@world")
+    end
+
+    # The instance has the name now, and it is not shown with the worlds of the type
+    struct Instance end
+    const Instance = Instance()
+    @test show_here(typeof(Instance)) == "typeof(Instance)"
+
+    # An old function can get its name back
+    const f = old_f
+    @test show_here(f) == "f"
+    @test show_here(typeof(f)) == "typeof(f)"
+end
+
 # After deleting its own definition, a module gets the name from the modules it is `using` again
 module RebindingDeleteImplicit
     using Test
