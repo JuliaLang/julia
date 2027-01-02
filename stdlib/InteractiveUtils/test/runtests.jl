@@ -1334,6 +1334,80 @@ end
     end
 end
 
+# macros that use reflection macros with an indexing expression and other macros of their own module
+module PrivateMacroInIndex
+using InteractiveUtils
+macro one()
+    return 1
+end
+macro id(i)
+    return esc(i)
+end
+macro last_index()
+    return esc(:end)
+end
+macro which_one(A)
+    return :(@which $(esc(A))[@one()])
+end
+macro which_one_end(A)
+    return :(@which $(esc(A))[@one(), @id(end)])
+end
+macro which_set_one(A)
+    return :(@which $(esc(A))[@one()] = @one())
+end
+macro which_in_array()
+    return :(@which @id([1, 2])[1])
+end
+macro which_index(A, i)
+    return :(@which $(esc(A))[$(esc(i))])
+end
+macro typed_one(A)
+    return :(@code_typed $(esc(A))[@one()])
+end
+module Other
+using ..PrivateMacroInIndex: @which_index
+macro two()
+    return 2
+end
+macro which_two(A)
+    return :(@which_index $(esc(A)) @two())
+end
+end
+end
+
+@testset "macros in the index in gen_call_with_extracted_types users" begin
+    # The macros have to be found whether or not the module of the caller has some with the same names.
+    callers = :(macro one() "" end; macro two() "" end; macro id(i) "" end)
+    for def in (nothing, callers)
+        m = Module()
+        Core.eval(m, :(const P = $PrivateMacroInIndex; const A = [1 2; 3 4]; $def))
+        @test Core.eval(m, :(P.@which_one A)) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.@which_one_end A)) == which(getindex, (Matrix{Int}, Int, Int))
+        @test Core.eval(m, :(P.@which_set_one A)) == which(setindex!, (Matrix{Int}, Int, Int))
+        @test Core.eval(m, :(P.@which_in_array)) == which(getindex, (Vector{Int}, Int))
+        @test Core.eval(m, :(P.@which_index A P.@one())) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.Other.@which_two A)) == which(getindex, (Matrix{Int}, Int))
+        @test Core.eval(m, :(P.@typed_one A)).second == Int
+    end
+
+    # `end` belongs to the innermost indexing expression around it, also if a macro returns it
+    A = [1 2; 3 4]
+    @test (@which A[PrivateMacroInIndex.@last_index]) == which(getindex, (Matrix{Int}, Int))
+    @test (@which A[1, A[PrivateMacroInIndex.@last_index]:end]) == which(getindex, (Matrix{Int}, Int, UnitRange{Int}))
+    @test A[(@which A[1]) isa Method ? end : 1] == 4
+
+    # `begin` and `end` after a splatted index
+    @test (@which A[(1,)..., begin]) == which(getindex, (Matrix{Int}, Int, Int))
+    @test (@which A[(1,)..., end]) == which(getindex, (Matrix{Int}, Int, Int))
+
+    # the array is evaluated only once, and can use the type parameters
+    n = 0
+    f() = (n += 1; A)
+    @test (@which f()[begin, end]) == which(getindex, (Matrix{Int}, Int, Int))
+    @test n == 1
+    @test (@which fill(T, 2)[end] where {T}) == which(getindex, (Vector{TypeVar}, Int))
+end
+
 @test Base.infer_effects(sin, (Int,)) == InteractiveUtils.@infer_effects sin(42)
 @test Base.infer_return_type(sin, (Int,)) == InteractiveUtils.@infer_return_type sin(42)
 @test Base.infer_exception_type(sin, (Int,)) == InteractiveUtils.@infer_exception_type sin(42)
