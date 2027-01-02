@@ -182,7 +182,8 @@ function unsetindex_atomic!(A::AtomicMemory, order::Symbol, i::Integer)
     return unsetindex_atomic!(A, order, to_index(i))
 end
 
-elsize(@nospecialize _::Type{A}) where {T,A<:GenericMemory{<:Any,T}} = aligned_sizeof(T) # XXX: probably supposed to be the stride?
+elsize(@nospecialize _::Type{A}) where {T,A<:GenericMemory{<:Any,T}} = aligned_sizeof(T)
+elsize(@nospecialize _::Type{A}) where {T,A<:AtomicMemory{T}} = datatype_layoutsize(A) # can include a lock and padding
 sizeof(a::GenericMemory) = Core.sizeof(a)
 
 # multi arg case will be overwritten later. This is needed for bootstrapping

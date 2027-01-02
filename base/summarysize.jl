@@ -169,7 +169,7 @@ function (ss::SummarySize)(obj::GenericMemory)
     in!(pointer_from_objref(obj), ss.seen) && return 0
     headersize = 2 * sizeof(Int)
     size::Int = (ss.count ? 1 : headersize)
-    datakey = unsafe_convert(Ptr{Cvoid}, obj)
+    datakey = obj.ptr
     if !in!(datakey, ss.seen)
         if !ss.count
             size += sizeof(obj)
