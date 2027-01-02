@@ -1276,8 +1276,8 @@ false
 
 ## [`Type{T}` type selectors](@id man-typet-type)
 
-For each type `T`, `Type{T}` is an abstract parametric type whose only instance is the
-object `T`. Until we discuss [Parametric Methods](@ref) and [conversions](@ref
+For each type `T`, `Type{T}` is an abstract parametric type that selects type objects
+equal to `T`. Until we discuss [Parametric Methods](@ref) and [conversions](@ref
 conversion-and-promotion), it is difficult to explain the utility of this construct, but in
 short, it allows one to specialize function behavior on specific types as *values*. This is
 useful for writing methods (especially parametric ones) whose behavior depends on a type
@@ -1300,8 +1300,19 @@ julia> isa(Float64, Type{Real})
 false
 ```
 
-In other words, [`isa(A, Type{B})`](@ref) is true if and only if `A` and `B` are the same object
-and that object is a type.
+For type objects `A` and `B`, [`isa(A, Type{B})`](@ref) tests type equality (`A == B`).
+Equal types can have different representations. For example, `Tuple{Int}` is a
+`DataType` and `Tuple{S} where S<:Int` is a `UnionAll`. Both match `Type{Tuple{Int}}`.
+If two arguments match this selector, their runtime types can still differ.
+Use `A === B` to check object identity.
+
+!!! warning
+    A method such as `f(::T, ::T) where T>:Type{X}` can be difficult to match
+    when `X` contains nested or repeated type variables. Julia warns at method
+    definition time for some bounds where it cannot determine whether all
+    representations of `X` have the same runtime type. Dispatch can miss a
+    match in these cases. If the intent is to accept two types equal to `X`,
+    write `f(::Type{X}, ::Type{X})` with `X` fixed.
 
 In particular, since parametric types are [invariant](@ref man-parametric-composite-types), we have
 

@@ -1481,6 +1481,12 @@ JL_DLLEXPORT jl_method_t* jl_method_def(jl_svec_t *argdata,
                       jl_symbol_name(file),
                       line,
                       jl_symbol_name(((jl_tvar_t*)tv)->name));
+        else if (jl_ambiguous_diagonal_bound((jl_tvar_t*)tv, argtype))
+            jl_printf(JL_STDERR,
+                      "WARNING: method definition for %s at %s:%d has a Type lower bound on diagonal variable %s "
+                      "whose runtime types could not be determined. Dispatch may miss matches.\n",
+                      jl_symbol_name(name), jl_symbol_name(file), line,
+                      jl_symbol_name(((jl_tvar_t*)tv)->name));
         argtype = jl_new_unionall((jl_tvar_t*)tv, argtype);
     }
     if (jl_has_free_typevars(argtype)) {

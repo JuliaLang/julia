@@ -446,10 +446,57 @@ The subtyping algorithm for diagonal variables has two components:
 (1) identifying variable occurrences, and (2) ensuring that diagonal
 variables range over concrete types only.
 
-The first task is accomplished by keeping counters `occurs_inv` and `occurs_cov`
-(in `src/subtype.c`) for each variable in the environment, tracking the number
-of invariant and covariant occurrences, respectively.
-A variable is diagonal when `occurs_inv == 0 && occurs_cov > 1`.
+In `src/subtype.c`, `subtype_unionall` checks whether a variable was used
+more than once covariantly in a single scope (`cov_count`) and whether the
+body has any invariant occurrences (`vb_body_occurs_inv`). The latter check
+looks at the whole body, including unused branches of a union.
+
+For a variable on the right of `<:`, the diagonal rule only requires a
+concrete choice if the *declared* lower bound passes `is_leaf_typevar`.
+For example, `T>:Integer` already rules out any concrete supertype of the
+lower bound, so `Tuple{T,T} where T>:Integer` admits pairs of different types.
+The same applies to `T>:Type{Int}` because the kind analysis accounts for
+both `DataType` and `UnionAll` representations of `Int`. For example,
+`Tuple{Int,String}` is a subtype of `Tuple{T,T} where T>:Type{Int}`.
+With `T>:Type{Vector}`, the diagonal restriction still applies.
+
+The declared lower bound can refer to a variable fixed by an invariant
+match. In `Tuple{Ref{S},T,T} where {S,T>:Type{S}}`, matching `Ref{Int}`
+fixes `S` to `Int`, so the last two elements can have different types.
+Matching `Ref{Vector}` instead gives the same restriction as writing
+`T>:Type{Vector}` directly. Equal bounds such as `S<:X<:S` pass this
+information on to `X`. A covariant occurrence can supply a witness too.
+In `Tuple{Int,Int,String} <: (Tuple{S,T,T} where {S,T>:Type{S}})`, choosing
+`S = Int` suffices, even though other choices of `S` are possible.
+
+### Scope of the check for type selectors
+
+The dispatch requirement is that a call through two fields declared as
+`Type{X}` must still be able to reach the fallback method when their values
+have different runtime types. A positive subtype result can let inference
+discard that fallback. An empty intersection can eliminate a method that
+would have matched. These two decisions need different evidence.
+
+For a declared lower bound `Type{X}`, `diagonal_kind` distinguishes three cases.
+
+* A single possible kind, as for `Vector` or `Union{}`, keeps the diagonal restriction.
+* Multiple kinds disable it. This includes ordinary data types. For a
+  `UnionAll`, the check looks for a single removable binder directly over a
+  data type, as in `Tuple{S} where S<:Int`.
+* The remaining cases are unknown. The kind mask is an upper bound, so several
+  bits in the mask alone cannot establish that multiple representations exist.
+  Subtyping retains the concreteness check. Intersection leaves room for a
+  possible match, and the fast subtype check skips this shortcut.
+
+For example, `Tuple{S,S} where S` cannot be simplified by replacing both
+occurrences with `Any`. For a closed selector like this one, Julia warns
+when a method declares a repeated covariant variable with that lower bound.
+Open selectors can depend on the arguments and are checked during matching.
+The classification does not search for equivalent rewrites of nested
+`where` clauses. Subtyping can miss valid matches outside these cases,
+and the warning only covers some of them.
+
+### Checking the inferred bound
 
 The second task is accomplished by imposing a condition on a variable's lower bound.
 As the subtyping algorithm runs, it narrows the bounds of each variable
@@ -467,15 +514,30 @@ For example, in the problem `Tuple{Int,String} <: Tuple{T,T} where T`, we derive
 this would be true if `T` were a supertype of `Union{Int,String}`.
 However, `Union{Int,String}` is an abstract type, so the relation does not hold.
 
-This concreteness test is done by the function `is_leaf_bound`.
-Note that this test is slightly different from `jl_is_leaf_type`, since it also returns
-`true` for `Bottom`.
-Currently this function is heuristic, and does not catch all possible concrete types.
-The difficulty is that whether a lower bound is concrete might depend on the values
-of other type variable bounds.
-For example, `Vector{T}` is equivalent to the concrete type `Vector{Int}` only if
-both the upper and lower bounds of `T` equal `Int`.
-We have not yet worked out a complete algorithm for this.
+For the *inferred* bound, `is_diagonal_bound` refines `is_leaf_bound`, which
+accepts `Bottom` and treats type selectors specially. A selector `Type{X}`
+can satisfy a diagonal constraint if all its members have one runtime type.
+For example, `Tuple{Int}` and `Tuple{S} where S<:Int` compare equal as types,
+yet their runtime types are `DataType` and `UnionAll`. Each slot in
+`Tuple{Type{Tuple{Int}},Type{Tuple{Int}}}` can independently contain either
+object, so the pair fails the diagonal constraint. The members of
+`Type{Vector}` all have runtime type `UnionAll`. A parameter pinned by
+equal bounds, as in `Type{S} where Vector<:S<:Vector`, gives the same result.
+
+A variable on the left can inherit a concreteness requirement from a
+diagonal variable on the right. If the left variable occurs invariantly,
+its upper bound must also fit in one concrete type. For example, in
+`Tuple{S,S,Ref{S}} where S<:Type{Tuple{Int}}`, the occurrence in `Ref{S}`
+allows `S` to range over nonconcrete types, so the propagated constraint
+fails and the type is not a subtype of `Tuple{T,T,Any} where T`.
+
+For a parametric data type, `is_diagonal_bound` substitutes variables on the
+left whose bounds fix their value up to type equality. For example, under
+`Signed<:R<:Signed`, `Vector{R}` is the concrete type `Vector{Signed}` even
+though `Signed` is abstract. In contrast, `Type{R}` still has to pass the
+single runtime type check. Substitution proceeds from inner to outer
+variables because an inner bound can mention an outer variable. These
+checks can still miss valid subtypings when the bounds do not fix a value.
 
 ## Introduction to the internal machinery
 

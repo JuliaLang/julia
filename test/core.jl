@@ -509,6 +509,72 @@ let X = Union{Tuple{S} where S<:Int, Vector{T}} where T
     @test g62001(X, 1) === (X, 1)
 end
 
+# issue #65629: each `Type{X}` slot accepts the whole `==`-class of `X`, whose
+# members can have different runtime tags (`Tuple{Int}` is a DataType while the
+# `==`-equal `Tuple{S} where S<:Int` is a UnionAll). A diagonal method therefore
+# cannot cover a signature declared with `Type{X}` fields, and inference must
+# keep the fallback method reachable.
+struct Box65629
+    x::Type{Tuple{Int}}
+end
+same65629(::T, ::T) where T = true
+same65629(_, _) = false
+check65629(a::Box65629, b::Box65629) = same65629(a.x, b.x)
+let a = Box65629(Tuple{Int}), b = Box65629(Tuple{S} where S<:Int)
+    for x in (a, b), y in (a, b)
+        expected = typeof(x.x) === typeof(y.x)
+        @test same65629(x.x, y.x) === expected
+        @test check65629(x, y) === expected
+    end
+    @test only(Base.return_types(check65629, Tuple{Box65629,Box65629})) === Bool
+end
+
+# Inference sees only Ref, but dispatch can fix S to either Int or Vector.
+struct RefBox65629
+    r::Ref
+end
+match65629(::Ref{S}, ::T, ::T) where {S,T>:Type{S}} = true
+match65629(_, _, _) = false
+call65629(b::RefBox65629) = match65629(b.r, 1, "x")
+isa65629(b::RefBox65629) = (b.r, 1, "x") isa (Tuple{Ref{S},T,T} where {S,T>:Type{S}})
+for (r, expected) in ((Ref(1), true), (Ref{Vector}(), false))
+    @test match65629(r, 1, "x") === expected
+    @test call65629(RefBox65629(r)) === expected
+    @test isa65629(RefBox65629(r)) === expected
+end
+
+# Reading the first argument through an Any field must preserve the S = Int witness.
+struct AnyBox65629
+    x::Any
+end
+const Covariant65629 = Tuple{S,T,T} where {S,T>:Type{S}}
+isa65629(b::AnyBox65629) = (b.x, 1, "x") isa Covariant65629
+let b = AnyBox65629(1)
+    direct = (b.x, 1, "x") isa Covariant65629
+    @test (direct, isa65629(b)) === (true, true)
+end
+
+# Dispatch through a Type{Vector} field must agree with dispatch on an equal spelling.
+struct VectorBox65629
+    x::Type{Vector}
+end
+matchtype65629(::Type{S}, ::T, ::T) where {S,T>:Type{S}} = true
+matchtype65629(_, _, _) = false
+call65629(b::VectorBox65629) = matchtype65629(b.x, 1, "x")
+let Y = Vector{T} where {S,S<:T<:S}
+    @test matchtype65629(Vector, 1, "x") === false
+    direct = matchtype65629(Y, 1, "x")
+    @test (direct, call65629(VectorBox65629(Y))) === (false, false)
+end
+
+# Warn at method definition only for unresolved closed diagonal bounds.
+@test_warn "Type lower bound on diagonal variable T" @eval begin
+    uncertain65629(::T, ::T) where T>:Type{Tuple{S,S} where S} = true
+end
+@test_nowarn @eval single65629(::T, ::T) where T>:Type{Vector} = true
+@test_nowarn @eval mixed65629(::T, ::T) where T>:Type{Tuple{S} where S<:Int} = true
+@test_nowarn @eval invariant65629(::T, ::T, ::Ref{T}) where T>:Type{Tuple{S,S} where S} = true
+
 # `Tuple{..., Vararg}` is normalized to `Tuple{..., Vararg{Any}}` on construction
 let a = Tuple{Any,Vararg}, b = Tuple{Any,Vararg{Any}}
     @test a === b
