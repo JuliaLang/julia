@@ -195,7 +195,9 @@ function show(io::IO, ::MIME"text/plain", t::AbstractDict{K,V}) where {K,V}
         recur_io = IOContext(recur_io, :compact => true)
     end
     recur_io_k = IOContext(recur_io, :typeinfo=>keytype(t))
-    recur_io_v = IOContext(recur_io, :typeinfo=>valtype(t))
+    # the summary `pairs(::NamedTuple)` does not tell the types of the values
+    valinfo = t isa Pairs{Symbol, <:Any, Nothing, <:NamedTuple} ? Any : valtype(t)
+    recur_io_v = IOContext(recur_io, :typeinfo=>valinfo)
 
     summary(io, t)
     isempty(t) && return
