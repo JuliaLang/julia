@@ -2833,6 +2833,44 @@ precompile_test_harness("Generated Opaque") do load_path
     end
 end
 
+# issue #62180: an opaque closure refers to native code and a world of the process that created it
+precompile_test_harness("Opaque Closure instances") do load_path
+    for (i, ex) in enumerate(("oc", "Ref(oc)", "[(1, oc)]"))
+        write(joinpath(load_path, "OCInstance$i.jl"),
+            """
+            module OCInstance$i
+            oc = Base.Experimental.@opaque (x::Int) -> 2x
+            const value = $ex
+            oc = nothing
+            end
+            """)
+        err = IOBuffer()
+        @test_throws "Failed to precompile OCInstance$i" Base.compilecache(Base.PkgId("OCInstance$i"), err, err)
+        @test occursin("OpaqueClosure cannot be serialized", String(take!(err)))
+    end
+    # places for one that are empty are no problem
+    write(joinpath(load_path, "OCUnset.jl"),
+        """
+        module OCUnset
+        mutable struct Lazy{T}
+            oc::T
+            Lazy{T}() where {T} = new{T}()
+        end
+        new_oc() = Base.Experimental.@opaque (x::Int) -> 2x
+        const lazy = Lazy{typeof(new_oc())}()
+        const cache = Dict(1 => new_oc())
+        empty!(cache)
+        end
+        """)
+    Base.compilecache(Base.PkgId("OCUnset"))
+    M = @eval (using OCUnset; OCUnset)
+    invokelatest() do
+        @test !isdefined(M.lazy, :oc)
+        M.lazy.oc = M.cache[1] = M.new_oc()
+        @test M.lazy.oc(2) == M.cache[1](2) == 4
+    end
+end
+
 precompile_test_harness("Issue #52063") do load_path
     fname = joinpath(load_path, "i_do_not_exist.jl")
     @test try

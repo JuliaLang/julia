@@ -949,6 +949,10 @@ end
     b[2] = UInt8('X')
     @test_throws ErrorException("Unsupported serialization format (got header magic bytes 88 76)") deserialize(IOBuffer(b))
     @test_throws "cannot serialize MethodCache objects" serialize(IOBuffer(), Core.methodtable.cache)
+    oc = Base.Experimental.@opaque (x::Int) -> 2x # issue #62180
+    @test_throws "cannot serialize OpaqueClosure objects" serialize(IOBuffer(), oc)
+    @test_throws "cannot serialize OpaqueClosure objects" serialize(IOBuffer(), [(1, oc)])
+    @test serialize_roundtrip(typeof(oc)) === typeof(oc)
     @test_throws "GenericMemory{:atomic} currently cannot be serialized" serialize(IOBuffer(), AtomicMemory{Int}(undef, 1))
 end
 

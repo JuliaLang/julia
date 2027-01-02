@@ -574,6 +574,11 @@ function serialize(::AbstractSerializer, ::Core.MethodCache)
     error("cannot serialize MethodCache objects")
 end
 
+# refers to native code and to a world of this process
+function serialize(::AbstractSerializer, ::Core.OpaqueClosure)
+    error("cannot serialize OpaqueClosure objects")
+end
+
 # Only the (strong) parent links and the state bytes are serialized; the
 # weak intrusive child lists are rebuilt on deserialization by relinking
 # the source under its parents as if it were newly constructed (which also
