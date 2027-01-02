@@ -4522,12 +4522,55 @@ end
     end
 
     a, b = Base.PkgId(Base.UUID(1), "A"), Base.PkgId(Base.UUID(2), "B")
-    entries = [Base.PreresolvedPkg(a, [b, a], Base.PkgLoadSpec("/src/\$A.jl", (1, 14)), "/A.ji", UInt128(0), ["AExt" => [b]]),
-               Base.PreresolvedPkg(b, Base.PkgId[], nothing, nothing, UInt128(7) << 64 | 9, nothing)]
+    entries = [Base.PreresolvedPkg(a, [b, a], Base.PkgLoadSpec("/src/\$A.jl", (1, 14)), "/A.ji", UInt128(0), ["AExt" => [b]], false),
+               Base.PreresolvedPkg(b, Base.PkgId[], nothing, nothing, UInt128(7) << 64 | 9, nothing, true)]
     roundtrip = Core.eval(Main, Meta.parse(Base._preresolved_str(entries)))
     @test roundtrip isa Vector{Base.PreresolvedPkg}
     @test all(e -> all(f -> getfield(e[1], f) == getfield(e[2], f), fieldnames(Base.PreresolvedPkg)), zip(entries, roundtrip))
     @test isempty(Core.eval(Main, Meta.parse(Base._preresolved_str(Base.PreresolvedPkg[]))))
+end
+
+# A package that loads one with `__precompile__(false)`, directly or not, cannot be precompiled
+# either. That is not a failure, so loading falls back to its source.
+@testset "dependents of a package with `__precompile__(false)`" begin
+    mkdepottempdir() do depot
+        project_path = write_precompile_env(depot, [
+            ("OptOutTrigger", "b2000000-0000-0000-0000-000000000001", String[]),
+            ("OptOut", "b2000000-0000-0000-0000-000000000002", ["OptOutTrigger"]),
+            ("OptOutDirect", "b2000000-0000-0000-0000-000000000003", ["OptOut"]),
+            ("OptOutIndirect", "b2000000-0000-0000-0000-000000000004", ["OptOutDirect"]),
+            ("OptOutUnused", "b2000000-0000-0000-0000-000000000005", ["OptOut"]),
+        ])
+        opt_out_path = joinpath(depot, "dev", "OptOut")
+        write(joinpath(opt_out_path, "src", "OptOut.jl"), "__precompile__(false)\nmodule OptOut\nimport OptOutTrigger\nend\n")
+        # requested along with OptOut when that is loaded
+        mkpath(joinpath(opt_out_path, "ext"))
+        write(joinpath(opt_out_path, "ext", "OptOutExt.jl"), "module OptOutExt\nimport OptOut\nend\n")
+        manifest_path = joinpath(project_path, "Manifest.toml")
+        write(manifest_path, replace(read(manifest_path, String),
+            "path = \"../dev/OptOut\"" => "extensions = {OptOutExt = \"OptOutTrigger\"}\npath = \"../dev/OptOut\""))
+        # depends on OptOut without loading it, so it can be precompiled
+        write(joinpath(depot, "dev", "OptOutUnused", "src", "OptOutUnused.jl"), "module OptOutUnused\nend\n")
+        with_precompile_env(depot, project_path) do
+            io = IOBuffer()
+            paths = Base.Precompilation.precompilepkgs(; io=IOContext(io, :color => false), fancyprint=false)
+            output = takestring!(io)
+            @test length(paths) == 2
+            @test all(name -> occursin(Regex("✓ $name\$", "m"), output), ("OptOutTrigger", "OptOutUnused"))
+            @test all(name -> occursin(Regex("\\? $name\$", "m"), output),
+                      ("OptOut", "OptOut → OptOutExt", "OptOutDirect", "OptOutIndirect"))
+            @test !occursin("not available with flags", output)
+        end
+
+        julia = addenv(`$(Base.julia_cmd()) --startup-file=no --project=$project_path`,
+                       "JULIA_DEPOT_PATH" => depot, "JULIA_LOAD_PATH" => "@")
+        for preload in ("", "using OptOut; ")
+            script = preload * "using OptOutIndirect; print(OptOutIndirect.OptOutDirect.OptOut)"
+            err = IOBuffer()
+            @test read(pipeline(ignorestatus(`$julia -e $script`); stderr=err), String) == "OptOut"
+            @test !occursin("not available with flags", takestring!(err))
+        end
+    end
 end
 
 # Verbose mode prints a per-package breakdown of where the precompile time went

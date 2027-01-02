@@ -1466,6 +1466,7 @@ struct PreresolvedPkg
     cachefile::Union{Nothing,String} # validated by the driver
     build_id::UInt128 # nonzero if the parent has `pkg` loaded, and then no other build may be loaded
     exts::Union{Nothing,Vector{Pair{String,Vector{PkgId}}}} # extension => triggers; `nothing` if unknown
+    unprecompilable::Bool # the parent found that `pkg` cannot be precompiled, as with `__precompile__(false)`
 end
 
 # Lookups try this table first, and anything it lacks takes the normal path.
@@ -1478,7 +1479,9 @@ struct PreresolvedTable
     specs::Dict{PkgId,PkgLoadSpec}
     cachefiles::Dict{PkgId,String}
     exts::Dict{PkgId,Vector{Pair{String,Vector{PkgId}}}}
-    pinned::Vector{Pair{PkgId,UInt128}} # holds whatever the load path is
+    # these two hold whatever the load path is
+    pinned::Vector{Pair{PkgId,UInt128}}
+    unprecompilable::Set{PkgId}
 end
 
 function PreresolvedTable(entries::Vector{PreresolvedPkg})
@@ -1487,6 +1490,7 @@ function PreresolvedTable(entries::Vector{PreresolvedPkg})
     cachefiles = Dict{PkgId,String}()
     exts = Dict{PkgId,Vector{Pair{String,Vector{PkgId}}}}()
     pinned = Pair{PkgId,UInt128}[]
+    unprecompilable = Set{PkgId}()
     for e in entries
         for dep in e.deps
             names[(e.pkg, dep.name)] = dep
@@ -1495,8 +1499,9 @@ function PreresolvedTable(entries::Vector{PreresolvedPkg})
         e.cachefile === nothing || (cachefiles[e.pkg] = e.cachefile)
         e.exts === nothing || (exts[e.pkg] = e.exts)
         e.build_id == 0 || push!(pinned, e.pkg => e.build_id)
+        e.unprecompilable && push!(unprecompilable, e.pkg)
     end
-    return PreresolvedTable(entries, copy(LOAD_PATH), copy(DEPOT_PATH), names, specs, cachefiles, exts, pinned)
+    return PreresolvedTable(entries, copy(LOAD_PATH), copy(DEPOT_PATH), names, specs, cachefiles, exts, pinned, unprecompilable)
 end
 
 const PRERESOLVED = Ref{Union{Nothing,PreresolvedTable}}(nothing) # protected by require_lock
@@ -1524,13 +1529,18 @@ function pinned_builds()
     return table === nothing ? NO_PINNED_BUILDS : table.pinned
 end
 
+function known_unprecompilable(pkg::PkgId)
+    table = PRERESOLVED[]
+    return table !== nothing && pkg in table.unprecompilable
+end
+
 # What a precompile process started from here inherits.
 function preresolved_entries()
     @lock require_lock begin
         table = PRERESOLVED[]
         table === nothing && return PreresolvedPkg[]
         preresolved_table() === nothing || return table.entries
-        return PreresolvedPkg[PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing) for (pkg, build_id) in table.pinned]
+        return PreresolvedPkg[PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing, false) for (pkg, build_id) in table.pinned]
     end
 end
 
@@ -1542,10 +1552,10 @@ function pin_loaded_modules(entries::Vector{PreresolvedPkg}, keep_loaded_modules
         pins[pkg] = module_build_id(mod)
     end
     entries = PreresolvedPkg[
-        PreresolvedPkg(e.pkg, e.deps, e.spec, e.cachefile, pop!(pins, e.pkg, keep_loaded_modules ? e.build_id : UInt128(0)), e.exts)
+        PreresolvedPkg(e.pkg, e.deps, e.spec, e.cachefile, pop!(pins, e.pkg, keep_loaded_modules ? e.build_id : UInt128(0)), e.exts, e.unprecompilable)
         for e in entries]
     for (pkg, build_id) in pins
-        push!(entries, PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing))
+        push!(entries, PreresolvedPkg(pkg, PkgId[], nothing, nothing, build_id, nothing, false))
     end
     return entries
 end
@@ -2164,6 +2174,9 @@ function __require_prelocked(pkg::PkgId, env)
     end
 
     if JLOptions().use_compiled_modules == 3
+        # What loads a package that cannot be precompiled cannot be precompiled either. That is
+        # not a failure: the session that wants it loads it from source.
+        known_unprecompilable(pkg) && throw(PrecompilableError())
         error("Precompiled image $pkg not available with flags $(CacheFlags())$(list_reasons(reasons; full=true))")
     end
 
@@ -2712,7 +2725,7 @@ function _preresolved_str(entries::Vector{PreresolvedPkg})
             end
             print(io, "]")
         end
-        print(io, "),\n")
+        print(io, ",", e.unprecompilable, "),\n")
     end
     return "let P = " * _pkg_str(ids) * "\nBase.PreresolvedPkg[\n" * String(take!(io)) * "]\nend"
 end
