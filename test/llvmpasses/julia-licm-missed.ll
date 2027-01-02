@@ -38,6 +38,29 @@ return:
   ret void
 }
 
+; COM: The same holds if the reference is stored as an integer
+; CHECK-LABEL: @julia_refbitsstore
+define void @julia_refbitsstore(i64 %bits, i1 %ret) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+; CHECK: br label %preheader
+  br label %preheader
+; CHECK: preheader:
+preheader:
+; CHECK-NOT: julia.gc_alloc_obj
+; CHECK-NEXT: br label %loop
+  br label %loop
+; CHECK: loop:
+loop:
+; CHECK-NEXT: %alloc = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(
+  %alloc = call noalias nonnull ptr addrspace(10) @julia.gc_alloc_obj(ptr nonnull %pgcstack, i64 8, ptr addrspace(10) @tag) [ "julia.gc_alloc_ptr_offsets"(i64 0) ]
+  %derived = addrspacecast ptr addrspace(10) %alloc to ptr addrspace(11)
+  store i64 %bits, ptr addrspace(11) %derived, align 8
+  br i1 %ret, label %return, label %loop
+return:
+  ret void
+}
+
 ; COM: Currently our LLVM-level escape analysis doesn't handle phi nodes at all
 ; COM: so this allocation is counted as 'escaping' despite the fact that it's
 ; COM: clearly dead

@@ -235,6 +235,51 @@ top:
   ret void
 }
 
+; An element with references that is stored atomically is stored as an integer. Here only the
+; Memory roots them, so it stays on the heap.
+; CHECK-LABEL: @refbits_memory
+; CHECK: %mem = call {{.*}}@julia.gc_alloc_memory(
+; CHECK: store atomic i64 %bits
+; CHECK: load atomic i64
+; CHECK: ret i64
+define i64 @refbits_memory(i64 %bits, i64 %i) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %task = getelementptr inbounds i8, ptr %pgcstack, i64 -152
+  %mem = call noalias nonnull align 16 ptr addrspace(10) @julia.gc_alloc_memory(ptr %task, i64 24, ptr addrspace(10) addrspacecast (ptr @tag to ptr addrspace(10)), i64 3, i1 true)
+  %mem_derived = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
+  %ptr_field = getelementptr inbounds i8, ptr addrspace(11) %mem_derived, i64 8
+  %data = load ptr, ptr addrspace(11) %ptr_field, align 8
+  %loaded = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %data)
+  %elt = getelementptr inbounds i64, ptr addrspace(13) %loaded, i64 %i
+  store atomic i64 %bits, ptr addrspace(13) %elt seq_cst, align 8
+  call void @use(ptr null)
+  %val = load atomic i64, ptr addrspace(13) %loaded seq_cst, align 8
+  ret i64 %val
+}
+
+; Other elements can go to the stack, also if they are zeroed, like those of a small union.
+; CHECK-LABEL: @zeroed_bits_memory
+; CHECK-NOT: @julia.gc_alloc_memory
+; CHECK: call void @llvm.memcpy
+; CHECK-NOT: @julia.gc_alloc_memory
+; CHECK: ret i64
+define i64 @zeroed_bits_memory(ptr %src, i64 %i) {
+top:
+  %pgcstack = call ptr @julia.get_pgcstack()
+  %task = getelementptr inbounds i8, ptr %pgcstack, i64 -152
+  %mem = call noalias nonnull align 16 ptr addrspace(10) @julia.gc_alloc_memory(ptr %task, i64 34, ptr addrspace(10) addrspacecast (ptr @tag to ptr addrspace(10)), i64 2, i1 true)
+  %mem_derived = addrspacecast ptr addrspace(10) %mem to ptr addrspace(11)
+  %ptr_field = getelementptr inbounds i8, ptr addrspace(11) %mem_derived, i64 8
+  %data = load ptr, ptr addrspace(11) %ptr_field, align 8
+  %loaded = call ptr addrspace(13) @julia.gc_loaded(ptr addrspace(10) %mem, ptr %data)
+  %elt = getelementptr inbounds [2 x i64], ptr addrspace(13) %loaded, i64 %i
+  call void @llvm.memcpy.p13.p0.i64(ptr addrspace(13) align 8 %elt, ptr align 8 %src, i64 16, i1 false)
+  call void @use(ptr null)
+  %val = load i64, ptr addrspace(13) %loaded, align 8
+  ret i64 %val
+}
+
 ; Allocations that are too large for a GC pool, or of non-constant size, stay on the heap.
 ; CHECK-LABEL: @too_large
 ; CHECK: @julia.gc_alloc_memory(ptr %task, i64 4096,
@@ -270,6 +315,7 @@ declare ptr @julia.get_pgcstack()
 declare ptr @julia.pointer_from_objref(ptr addrspace(11)) #1
 declare void @use(ptr)
 declare void @llvm.memset.p11.i64(ptr addrspace(11), i8, i64, i1)
+declare void @llvm.memcpy.p13.p0.i64(ptr addrspace(13), ptr, i64, i1)
 declare token @llvm.julia.gc_preserve_begin(...)
 declare void @llvm.julia.gc_preserve_end(token)
 declare noalias nonnull ptr addrspace(10) @julia.gc_alloc_memory(ptr, i64, ptr addrspace(10), i64, i1) #0

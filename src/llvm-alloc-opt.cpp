@@ -277,7 +277,10 @@ void Optimizer::optimizeAll()
         // writes it even when nothing here accesses it.
         bool has_unboxed = use_info.has_unknown_unboxed || is_memory;
         bool has_ref = use_info.has_unknown_objref;
-        bool has_refaggr = use_info.has_unknown_objrefaggr;
+        // A reference that was stored as plain bits is rooted by the heap object only. Leave it
+        // there if anything can still get at the reference.
+        bool has_refaggr = use_info.has_unknown_objrefaggr ||
+            (use_info.refbitsstore && (use_info.refbitsload || use_info.haspreserve));
         for (auto memop: use_info.memops) {
             auto &field = memop.second;
             has_unboxed |= field.hasunboxed;
