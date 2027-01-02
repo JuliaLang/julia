@@ -1750,6 +1750,11 @@ end
 # #16356
 @test_parseerror "0xapi"
 
+# #11212
+@test_parseerror "0x1p1x"
+@test_parseerror "0x1.0p1x"
+@test_parseerror "0x1.0p1f0"
+
 # #60189
 @test_parseerror "0x1p3.2"
 

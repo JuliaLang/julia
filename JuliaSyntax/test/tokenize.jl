@@ -671,6 +671,14 @@ end
     @test onlytok("0x1p3.") == K"ErrorInvalidNumericConstant"
     @test onlytok("0x1p3.2") == K"ErrorInvalidNumericConstant"
     @test onlytok("0x1.5p2.3") == K"ErrorInvalidNumericConstant"
+    # juxtaposition with identifiers is an error, with or without a `.` in the literal
+    # https://github.com/JuliaLang/julia/issues/11212
+    @test onlytok("0x1p1x") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.0p1x") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.0p1f0") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x.8P-1im") == K"ErrorInvalidNumericConstant"
+    @test onlytok("0x1.p1_") == K"ErrorInvalidNumericConstant"
+    @test toks("0x1.0p1*x") == ["0x1.0p1"=>K"Float", "*"=>K"*", "x"=>K"Identifier"]
 end
 
 @testset "binary literals" begin
