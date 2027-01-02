@@ -2123,17 +2123,25 @@ function sort(A::AbstractArray{T};
     dim = dims
     order = ord(lt,by,rev,order)
     n = length(axes(A, dim))
-    if dim != 1
+    # The result comes from `similar` for every `dims`, so its type does not depend on `dims`.
+    # It can also hold the sorted values, unlike `permutedims(A, pdims)`, which returns `A`
+    # itself if `A` is a `Diagonal`.
+    As = copyto!(similar(A, axes(A)), A)
+    if IndexStyle(As) isa IndexCartesian && ndims(A) > 0
+        # `sort_chunks!` needs fast linear indices, and a `vec` that shares the data of `As`.
+        # `sort!` can throw if there are no slices to sort, but it has to check `dims`.
+        if !isempty(As) || dims > ndims(As)
+            sort!(As; dims, alg, order, scratch=@something(scratch, Vector{T}(undef, n)))
+        end
+    elseif dim != 1
         pdims = (dim, setdiff(1:ndims(A), dim)...)  # put the selected dimension first
-        Ap = permutedims(A, pdims)
-        Av = vec(Ap)
-        sort_chunks!(Av, n, maybe_apply_initial_optimizations(alg), order, scratch)
-        permutedims(Ap, invperm(pdims))
+        Ap = permutedims(As, pdims)
+        sort_chunks!(vec(Ap), n, maybe_apply_initial_optimizations(alg), order, scratch)
+        permutedims!(As, Ap, invperm(pdims))
     else
-        Av = A[:]
-        sort_chunks!(Av, n, maybe_apply_initial_optimizations(alg), order, scratch)
-        reshape(Av, axes(A))
+        sort_chunks!(vec(As), n, maybe_apply_initial_optimizations(alg), order, scratch)
     end
+    As
 end
 
 @noinline function sort_chunks!(Av, n, alg, order, scratch)
