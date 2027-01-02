@@ -7592,6 +7592,9 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     // we need to avoid computing intersect(xub, yub) since it won't terminate.
                     return y;
                 }
+                // Here we always return the shorter `Vararg`'s length.
+                if (xoffset != 0)
+                    return xoffset < 0 ? x : y;
                 jl_value_t *ub=NULL, *lb=NULL;
                 JL_GC_PUSH2(&lb, &ub);
                 int d = xx ? xx->depth0 : yy ? yy->depth0 : 0;
@@ -7603,21 +7606,20 @@ static jl_value_t *intersect(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, jl_par
                     lb = ylb;
                 else
                     lb = simple_join(xlb, ylb);
-                if (yy && xoffset == 0) {
+                if (yy) {
                     yy->lb = lb;
                     if (!reachable_var(ub, (jl_tvar_t*)y, e))
                         yy->ub = ub;
                     assert(yy->ub != y);
                     assert(yy->lb != y);
                 }
-                if (xx && xoffset == 0 && !reachable_var(y, (jl_tvar_t*)x, e)) {
+                if (xx && !reachable_var(y, (jl_tvar_t*)x, e)) {
                     xx->lb = y;
                     xx->ub = y;
                     assert(xx->ub != x);
                 }
                 JL_GC_POP();
-                // Here we always return the shorter `Vararg`'s length.
-                return xoffset < 0 ? x : y;
+                return y;
             }
             assert(e->Loffset == 0);
             record_var_occurrence(xx, e, param);

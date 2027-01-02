@@ -4814,3 +4814,8 @@ let V = Vector
         @test W <: typeintersect(B, A)
     end
 end
+
+# Two lengths with other variables as bounds: this failed an assertion
+let A = Tuple{Int,NTuple{M,Int}} where {L,M<:L}, B = Tuple{Any,Tuple{Int,Int,Vararg{Int,N}}} where {L,N<:L}
+    @test Tuple{Int,Tuple{Int,Int}} <: typeintersect(A, B)
+end
