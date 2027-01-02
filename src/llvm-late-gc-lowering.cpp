@@ -2,9 +2,11 @@
 
 #include "llvm-gc-interface-passes.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/bit.h"
 #include "llvm/IR/InlineAsm.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/Support/Casting.h"
+#include <array>
 
 #define DEBUG_TYPE "late_lower_gcroot"
 
@@ -2493,6 +2495,8 @@ void LateLowerGCFrame::PlaceGCFrameStore(State &S, unsigned R, unsigned MinColor
     new StoreInst(Val, slotAddress, InsertBefore->getIterator());
 }
 
+static constexpr unsigned MinMemSetResetSlots = 4;
+
 // Reset `Count` adjacent slots to NULL, starting at `Slot`.
 void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *GCFrame,
                                          Instruction *InsertBefore) {
@@ -2502,7 +2506,7 @@ void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *G
                                   {GCFrame, builder.getInt32(CurSlot)},
                                   "gc_slot_addr_" + StringRef(std::to_string(CurSlot)));
     };
-    if (Count >= 4) {
+    if (Count >= MinMemSetResetSlots) {
         unsigned PtrSize = InsertBefore->getDataLayout().getPointerSize();
         builder.CreateMemSet(slotAddress(Slot), builder.getInt8(0), Count * PtrSize, Align(PtrSize));
         return;
@@ -2511,16 +2515,158 @@ void LateLowerGCFrame::PlaceGCFrameReset(unsigned Slot, unsigned Count, Value *G
         builder.CreateStore(ConstantPointerNull::get(T_prjlvalue), slotAddress(Slot + i));
 }
 
+// Permute flexible colors [PreAssignedColors, PreAssignedColors + NumFlexColors)
+// so colors reset together at safepoints occupy adjacent GC frame slots and
+// coalesce into llvm.memset calls in PlaceGCFrameReset.
+//
+// Minimizing contiguous runs across dead sets is equivalent to minimizing
+// the Hamming distance between consecutive colors' dead-set membership vectors
+// (starting from the empty boundary vector 0).
+static bool OrderColorsForResets(const State &S, ArrayRef<const BBState *> SafepointBBS,
+                                 ArrayRef<LargeSparseBitVector> LiveIns,
+                                 ArrayRef<int> Colors, int PreAssignedColors,
+                                 unsigned NumFlexColors,
+                                 SmallVectorImpl<int> &RemappedColors) {
+    constexpr unsigned MaxSigWords = 4; // 256-bit signature per color
+    constexpr unsigned MaxSigBits = MaxSigWords * 64;
+    SmallVector<std::array<uint64_t, MaxSigWords>, 0> Masks(NumFlexColors, {});
+
+    unsigned NextBit = 0;
+    unsigned Stride = 1;
+    unsigned SinceSample = 0;
+    bool HasFragmented = false;
+    SmallVector<unsigned, 16> Dead;
+
+    for (size_t bi = 0; bi < SafepointBBS.size(); ++bi) {
+        const BBState &BBS = *SafepointBBS[bi];
+        const LargeSparseBitVector *LastLive = &LiveIns[bi];
+        for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
+            const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];
+            Dead.clear();
+            unsigned MinDead = NumFlexColors;
+            unsigned MaxDead = 0;
+            for (int Idx : *LastLive) {
+                int C = Colors[Idx];
+                if (C >= PreAssignedColors && !HasBitSet(NowLive, Idx)) {
+                    unsigned FC = static_cast<unsigned>(C - PreAssignedColors);
+                    Dead.push_back(FC);
+                    if (FC < MinDead)
+                        MinDead = FC;
+                    if (FC > MaxDead)
+                        MaxDead = FC;
+                }
+            }
+            LastLive = &NowLive;
+            if (Dead.size() < MinMemSetResetSlots || Dead.size() >= NumFlexColors)
+                continue;
+            if (MaxDead - MinDead + 1 != Dead.size())
+                HasFragmented = true;
+            if (SinceSample == 0) {
+                if (NextBit == MaxSigBits) {
+                    for (unsigned c = 0; c < NumFlexColors; ++c) {
+                        std::array<uint64_t, MaxSigWords> Thinned{};
+                        for (unsigned b = 0; b < MaxSigBits / 2; ++b) {
+                            unsigned Src = 2 * b;
+                            if ((Masks[c][Src / 64] >> (Src % 64)) & 1ULL)
+                                Thinned[b / 64] |= 1ULL << (b % 64);
+                        }
+                        Masks[c] = Thinned;
+                    }
+                    NextBit = MaxSigBits / 2;
+                    Stride *= 2;
+                }
+                unsigned Word = NextBit / 64;
+                uint64_t Bit = 1ULL << (NextBit % 64);
+                for (unsigned FC : Dead)
+                    Masks[FC][Word] |= Bit;
+                NextBit++;
+            }
+            if (++SinceSample == Stride)
+                SinceSample = 0;
+        }
+    }
+
+    if (!HasFragmented)
+        return false;
+
+    unsigned ActiveWords = (NextBit + 63) / 64;
+    SmallVector<unsigned, 0> Unvisited(NumFlexColors);
+    for (unsigned c = 0; c < NumFlexColors; ++c)
+        Unvisited[c] = c;
+
+    SmallVector<int, 0> Remap(NumFlexColors);
+    std::array<uint64_t, MaxSigWords> CurMask{};
+
+    for (unsigned NewPos = 0; NewPos < NumFlexColors; ++NewPos) {
+        size_t BestIdx = 0;
+        unsigned BestDist = MaxSigBits + 1;
+        for (size_t i = 0; i < Unvisited.size(); ++i) {
+            unsigned FC = Unvisited[i];
+            unsigned Dist = 0;
+            for (unsigned w = 0; w < ActiveWords; ++w)
+                Dist += llvm::popcount(CurMask[w] ^ Masks[FC][w]);
+            if (Dist < BestDist) {
+                BestDist = Dist;
+                BestIdx = i;
+                if (Dist == 0)
+                    break;
+            }
+        }
+        unsigned Chosen = Unvisited[BestIdx];
+        Unvisited[BestIdx] = Unvisited.back();
+        Unvisited.pop_back();
+        Remap[Chosen] = PreAssignedColors + static_cast<int>(NewPos);
+        CurMask = Masks[Chosen];
+    }
+
+    RemappedColors.assign(Colors.begin(), Colors.end());
+    for (int &C : RemappedColors) {
+        if (C >= PreAssignedColors)
+            C = Remap[C - PreAssignedColors];
+    }
+    return true;
+}
+
 void LateLowerGCFrame::PlaceGCFrameStores(State &S, unsigned MinColorRoot,
                                           ArrayRef<int> Colors, int PreAssignedColors, Value *GCFrame)
 {
+    int MaxColor = -1;
+    for (int C : Colors) {
+        if (C > MaxColor)
+            MaxColor = C;
+    }
+
+    SmallVector<const BBState *, 0> SafepointBBS;
+    SmallVector<LargeSparseBitVector, 0> LiveIns;
+    SmallVector<int, 0> RemappedColors;
+    if (MaxColor >= PreAssignedColors + static_cast<int>(MinMemSetResetSlots)) {
+        for (auto &BB : *S.F) {
+            const BBState &BBS = S.BBStates[&BB];
+            if (!BBS.HasSafepoint)
+                continue;
+            SafepointBBS.push_back(&BBS);
+            LiveIns.emplace_back();
+            AddInPredecessorLiveOuts(&BB, LiveIns.back(), S);
+        }
+        unsigned NumFlexColors = static_cast<unsigned>(MaxColor - PreAssignedColors + 1);
+        if (OrderColorsForResets(S, SafepointBBS, LiveIns, Colors, PreAssignedColors,
+                                 NumFlexColors, RemappedColors))
+            Colors = RemappedColors;
+    }
+
+    size_t bi = 0;
     for (auto &BB : *S.F) {
         const BBState &BBS = S.BBStates[&BB];
         if (!BBS.HasSafepoint)
             continue;
-        LargeSparseBitVector LiveIn;
-        AddInPredecessorLiveOuts(&BB, LiveIn, S);
-        const LargeSparseBitVector *LastLive = &LiveIn;
+        LargeSparseBitVector LocalLiveIn;
+        const LargeSparseBitVector *LastLive;
+        if (!LiveIns.empty()) {
+            LastLive = &LiveIns[bi++];
+        } else {
+            AddInPredecessorLiveOuts(&BB, LocalLiveIn, S);
+            LastLive = &LocalLiveIn;
+        }
         for (int Safepoint = BBS.FirstSafepoint; Safepoint >= BBS.LastSafepoint; --Safepoint) {
             const LargeSparseBitVector &NowLive = S.LiveSets[Safepoint];
             // reset slots which are no longer alive, as runs of adjacent slots
