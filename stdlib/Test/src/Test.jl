@@ -32,7 +32,7 @@ export LogRecord, TestLogger
 using Random
 using Random: AbstractRNG, default_rng
 using InteractiveUtils: gen_call_with_extracted_types
-using Base: mapany, quoted, remove_linenums!, typesplit
+using Base: mapany, quoted, replace_linenums!, typesplit
 using Serialization: Serialization
 using Base.ScopedValues: @with, LazyScopedValue, ScopedValue
 
@@ -2646,12 +2646,12 @@ ERROR: return type Int64 does not match inferred return type Union{Missing, Floa
 ```
 """
 macro inferred(ex)
-    _inferred(ex, __module__)
+    _inferred(ex, __module__, __source__)
 end
 macro inferred(allow, ex)
-    _inferred(ex, __module__, allow)
+    _inferred(ex, __module__, __source__, allow)
 end
-function _inferred(ex, mod, allow = :(Union{}))
+function _inferred(ex, mod, source, allow = :(Union{}))
     assignments = Any[]
     if Meta.isexpr(ex, :ref)
         ex, assignments = Base.extract_ref_begin_end(mod, ex)
@@ -2696,7 +2696,7 @@ function _inferred(ex, mod, allow = :(Union{}))
             end
         end
     end
-    return remove_linenums!(result)
+    return replace_linenums!(result, source)
 end
 
 function is_in_mods(m::Module, recursive::Bool, mods)

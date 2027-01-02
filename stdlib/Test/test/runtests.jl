@@ -1298,6 +1298,46 @@ uninferable_kwtest(x; y=1) = 2x+y
 @test (@inferred uninferable_kwtest(1)) == 3
 @test (@inferred uninferable_kwtest(1; y=2)) == 4
 
+# Issue #31334
+@testset "@inferred and @test_logs keep the line numbers in the caller's code" begin
+    keep(ex; kwargs...) = ex
+    linenumbers(ex) = [x.line for x in ex.args if x isa LineNumberNode]
+    line = @__LINE__
+    quoted = [
+        @inferred(keep(quote
+            a # line + 3
+        end)),
+        @inferred(keep(quote
+            a # line + 6
+        end; k=1)),
+        @inferred(Expr, keep(quote
+            a # line + 9
+        end)),
+        @test_logs(keep(quote
+            a # line + 12
+        end)),
+    ]
+    @test map(linenumbers, quoted) == [[line + 3], [line + 6], [line + 9], [line + 12]]
+
+    # Code that runs in the macro has the right location too
+    here() = [fr.line for fr in stacktrace() if fr.file === Symbol(@__FILE__)]
+    line = @__LINE__
+    running = [
+        @inferred(identity(begin
+            x = here() # line + 3
+            x
+        end)),
+        @test_logs(begin
+            x = here() # line + 7
+            x
+        end),
+        @test_logs(here()), # line + 10
+    ]
+    @test line + 3 in running[1]
+    @test line + 7 in running[2]
+    @test line + 10 in running[3]
+end
+
 @test_throws ErrorException @testset "$(error())" for i in 1:10
 end
 @test_throws ErrorException @testset "$(error())" begin
