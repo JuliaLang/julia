@@ -112,3 +112,53 @@ generic_map_tests(asyncmap, asyncmap!)
 run_map_equivalence_tests(asyncmap)
 using Base.Unicode: uppercase
 @test asyncmap(uppercase, "Hello World!") == map(uppercase, "Hello World!")
+
+# worker failure drains remaining workers before throwing
+let r = zeros(Int, 2), started = Base.Event(), gate = Base.Event()
+    @test_throws CapturedException asyncmap!(r, 1:2; ntasks=2) do i
+        if i == 1
+            wait(started)
+            @async (yield(); yield(); notify(gate))
+            error("boom")
+        end
+        notify(started); wait(gate); i
+    end
+    @test r == [0, 2]
+end
+
+# producer failure (throwing iterator) closes channel and drains live workers
+let done = Ref(false), started = Base.Event(), gate = Base.Event()
+    unblock = @async (wait(started); yield(); yield(); notify(gate))
+    @test_throws ErrorException("iter") asyncmap((i == 2 ? error("iter") : i for i in 1:3); ntasks=2) do i
+        notify(started); wait(gate); done[] = true; i
+    end
+    wait(unblock)
+    @test done[]
+end
+
+# issue #42332: non-Int integer `ntasks`
+@test asyncmap(identity, 1:5; ntasks=Int32(2)) == [1, 2, 3, 4, 5]
+@test asyncmap(identity, 1:5; ntasks=() -> Int32(2)) == [1, 2, 3, 4, 5]
+
+# type inference for asyncmap and asyncmap!
+let
+    @test @inferred(asyncmap(uppercase, ["a", "b"]; ntasks=2)) == ["A", "B"]
+    @test @inferred(asyncmap(uppercase, String[]; ntasks=2)) == String[]
+    m = @inferred asyncmap(+, [1 2; 3 4], [5 6; 7 8]; ntasks=2)
+    @test m == [6 8; 10 12] && size(m) == (2, 2)
+    @test @inferred(asyncmap(uppercase, "héllo 🌍"; ntasks=2)) == uppercase("héllo 🌍")
+    @test @inferred(asyncmap(x -> x * 10, Iterators.filter(isodd, 1:6); ntasks=2)) == [10, 30, 50]
+    @test @inferred(asyncmap(b -> asyncmap(x -> x + 1, b; ntasks=2), [[1, 2], [3, 4]]; ntasks=2)) == [[2, 3], [4, 5]]
+    @test @inferred(asyncmap!(uppercase, Vector{String}(undef, 2), ["a", "b"]; ntasks=2)) == ["A", "B"]
+    @test @inferred(asyncmap!(x -> isempty(x) ? nothing : x,
+                              Vector{Union{Nothing,String}}(undef, 2), ["", "a"]; ntasks=2)) == [nothing, "a"]
+    f_union(x) = x > 0 ? "a" : nothing
+    @test Core.Compiler.return_type(asyncmap, Tuple{typeof(f_union), Vector{Int}}) ==
+        Union{Vector{Nothing}, Vector{Union{Nothing, String}}, Vector{String}}
+    # `Union{}` eltype parity with `map`
+    @test asyncmap(x -> error("x"), Int[]; ntasks=2) isa Vector{Union{}}
+    @test asyncmap(identity, Union{}[]; ntasks=2) isa Vector{Union{}}
+    @test_throws CapturedException asyncmap(x -> error("x"), [1, 2]; ntasks=2)
+    # heterogeneous iterator state types across iterations
+    @test asyncmap(x -> x + 1, Iterators.flatten((1:2, [3.0, 4.0])); ntasks=2) == [2.0, 3.0, 4.0, 5.0]
+end
