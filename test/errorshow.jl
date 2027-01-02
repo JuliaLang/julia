@@ -2094,6 +2094,20 @@ let e = @test_throws MethodError convert(TypeCompareError{Float64,1}, TypeCompar
     @test  occursin("TypeCompareError{Float64,1}", str)
     @test !occursin("TypeCompareError{Float64{},2}", str) # No {...} for types without params
 end
+# The two types are on lines of their own only if they are similar enough to compare
+let convert_error(T, x) = sprint(showerror, @test_throws(MethodError, convert(T, x)).value),
+    one_line = r"^MethodError: Cannot `convert` an object of type \S.* to an object of type \S",
+    own_lines = r"^MethodError: Cannot `convert` an object of type \n  \S.* to an object of type \n  \S"
+    @test occursin(one_line, convert_error(Int, "a"))
+    @test occursin(one_line, convert_error(Int, Int))
+    @test occursin(one_line, convert_error(Int, Vector))
+    @test occursin(one_line, convert_error(Int, Union{Int,String}))
+    @test occursin(one_line, convert_error(Vector{Int}, Vector{Int}))
+    @test occursin(one_line, convert_error(Type{Int}, 1))
+    @test occursin(own_lines, convert_error(Type{Int}, Float64))
+    @test occursin(own_lines, convert_error(TypeCompareError{Float64,1}, TypeCompareError{Float64,2}()))
+    @test occursin(own_lines, convert_error(Union{Int,String}, 1.0im))
+end
 
 # Types that differ only in the type of an integer parameter must not look the same (#57189)
 f57189(::Array{Int8,Int16(2)}, ::Val{(Int16(7),)}) = 1
