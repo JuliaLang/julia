@@ -35,20 +35,26 @@ end
     @test (try take!(ch) catch e; e; end) isa StackOverflowError
 end
 
-# For some of these `n`, a handler of `recurse` is so close to the end of the stack that popping it
-# overflows the stack again. The Windows code has no fix for this.
+# A handler of `recurse` that is close to the end of the stack must not overflow the stack again when it
+# saves the backtrace, here with a collection due, or when it is popped, which happens for some of the
+# `n` in `shifted`. The Windows code has no fix for this.
 if !Sys.iswindows()
     code = """
-        overflow() = overflow()
-        recurse() = try
-            Base.inferencebarrier(recurse)()
+        recurse(alloc) = try
+            Base.inferencebarrier(recurse)(alloc)
         catch
+            alloc && Ref(1)
         end
-        shifted(n) = n == 0 ? recurse() : (shifted(n - 1); nothing)
-        # The first caught overflow allocates `ct->excstack`. Do that far from the end of the stack:
-        # if the GC uses `malloc` (not mimalloc), another overflow inside of it leaves its lock held.
-        try overflow() catch end
+        shifted(n) = n == 0 ? recurse(false) : (shifted(n - 1); nothing)
         foreach(shifted, 0:47)
+        function collecting()
+            finalizer(_ -> recurse(false), Ref(0)) # overflows the stack, so it must not run on the signal stack
+            GC.enable(false)
+            zeros(10^7)
+            GC.enable(true) # the next allocation collects
+            recurse(true)
+        end
+        collecting()
         """
     @test success(pipeline(`$(Base.julia_cmd()) -e $code`; stderr=devnull))
 end

@@ -47,6 +47,7 @@
 // 8M signal stack, same as default stack size (though we barely use this)
 static const size_t sig_stack_size = 8 * 1024 * 1024;
 
+#include "julia_gcext.h"
 #include "julia_assert.h"
 
 // helper function for returning the unw_context_t inside a ucontext_t
@@ -68,6 +69,14 @@ static bt_context_t *jl_to_bt_context(void *sigctx) JL_NOTSAFEPOINT
 static int thread0_exit_count = 0;
 static void jl_exit_thread0(int signo, jl_bt_element_t *bt_data, size_t bt_size);
 static void jl_longjmp_in_ctx(int sig, void *_ctx, jl_jmp_buf jmpbuf, int val);
+
+static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
+{
+    // One guard page for signal_stack.
+    return ptls->signal_stack == NULL ||
+           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
+            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
+}
 
 #if !defined(_OS_DARWIN_)
 extern void jl_fake_signal_return(void);
@@ -115,14 +124,6 @@ static inline uintptr_t jl_get_rsp_from_ctx(const void *_ctx)
     // TODO Add support for PowerPC(64)?
     return 0;
 #endif
-}
-
-static int is_addr_on_sigstack(jl_ptls_t ptls, void *ptr) JL_NOTSAFEPOINT
-{
-    // One guard page for signal_stack.
-    return ptls->signal_stack == NULL ||
-           ((char*)ptr >= (char*)ptls->signal_stack - jl_page_size &&
-            (char*)ptr <= (char*)ptls->signal_stack + (ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size));
 }
 
 // Modify signal context `_ctx` so that `fptr` will execute when the signal returns, on the stack below `rsp`
@@ -246,6 +247,43 @@ JL_NO_ASAN static void jl_call_in_ctx(jl_ptls_t ptls, void (*fptr)(void) JL_CANS
 }
 #endif
 
+// Throw the pending exception to `ct->eh`. The handler starts with `jl_eh_restore_state`, which copies
+// the backtrace to `ct->excstack`. After a stack overflow, it can have too little stack left to allocate
+// memory for that, so allocate it here, on the signal stack.
+static void JL_NORETURN jl_throw_in_ctx_cb(void) JL_CANSAFEPOINT_ENTER_LEAVE
+{
+    jl_task_t *ct = jl_get_current_task();
+    jl_ptls_t ptls = ct->ptls;
+    // A finalizer that overflows the signal stack would end the process, so don't run any here. Until
+    // this is reset, `jl_abandon_try_commit` also refuses to abandon the task.
+    ptls->finalizers_inhibited++;
+    jl_handler_t *eh = ct->eh;
+    ct->gcstack = eh->gcstack;
+    int8_t old_state = jl_gc_unsafe_enter(ptls);
+    // GC extensions that scan stacks expect the GC to run on the stack of the current task. If there can
+    // be one, disable the GC here. A collection that is due then starts in the handler.
+    int gc_disabled = jl_gc_conservative_gc_support_enabled() && jl_gc_enable(0);
+    // `JL_CATCH` would take the pending exception
+    jl_value_t *e = ptls->sig_exception;
+    ptls->sig_exception = NULL;
+    JL_TRY {
+        jl_reserve_excstack(ct, &ct->excstack, ptls->bt_size);
+        // Run a collection that is due here instead of in the handler. It can have been due before, or be
+        // due because of the allocation above.
+        jl_gc_alloc(ptls, sizeof(void*), jl_nothing_type);
+    }
+    JL_CATCH {
+        // Out of memory. `ptls->bt_size` is 0 now, so the pending exception has no backtrace.
+    }
+    if (gc_disabled)
+        jl_gc_enable(1);
+    ptls->sig_exception = e;
+    jl_gc_unsafe_leave(ptls, old_state);
+    ptls->finalizers_inhibited--;
+    jl_longjmp(eh->eh_ctx, 1);
+    jl_unreachable();
+}
+
 // Make `e` the pending exception of the thread `ptls`, and return the handler of its task `ct` to
 // throw it to. This pops the current handler if it can't be used.
 static jl_handler_t *jl_set_sig_exception(jl_ptls_t ptls, jl_task_t *ct, jl_value_t *e) JL_NOTSAFEPOINT
@@ -281,6 +319,17 @@ static void jl_throw_in_ctx(jl_task_t *ct, jl_value_t *e, int sig, void *sigctx)
     jl_handler_t *eh = jl_set_sig_exception(ptls, ct, e);
     if (eh != NULL) {
         asan_unpoison_task_stack(ct, &eh->eh_ctx);
+#if !defined(_OS_DARWIN_)
+        if (!is_addr_on_sigstack(ptls, (void*)jl_get_rsp_from_ctx(sigctx))) {
+            size_t ssize = ptls->signal_stack_size ? ptls->signal_stack_size : sig_stack_size;
+            jl_call_in_ctx(ptls, jl_throw_in_ctx_cb, sig, sigctx, (uintptr_t)ptls->signal_stack + ssize);
+            // Don't unwind into the interrupted code from there. If there is no memory for its backtrace,
+            // the `OutOfMemoryError` would get one that is about as long, so throwing it would fail for the
+            // same reason, again and again.
+            ptls->signal_ctx_pc = 0;
+            return;
+        }
+#endif
         jl_longjmp_in_ctx(sig, sigctx, eh->eh_ctx, 1);
     }
     else {
