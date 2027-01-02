@@ -343,6 +343,7 @@ function astname(x::Expr, ismacro::Bool)
 end
 astname(q::QuoteNode, ismacro::Bool) = astname(q.value, ismacro)
 astname(s::Symbol, ismacro::Bool)    = ismacro ? macroname(s) : s
+astname(r::GlobalRef, ismacro::Bool) = ismacro ? macroname(r) : r
 astname(@nospecialize(other), ismacro::Bool) = other
 
 # For documenting `(x::T)(args...)`, possibly with a return type and `where` clauses: the name for
@@ -411,7 +412,8 @@ function unqualified(@nospecialize x)
 end
 
 macroname(s::Symbol) = Symbol('@', s)
-macroname(x::Expr)   = Expr(x.head, x.args[1], macroname(x.args[end].value))
+macroname(r::GlobalRef) = GlobalRef(r.mod, macroname(r.name))
+macroname(x::Expr)   = Expr(x.head, x.args[1], QuoteNode(macroname(x.args[end].value)))
 
 isfield(@nospecialize x) = isexpr(x, :.) &&
     (isa(x.args[2], QuoteNode) || isexpr(x.args[2], :quote))

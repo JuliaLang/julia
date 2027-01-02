@@ -1891,6 +1891,30 @@ This docmacroception has a docstring
 
 @test Docs.hasdoc(@__MODULE__, :var"@docmacrofoo")
 
+# Docstrings on macro definitions with a qualified name, written with dots or as the
+# `GlobalRef` that hygienic macro expansion makes of the name
+module QualifiedMacroDoc
+    module A
+        macro m end
+        module B
+            macro n end
+        end
+    end
+    "doc for A.@m"
+    macro A.m(x) end
+    "doc for A.B.@n"
+    macro A.B.n(x) end
+
+    macro define_g()
+        :(Base.@__doc__ macro g(x) end)
+    end
+    "doc for @g"
+    @define_g
+end
+@test docstrings_equal(@doc(QualifiedMacroDoc.A.@m(x)), doc"doc for A.@m")
+@test docstrings_equal(@doc(QualifiedMacroDoc.A.B.@n(x)), doc"doc for A.B.@n")
+@test docstrings_equal(@doc(QualifiedMacroDoc.@g(x)), doc"doc for @g")
+
 # Test that @doc returns the value of the documented expression
 module DocReturnValue
     using Test
