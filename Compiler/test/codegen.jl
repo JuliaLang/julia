@@ -1266,6 +1266,11 @@ f_isa_type(@nospecialize(x)) = isa(x, Type)
 f_isa_anytype(@nospecialize(x)) = isa(x, Core.AnyType)
 @test !occursin("jl_subtype", get_llvm(f_isa_anytype, Tuple{Any}, true, false, false))
 
+# the intersection with `Tuple{DataType,Int}` is this type itself, although it isn't a subtype
+const PairOfType = Tuple{Type{T},T} where T
+f_typeassert_pair(x) = x::PairOfType
+@test_throws TypeError f_typeassert_pair((String, 1))
+
 # Issue #47247
 f47247(a::Ref{Int}, b::Nothing) = setfield!(a, :x, b)
 @test_throws TypeError f47247(Ref(5), nothing)

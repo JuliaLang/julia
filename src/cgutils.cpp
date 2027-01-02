@@ -2273,8 +2273,13 @@ static std::pair<Value*, bool> emit_isa(jl_codectx_t &ctx, const jl_cgval_t &x, 
         known_isa = true;
     } else {
         intersected_type = jl_type_intersection(x.typ, type);
+        jl_temporary_root(ctx, intersected_type);
         if (intersected_type == (jl_value_t*)jl_bottom_type)
             known_isa = false;
+        else if (!jl_subtype(intersected_type, type))
+            // The intersection can be too large. Some of the tests below check for
+            // `intersected_type` instead of `type`, so it has to be a subtype of `type`.
+            intersected_type = type;
     }
     if (is_typeofbottom_typealias(intersected_type))
         intersected_type = (jl_value_t*)jl_typeofbottom_type; // swap abstract Type{Union{}} for concrete typeof(Union{})
