@@ -1569,6 +1569,11 @@ end
         f(), f(2), try; f(9,9); catch e; "fail"; end
     end
     """) === (1, 2, "fail")
+    # also if a vararg follows, but not if that has a default
+    @test JuliaLowering.include_string(
+        test_mod, "((x=(1,2)..., xs...) -> (x, xs))()") === (1, (2,))
+    @test_throws "splat only allowed on final" JuliaLowering.include_string(
+        test_mod, "(x=(1,2)..., xs...=3) -> x")
 end
 
 @testset "first-arg destructuring" begin
