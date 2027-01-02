@@ -252,6 +252,21 @@ function validate_tokens(stream::ParseStream)
     sort!(stream.diagnostics, by=first_byte)
 end
 
+# Whether the next three tokens form `...`. The lexer emits every dot as a token
+# of its own, so whitespace is what tells `...` from the `..` and `.+` in `.. .+`.
+# With `allow_space`, `. ..` and `.. .` also count, which are errors, unless the
+# last dot belongs to an operator after it.
+function peek_ellipsis(ps; allow_space::Bool=false)
+    peek(ps) == K"." || return false
+    t2 = peek_token(ps, 2)
+    t3 = peek_token(ps, 3)
+    (kind(t2) == K"." && kind(t3) == K".") || return false
+    (preceding_whitespace(t2) || preceding_whitespace(t3)) || return true
+    allow_space || return false
+    t4 = peek_token(ps, 4)
+    return preceding_whitespace(t4) || !is_operator(t4)
+end
+
 function peek_dotted_op_token(ps)
     # Peek the next token, but if it is a dot, peek the next one as well
     t = peek_token(ps)
@@ -262,7 +277,7 @@ function peek_dotted_op_token(ps)
             isdotted = false
         elseif !is_operator(t2)
             isdotted = false
-        elseif kind(t2) == K"." && peek(ps, 3) == K"."
+        elseif peek_ellipsis(ps)
             # Treat `..` as dotted K".", unless there's another dot after
             isdotted = false
         else

@@ -958,7 +958,8 @@ function parse_range(ps::ParseState)
     # here; such forms are rejected in `parse_assignment_with_initial_ex`.
     (initial_dot, _, initial_tok) = peek_dotted_op_token(ps)
     initial_kind = kind(initial_tok)
-    if initial_kind != K":" && (is_prec_colon(initial_tok) || (initial_dot && initial_kind == K"."))
+    if initial_kind != K":" && (is_prec_colon(initial_tok) || (initial_dot && initial_kind == K"." &&
+                                                              !peek_ellipsis(ps, allow_space=true)))
         # a..b     ==>   (call-i a (DotsIdentifier-2) b)
         # a … b    ==>   (call-i a … b)
         # a .… b    ==>  (dotcall-i a … b)
@@ -1033,7 +1034,7 @@ function parse_range(ps::ParseState)
     # x:y...   ==>  (... (call-i x : y))
     # x..y...  ==>  (... (call-i x .. y))   # flisp parser fails here
     # x. ..    ==>  (... x (error-t))
-    if peek(ps) == K"." && peek(ps, 2) == K"." && peek(ps, 3) == K"."
+    if peek_ellipsis(ps, allow_space=true)
         bump(ps, TRIVIA_FLAG)
         bump_disallowed_space(ps)
         bump(ps, TRIVIA_FLAG) # second dot
@@ -1285,12 +1286,14 @@ function parse_unary(ps::ParseState)
     bump_trivia(ps)
     (op_dotted, op_isassign, op_t) = peek_dotted_op_token(ps)
     op_k = kind(op_t)
+    # `..` is peeked as a dotted K".", but it's neither syntactic nor broadcast
+    is_dotdot = op_dotted && op_k == K"."
     if (
             !is_operator(op_k)           ||
             is_word_operator(op_k)       ||
             (op_k in KSet": ' .'")       ||
             (is_syntactic_unary_op(op_k) && !op_dotted) ||
-            is_syntactic_operator(op_k)
+            (is_syntactic_operator(op_k) && !is_dotdot)
         )
         # `op_t` is not an initial operator
         # :T      ==>  (quote-: T)
@@ -1449,6 +1452,7 @@ function parse_unary(ps::ParseState)
             # /x     ==>  (call-pre (error /) x)
             # +₁ x   ==>  (call-pre (error +₁) x)
             # .<: x  ==>  (dotcall-pre (error (. <:)) x)
+            # ..x    ==>  (call-pre (error (DotsIdentifier-2)) x)
             bump_dotted(ps, op_dotted, op_t, emit_dot_node=true, remap_kind=K"Identifier")
             op_pos = emit(ps, mark, K"error", error="not a unary operator")
         end
@@ -1457,7 +1461,7 @@ function parse_unary(ps::ParseState)
             reset_node!(ps, op_pos, flags=TRIVIA_FLAG)
             emit(ps, mark, op_k, PREFIX_OP_FLAG)
         else
-            emit(ps, mark, op_dotted ? K"dotcall" : K"call", PREFIX_OP_FLAG)
+            emit(ps, mark, op_dotted && !is_dotdot ? K"dotcall" : K"call", PREFIX_OP_FLAG)
         end
     end
 end
@@ -3318,15 +3322,17 @@ function parse_paren(ps::ParseState, check_identifiers=true, has_unary_prefix=fa
     mark = position(ps)
     @check peek(ps) == K"("
     bump(ps, TRIVIA_FLAG) # K"("
-    (_isdot, isassign, tok) = peek_dotted_op_token(ps)
+    (isdot, isassign, tok) = peek_dotted_op_token(ps)
     k = kind(tok)
     if k == K")"
         # ()  ==>  (tuple-p)
         bump(ps, TRIVIA_FLAG)
         emit(ps, mark, K"tuple", PARENS_FLAG)
-    elseif is_syntactic_operator(k) || isassign
+    elseif (is_syntactic_operator(k) && !(isdot && k == K".")) || isassign
         # allow :(=) etc in unchecked contexts, eg quotes
         # :(=)  ==>  (quote-: (parens =))
+        # `..` is peeked as a dotted K"." but isn't syntactic, so it goes below
+        # (.., x)  ==>  (tuple-p (DotsIdentifier-2) x)
         parse_atom(ps, check_identifiers)
         bump_closing_token(ps, K")")
         emit(ps, mark, K"parens")
@@ -3742,7 +3748,7 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             # .   ==> (error .)
             emit(ps, mark, K"error", error="invalid identifier")
         end
-    elseif kind(leading_tok) == K"." && peek(ps, 2) == K"." && peek(ps, 3) == K"."
+    elseif leading_kind == K"." && peek_ellipsis(ps)
         # ...
         bump(ps, TRIVIA_FLAG)
         bump(ps, TRIVIA_FLAG)
