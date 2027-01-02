@@ -192,9 +192,32 @@ static int NOINLINE compare_fields(const jl_value_t *a, const jl_value_t *b, jl_
     return 1;
 }
 
-static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+// `env` pairs the variables of the `UnionAll`s that `a` and `b` were found in, innermost first.
+// Both must be bound by the same pair, or be free and identical.
+static int egal_typevars(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env) JL_NOTSAFEPOINT
 {
-    if (a == b && (env == NULL || !jl_has_free_typevars((jl_value_t*)a)))
+    for (; env != NULL; env = env->prev) {
+        int bound_a = (jl_value_t*)env->var == a;
+        int bound_b = env->val == b;
+        if (bound_a || bound_b)
+            return bound_a && bound_b;
+    }
+    return a == b;
+}
+
+static int NOINLINE egal_types_(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT;
+
+STATIC_INLINE int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+{
+    // a variable that is free in a shared part may be bound at different places in the two types
+    if (a == b && (env == NULL || jl_is_known_closed((jl_value_t*)a)))
+        return 1;
+    return egal_types_(a, b, env, tvar_names);
+}
+
+static int NOINLINE egal_types_(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *env, int tvar_names) JL_NOTSAFEPOINT
+{
+    if (a == b && !jl_has_free_typevars((jl_value_t*)a))
         return 1;
     uintptr_t dtag = jl_typetagof(a);
     if (dtag != jl_typetagof(b))
@@ -213,15 +236,8 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
         }
         return 1;
     }
-    if (dtag == jl_tvar_tag << 4) {
-        jl_typeenv_t *pe = env;
-        while (pe != NULL) {
-            if (pe->var == (jl_tvar_t*)a || pe->val == b)
-                return pe->var == (jl_tvar_t*)a && pe->val == b;
-            pe = pe->prev;
-        }
-        return a == b;
-    }
+    if (dtag == jl_tvar_tag << 4)
+        return egal_typevars(a, b, env);
     if (dtag == jl_unionall_tag << 4) {
         jl_unionall_t *ua = (jl_unionall_t*)a;
         jl_unionall_t *ub = (jl_unionall_t*)b;
@@ -229,6 +245,7 @@ static int egal_types(const jl_value_t *a, const jl_value_t *b, jl_typeenv_t *en
             return 0;
         if (!(egal_types(ua->var->lb, ub->var->lb, env, tvar_names) && egal_types(ua->var->ub, ub->var->ub, env, tvar_names)))
             return 0;
+        // while both types bind the same variables, `env` is not needed: compare them by identity
         if (env == NULL && ua->var == ub->var)
             return egal_types(ua->body, ub->body, NULL, tvar_names);
         jl_typeenv_t e = { ua->var, (jl_value_t*)ub->var, env };

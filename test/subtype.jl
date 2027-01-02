@@ -2412,6 +2412,22 @@ let T = TypeVar(:T, Real),
     @test !(UnionAll(T, UnionAll(V, UnionAll(T, S))) <: UnionAll(T, UnionAll(V, S)))
 end
 
+# types that share `TypeVar`s, but bind them at different places
+let S = TypeVar(:S), T = TypeVar(:T)
+    A = UnionAll(S, UnionAll(T, Pair{S, T}))
+    B = UnionAll(T, UnionAll(S, Pair{S, T}))
+    @test A == B
+    @test first.(collect(intersection_env(A, B)[2])) == [T, S]
+    @test first.(collect(intersection_env(B, A)[2])) == [S, T]
+    # the inner `T` shadows the outer one
+    C = UnionAll(S, Tuple{S, UnionAll(T, Pair{S, Val{T}})})
+    D = UnionAll(T, Tuple{T, UnionAll(T, Pair{T, Val{T}})})
+    @test !(C <: D)
+    @test !(D <: C)
+    @test C != D
+    @test D != C
+end
+
 # issue #41096
 let C = Val{Val{B}} where {B}
     @testintersect(Val{<:Union{Missing, Val{false}, Val{true}}}, C, Val{<:Union{Val{true}, Val{false}}})
