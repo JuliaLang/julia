@@ -923,7 +923,8 @@ Tests that the expression `expr` throws `exception`.
 The exception may specify either a type,
 a string, regular expression, or list of strings occurring in the displayed error message,
 a matching function,
-or a value (which will be tested for equality by comparing fields).
+or a value (which will be tested for equality by comparing fields; if it is not an
+`Exception`, a thrown value that is `isequal` to it matches as well).
 
 In the two-argument form, `@test_throws exception expr`, the `exception` can be a type or a pattern.
 
@@ -1074,6 +1075,13 @@ function isequalexception(a::UndefVarError, b::UndefVarError)
     return isequal(a.var, b.var) && isequal(a.scope, b.scope)
 end
 
+# Compare thrown values that are not exceptions. Equal ones, such as two `BigInt`s, can differ in their fields.
+function isequalvalue(@nospecialize(a), @nospecialize(b))
+    # The fields of a collection are its storage, which can even have undefined elements
+    isa(b, Union{AbstractArray, AbstractDict, AbstractSet}) && return isequal(a, b)
+    return isequalexception(a, b) || isequal(a, b)
+end
+
 # Helper to format extype for display (handles 3-arg form)
 function format_extype_display(extype, pattern)
     if pattern !== nothing
@@ -1158,7 +1166,7 @@ function check_exception_match(result::ExecutionResult, @nospecialize(orig_expr)
             # As for the message of an exception, the expected string may be a part of the thrown one
             success = contains_warn(exc, extype_for_match)
         elseif isa(exc, typeof(extype_for_match))
-            success = isequalexception(exc, extype_for_match)
+            success = isa(exc, Exception) ? isequalexception(exc, extype_for_match) : isequalvalue(exc, extype_for_match)
         else
             success = false
         end
