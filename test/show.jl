@@ -1131,6 +1131,32 @@ end
     end
 end
 
+@testset "method show: url for the parts of Julia outside of base/" begin
+    commit = Base.GIT_VERSION_INFO.commit
+    julia = "https://github.com/JuliaLang/julia/tree/" * (isempty(commit) ? "v$VERSION" : commit)
+    for (m, path) in (which(Symbol, (Symbol,)) => "base/boot.jl",
+                      first(methods(Base.Compiler.typeinf_ext)) => "Compiler/src/typeinfer.jl",
+                      first(methods(Base.Compiler.construct_ssa!)) => "Compiler/src/ssair/slot2ssa.jl",
+                      first(methods(Base.JuliaSyntax.parsestmt)) => "JuliaSyntax/src/julia/parser_api.jl",
+                      first(methods(Base.JuliaLowering.lower)) => "JuliaLowering/src/eval.jl",
+                      which(detect_ambiguities, (Module,)) => "stdlib/Test/src/Test.jl")
+        @test Base.url(m) == "$julia/$path#L$(m.line)"
+        @test occursin("<a href=\"$julia/$path#L$(m.line)\"", repr("text/html", m))
+    end
+    # standard libraries with a repository of their own
+    m = which(det, (Matrix{Float64},))
+    prefix = r"^https://github\.com/JuliaLang/LinearAlgebra\.jl/tree/[0-9a-f]{40}/src/"
+    @test occursin(prefix, Base.url(m))
+    @test endswith(Base.url(m), "/$(basename(string(m.file)))#L$(m.line)")
+    for (name, repo, commit) in Base.EXTERNAL_STDLIBS
+        @test isdir(joinpath(Sys.STDLIB, name))
+        @test occursin(r"^https://[^ ]+(?<!\.git)$", repo)
+        @test occursin(r"^[0-9a-f]{40}$", commit)
+    end
+    # code from elsewhere that is evaluated into these modules is not in base/
+    @test allequal(Base.url(only(methods(f))) for f in (() -> 0, @eval(Base, () -> 0), @eval(Core, () -> 0)))
+end
+
 import LibGit2
 @testset "method show: url for a file in a git repository" begin
     mktempdir() do dir
