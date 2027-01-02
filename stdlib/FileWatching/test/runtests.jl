@@ -237,17 +237,21 @@ function test_timeout(tval)
     @test tval <= t_elapsed
 end
 
-function test_touch(slval)
-    tval = slval*1.1
-    channel = Channel(1)
-    t = @async test_file_poll(channel, tval/3, tval)
-    sleep(tval/3)  # one poll period
-    f = open(file, "a")
-    write(f, "Hello World\n")
-    close(f)
-    tr = take!(channel)
-    @test ispath(tr[1]::StatStruct) && ispath(tr[2]::StatStruct)
-    fetch(t)
+function test_touch(interval)
+    # the timeout only prevents a hang if this fails
+    watcher = @async poll_file(file, interval, 300)
+    sleep(3 * interval) # normally enough for some polls that find no change
+    # `poll_file` does not notice a change from before its first `stat`. We can't tell when that
+    # is done, so repeat the change in case it was too early.
+    while !istaskdone(watcher)
+        open(file, "a") do f
+            write(f, "Hello World\n")
+        end
+        timedwait(() -> istaskdone(watcher), 10 * interval)
+    end
+    prev, curr = fetch(watcher)
+    @test ispath(prev::StatStruct) && ispath(curr::StatStruct)
+    @test filesize(prev) < filesize(curr)
 end
 
 function test_watch_file_timeout(tval)
@@ -255,9 +259,10 @@ function test_watch_file_timeout(tval)
     @test fetch(watch) == FileWatching.FileEvent(false, false, true)
 end
 
-function test_watch_file_change(tval)
-    watch = @async watch_file(file, tval)
-    sleep(tval/3)
+function test_watch_file_change()
+    # the timeout only prevents a hang if this fails
+    watch = @async watch_file(file, 300)
+    yield() # it has started to watch when it first waits
     open(file, "a") do f
         write(f, "small change\n")
     end
@@ -380,7 +385,7 @@ end
 test_init_afile()
 test_timeout(0.1)
 test_timeout(1)
-test_touch(6)
+test_touch(0.2)
 test_monitor_wait(0.2)
 test_monitor_wait(0.2)
 test_dirmonitor_wait(0.2)
@@ -388,7 +393,7 @@ test_dirmonitor_wait(0.2)
 test_monitor_wait_poll()
 test_monitor_wait_poll()
 test_watch_file_timeout(0.2)
-test_watch_file_change(6)
+test_watch_file_change()
 
 if !Sys.isapple()
     test_dirmonitor_wait2(0.2)
