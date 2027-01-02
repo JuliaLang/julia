@@ -9549,6 +9549,28 @@ end
 @test length(Base.specializations(which(e64919, (UnionAll,)))) <= 2
 @test_throws MethodError e64919(Rational)
 
+# if too many other methods overlap for its compilation signature to be cached, a method
+# does not get a MethodInstance for each new argument type
+manyoverlaps(@nospecialize(x)) = 1
+manyoverlaps_va(x, @nospecialize(ys...)) = 1
+manyoverlaps_sparam(x::T, @nospecialize(y)) where {T} = T
+for i in 1:40
+    @eval manyoverlaps(::Val{$i}) = 2
+    @eval manyoverlaps_va(::Int, ::Val{$i}) = 2
+    @eval manyoverlaps_sparam(::Integer, ::Val{$i}) = 2
+end
+for i in 41:80
+    @test manyoverlaps(Val(i)) === 1
+    @test manyoverlaps(Val{i}) === 1
+    @test manyoverlaps(Val(i - 40)) === 2
+    @test manyoverlaps_va(1, Val(i)) === 1
+    @test manyoverlaps_sparam(1, Val(i)) === Int
+    @test manyoverlaps_sparam(0x1, Val(i)) === UInt8
+end
+@test length(Base.specializations(which(manyoverlaps, (Any,)))) < 10
+@test length(Base.specializations(which(manyoverlaps_va, (Int, Any)))) < 10
+@test length(Base.specializations(which(manyoverlaps_sparam, (Any, Any)))) < 10
+
 f48950(::Union{Int,d}, ::Union{c,Nothing}...) where {c,d} = 1
 @test f48950(1, 1, 1) == 1
 
