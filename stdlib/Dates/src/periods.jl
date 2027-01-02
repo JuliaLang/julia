@@ -95,11 +95,17 @@ end
 (*)(A::Period, B::AbstractArray) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 (*)(A::AbstractArray, B::Period) = Broadcast.broadcast_preserving_zero_d(*, A, B)
 
-for f in Any[==, isless, /, rem, mod, lcm, gcd]
+for f in Any[/, rem, mod, lcm, gcd]
     op = nameof(f)
     @eval ($op)(x::Period, y::Period) = ($op)(promote(x, y)...)
 end
 div(x::Period, y::Period, r::RoundingMode) = div(promote(x, y)..., r)
+
+==(x::Period, y::Period) = ==(comparands(x, y)...)
+Base.isless(x::Period, y::Period) = isless(comparands(x, y)...)
+# What to compare for two periods of different types. The methods for the types defined in
+# Dates are below, next to their conversions.
+comparands(x::Period, y::Period) = promote(x, y)
 
 # intfuncs
 Base.gcdx(a::T, b::T) where {T<:Period} = ((g, x, y) = gcdx(value(a), value(b)); return T(g), x, y)
@@ -427,6 +433,12 @@ define_conversions([(:Year, 4), (:Quarter, 3), (:Month, 1)])
 const OtherPeriod = Union{Month, Quarter, Year}
 (==)(x::FixedPeriod, y::OtherPeriod) = iszero(x) & iszero(y)
 (==)(x::OtherPeriod, y::FixedPeriod) = y == x
+
+# Comparisons must not throw when one period does not fit in the type of the other, so convert
+# to Int128 counts of the finest unit instead of promoting. No built-in period overflows that.
+comparands(x::FixedPeriod, y::FixedPeriod) = widevalue(Nanosecond, x), widevalue(Nanosecond, y)
+comparands(x::OtherPeriod, y::OtherPeriod) = widevalue(Month, x), widevalue(Month, y)
+widevalue(::Type{P}, x::Period) where {P<:Period} = widemul(value(x), value(P(oneunit(x))))
 
 const zero_or_fixedperiod_seed = UInt === UInt64 ? 0x5b7fc751bba97516 : 0xeae0fdcb
 const nonzero_otherperiod_seed = UInt === UInt64 ? 0xe1837356ff2d2ac9 : 0x170d1b00
