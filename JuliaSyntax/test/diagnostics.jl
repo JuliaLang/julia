@@ -195,6 +195,9 @@ end
     # No warnings for imports of `:` and parenthesized `(..)`
     @test diagnostic("import A.:, :", allow_multiple=true) == []
     @test diagnostic("import A: (..)", allow_multiple=true) == []
+    @test diagnostic("import A: ..", allow_multiple=true, version=v"1.15") == []
+    @test diagnostic("import A: ..", version=v"1.14") ==
+        Diagnostic(11, 12, :error, "importing `..` without parentheses not supported in Julia version 1.14 < 1.15")
     @test diagnostic("import A.(:+)") ==
         Diagnostic(10, 13, :warning, "parentheses are not required here")
     @test diagnostic("export (x)") ==

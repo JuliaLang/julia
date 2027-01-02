@@ -2781,7 +2781,7 @@ end
 # flisp: parse-import
 function parse_import(ps::ParseState, word, has_import_prefix)
     mark = position(ps)
-    parse_import_path(ps)
+    parse_import_path(ps, has_import_prefix)
     # import A: x, y   ==>  (import (: (importpath A) (importpath x) (importpath y)))
     if peek(ps) == K"as"
         # import A as B     ==>  (import (as (importpath A) B))
@@ -2805,9 +2805,23 @@ function parse_import(ps::ParseState, word, has_import_prefix)
 end
 
 # flisp: parse-import-path
-function parse_import_path(ps::ParseState)
+function parse_import_path(ps::ParseState, has_import_prefix)
     mark = position(ps)
     bump_trivia(ps)
+    if has_import_prefix && peek(ps) == K"." && peek(ps, 2) == K"." &&
+            !preceding_whitespace(peek_token(ps, 2)) &&
+            (k = peek(ps, 3); is_closer_or_newline(ps, k) || k == K"as")
+        # Without a name after them, two dots are the .. operator
+        # import A: ..       ==>  (import (: (importpath A) (importpath (DotsIdentifier-2))))
+        # import A: .., x    ==>  (import (: (importpath A) (importpath (DotsIdentifier-2)) (importpath x)))
+        # import A: .. as x  ==>  (import (: (importpath A) (as (importpath (DotsIdentifier-2)) x)))
+        #v1.14: import A: ..  ==>  (import (: (importpath A) (importpath (error (DotsIdentifier-2)))))
+        dotmark = position(ps)
+        bump_dotted(ps, true, peek_token(ps, 2))
+        min_supported_version(v"1.15", ps, dotmark, "importing `..` without parentheses")
+        emit(ps, mark, K"importpath")
+        return
+    end
     # The tokenizer produces conjoined dotted tokens .. and ...
     # When parsing import we must split these into single dots
     # import .A     ==> (import (importpath . A))
