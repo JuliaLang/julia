@@ -2055,6 +2055,34 @@ end
 
 disable_parallel_precompile::Bool = false
 
+# The error message for when `locate_package_load_spec(pkg, stopenv)` finds nothing.
+# `parent` is the package that `pkg` is an extension of, if it is one.
+function package_not_found_message(pkg::PkgId, stopenv::Union{String, Nothing}, parent::Union{PkgId, Nothing})
+    pkgstr = repr(MIME"text/plain"(), pkg)
+    # unlike `_locate_package`, this finds the package also if the file does not exist
+    found = @lock require_lock _search_package(loading_env_stack(), pkg, search_stopenv(stopenv))
+    if found === nothing
+        return """
+            Package $pkgstr is required but does not seem to be installed:
+             - Run `Pkg.instantiate()` to install all recorded dependencies.
+            """
+    end
+    # An environment says where the file should be, and `Pkg.instantiate()` would not add it.
+    path = found.spec.path
+    paths = String[path]
+    if parent === nothing
+        what = "Package $pkgstr"
+    else
+        what = "Extension $pkgstr of $(parent.name)"
+        # `find_ext_path` looks in two places. If `path` exists, its name differs in case, and is all that matters.
+        isaccessiblefile(path) || push!(paths, joinpath(dirname(path), pkg.name, pkg.name * ".jl"))
+    end
+    return """
+        $what is required but its source file was not found. Searched for (upper and lower case matter):
+         - $(join(paths, "\n - "))
+        """
+end
+
 # Returns `nothing` or the new(ish) module
 function __require_prelocked(pkg::PkgId, env)
     assert_havelock(require_lock)
@@ -2066,10 +2094,11 @@ function __require_prelocked(pkg::PkgId, env)
         found === nothing || (spec = found.spec)
     end
     if spec === nothing
-        throw(ArgumentError("""
-            Package $(repr(MIME"text/plain"(), pkg)) is required but does not seem to be installed:
-             - Run `Pkg.instantiate()` to install all recorded dependencies.
-            """))
+        # `let`, because a closure below has a variable `triggers` of its own
+        parent = let triggers = get(EXT_PRIMED, pkg, nothing)
+            triggers === nothing ? nothing : triggers[1]
+        end
+        throw(ArgumentError(package_not_found_message(pkg, env, parent)))
     end
     path = spec.path
     set_pkgorigin_version_path(pkg, path)
