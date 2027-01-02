@@ -436,7 +436,9 @@ typedef struct JL_GC_TRACKED_TYPE _jl_method_t {
     jl_sym_t *file;
     int32_t line;
     _Atomic(uint8_t) dispatch_status; // bits defined in julia_internal.h or staticdata.jl
-    _Atomic(jl_genericmemory_t*) interferences; // set of intersecting methods not more specific
+    // set of intersecting methods that this one is not more specific than (of the newer ones
+    // with an equal signature, only those that replaced this one directly)
+    _Atomic(jl_genericmemory_t*) interferences;
     _Atomic(size_t) primary_world;
 
     // method's type signature. redundant with TypeMapEntry->specTypes

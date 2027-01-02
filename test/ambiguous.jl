@@ -1736,4 +1736,82 @@ let r = Ref{Vector}(Union{}[])
     @test BottomUnionInterference.call(BottomUnionInterference.g, r) === :specific
 end
 
+# Of the methods with an equal signature, a new one is only recorded with the one it replaces.
+# The others are still in the method table, but lookups must neither return them nor let them
+# cause an ambiguity, also after one of them is deleted.
+module RedefinedMethod
+f(x::Int) = 0
+# a specificity cycle, whose members a lookup reports without a winner
+cyc(::Integer, ::Vararg{Union{Int,String}}) = 1
+cyc(::Integer, ::Vararg{String}) = 2
+cyc(::T, ::Vararg{T}) where {T<:Integer} = 3
+# enough methods to skip those that `bot(::Type{Union{}})` hides
+bot(::Type{Union{}}) = 1
+for T in (:AbstractString, :Number, :AbstractChar, :AbstractArray, :AbstractDict, :AbstractSet, :IO,
+          :Exception, :Tuple, :Function, :Ref, :Expr, :Symbol, :Module, :Task)
+    @eval bot(::Type{<:$T}) = 2
+end
+# two methods that are ambiguous only at `Union{}`, which a later one hides
+for i in 1:12
+    @eval hid(::Val{$i}) = 0
+end
+hid(::Type{<:Number}) = 1
+hid(::Type{<:AbstractString}) = 2
+hid(::Type{Union{}}) = 3
+end
+function matches_and_ambig(@nospecialize(sig), world=Base.get_world_counter())
+    ambig = Ref{Int32}(0)
+    ms = Base._methods_by_ftype(sig, nothing, -1, world, true, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)), ambig)
+    return Method[m.method for m in ms], ambig[]
+end
+@testset "interferences and lookups of a redefined method" begin
+    f = RedefinedMethod.f
+    mInt = which(f, Tuple{Int})
+    defs = Method[]
+    worlds = UInt[]
+    for i in 1:10
+        @eval RedefinedMethod f(x) = $i
+        push!(defs, which(f, Tuple{Any}))
+        push!(worlds, Base.get_world_counter())
+    end
+    interferences(m) = Set{Method}(m.interferences[i] for i in eachindex(m.interferences) if isassigned(m.interferences, i))
+    @test all(i -> interferences(defs[i]) == Set((mInt, defs[i + 1])), 1:9)
+    @test interferences(defs[10]) == Set((mInt,))
+    sig = Tuple{typeof(f), Integer}
+    @test all(i -> matches_and_ambig(sig, worlds[i]) == ([mInt, defs[i]], 0), 1:10)
+    # now `defs[4]` and `defs[6]` are not related to each other
+    Base.delete_method(defs[5])
+    @test matches_and_ambig(sig) == ([mInt, defs[10]], 0)
+    foreach(Base.delete_method, defs[7:10])
+    @test matches_and_ambig(sig) == ([mInt, defs[6]], 0)
+    @test @invokelatest(f("")) == 6
+    Base.delete_method(defs[6])
+    @test matches_and_ambig(sig) == ([mInt, defs[4]], 0)
+    @test all(i -> matches_and_ambig(sig, worlds[i]) == ([mInt, defs[i]], 0), 1:10)
+
+    cyc = RedefinedMethod.cyc
+    old = which(cyc, Tuple{Integer, Vararg{String}})
+    @eval RedefinedMethod cyc(::Integer, ::Vararg{String}) = 4
+    ms, ambig = matches_and_ambig(Tuple{typeof(cyc), Int})
+    @test length(ms) == 3 && !(old in ms) && ambig == 1
+
+    bot = RedefinedMethod.bot
+    old = which(bot, Tuple{Type{Union{}}})
+    @eval RedefinedMethod bot(::Type{Union{}}) = 3
+    new = which(bot, Tuple{Type{Union{}}})
+    sig = Tuple{typeof(bot), Type{<:Union{Missing,Nothing}}}
+    @test matches_and_ambig(sig) == ([new], 0)
+    Base.delete_method(old)
+    @test matches_and_ambig(sig) == ([new], 0)
+    @test @invokelatest(bot(Union{})) == 3
+
+    # a method that is replaced while `hid(::Type{Union{}})` hides that it is ambiguous with another one
+    hid = RedefinedMethod.hid
+    @eval RedefinedMethod hid(::Type{<:Number}) = 4
+    Base.delete_method(which(hid, Tuple{Type{Union{}}}))
+    ms, ambig = matches_and_ambig(Tuple{typeof(hid), Type{Union{}}})
+    @test Set(ms) == Set((which(hid, Tuple{Type{Int}}), which(hid, Tuple{Type{String}}))) && ambig == 1
+    @test_throws MethodError @invokelatest(hid(Union{}))
+end
+
 nothing
