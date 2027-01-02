@@ -15,11 +15,13 @@
 #include <llvm/Analysis/BasicAliasAnalysis.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Analysis/TypeBasedAliasAnalysis.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/ScopedNoAliasAA.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/LazyCallGraph.h>
 #include <llvm/IR/IRBuilder.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
@@ -31,11 +33,15 @@
 #include <llvm/Transforms/IPO/Annotation2Metadata.h>
 #include <llvm/Transforms/IPO/ConstantMerge.h>
 #include <llvm/Transforms/IPO/ForceFunctionAttrs.h>
+#include <llvm/Transforms/IPO/Inliner.h>
 #include <llvm/Transforms/IPO/GlobalDCE.h>
 #include <llvm/Transforms/IPO/GlobalOpt.h>
 #include <llvm/Transforms/IPO/StripDeadPrototypes.h>
 #include <llvm/Transforms/InstCombine/InstCombine.h>
 #include <llvm/Transforms/Instrumentation/AddressSanitizer.h>
+#include <llvm/Transforms/Instrumentation/InstrProfiling.h>
+#include <llvm/Transforms/Instrumentation/PGOInstrumentation.h>
+#include <llvm/Support/VirtualFileSystem.h>
 #include <llvm/Transforms/Instrumentation/MemorySanitizer.h>
 #include <llvm/Transforms/Instrumentation/ThreadSanitizer.h>
 #include <llvm/Transforms/Scalar/ADCE.h>
@@ -581,6 +587,35 @@ static void buildScalarOptimizerPipeline(FunctionPassManager &FPM, PassBuilder *
     FPM.addPass(AfterScalarOptimizationMarkerPass());
 }
 
+namespace {
+// Workloads often use small inputs, so short loops in the profile are not a reason to
+// avoid vectorizing.
+struct DropProfiledTripCountsPass : OptionalPassInfoMixin<DropProfiledTripCountsPass> {
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        if (!F.getEntryCount())
+            return PreservedAnalyses::all();
+        bool changed = false;
+        for (Loop *L : AM.getResult<LoopAnalysis>(F).getLoopsInPreorder()) {
+            BasicBlock *Latch = L->getLoopLatch();
+            if (!L->isInnermost() || !Latch || !L->isLoopExiting(Latch))
+                continue;
+            Instruction *Term = Latch->getTerminator();
+            if (Term->getMetadata(LLVMContext::MD_prof)) {
+                Term->setMetadata(LLVMContext::MD_prof, nullptr);
+                changed = true;
+            }
+        }
+        if (!changed)
+            return PreservedAnalyses::all();
+        PreservedAnalyses PA;
+        PA.preserveSet<CFGAnalyses>();
+        PA.abandon<BranchProbabilityAnalysis>();
+        PA.abandon<BlockFrequencyAnalysis>();
+        return PA;
+    }
+};
+} // namespace
+
 static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options) JL_NOTSAFEPOINT {
     FPM.addPass(BeforeVectorizationMarkerPass());
     if (getSpeedupLevel(O) >= 2) {
@@ -597,6 +632,7 @@ static void buildVectorPipeline(FunctionPassManager &FPM, PassBuilder *PB, Optim
         FPM.addPass(createFunctionToLoopPassAdaptor(std::move(LPM), /*UseMemorySSA=*/false));
         FPM.addPass(LoopDistributePass());
         FPM.addPass(InjectTLIMappings());
+        FPM.addPass(DropProfiledTripCountsPass());
         FPM.addPass(LoopVectorizePass());
         FPM.addPass(InferAlignmentPass());
         FPM.addPass(LoopLoadEliminationPass());
@@ -681,11 +717,181 @@ static void buildCleanupPipeline(ModulePassManager &MPM, PassBuilder *PB, Optimi
     MPM.addPass(AfterCleanupMarkerPass());
 }
 
-static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
+namespace {
+// Profile-guided optimization requested by the module flags (see jitpgo.cpp)
+struct PGOPipelineOptions {
+    bool gen = false;
+    std::string use;
+
+    PGOPipelineOptions() JL_NOTSAFEPOINT = default;
+    ~PGOPipelineOptions() JL_NOTSAFEPOINT = default;
+    PGOPipelineOptions(PGOPipelineOptions &&) JL_NOTSAFEPOINT = default;
+
+    static PGOPipelineOptions fromModule(const Module &M) JL_NOTSAFEPOINT {
+        PGOPipelineOptions pgo;
+        pgo.gen = M.getModuleFlag(JL_PGO_GEN_FLAG) != nullptr;
+        if (auto *use = dyn_cast_or_null<MDString>(M.getModuleFlag(JL_PGO_USE_FLAG)))
+            pgo.use = use->getString().str();
+        return pgo;
+    }
+};
+
+// Instrumentation defines `__llvm_profile_raw_version` in every module, for
+// the profile runtime to read. JIT modules do not link against that runtime,
+// and a strong definition per module would clash in the JITDylib.
+struct InternalizeProfileVarsPass : PassInfoMixin<InternalizeProfileVarsPass> {
+    PreservedAnalyses run(Module &M, ModuleAnalysisManager &) JL_NOTSAFEPOINT {
+        bool changed = false;
+        for (GlobalVariable &GV : M.globals()) {
+            if (GV.isDeclaration() || !GV.getName().starts_with("__llvm_profile_"))
+                continue;
+            GV.setComdat(nullptr);
+            GV.setLinkage(GlobalValue::InternalLinkage);
+            changed = true;
+        }
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+    static bool isRequired() { return true; }
+};
+} // namespace
+
+// This runs right after early simplification, so the IR that is instrumented
+// depends only on the module, and a profile collected from an instrumented
+// module matches the same module when it is compiled with that profile.
+static void buildPGOPipeline(ModulePassManager &MPM, const PGOPipelineOptions &pgo) JL_NOTSAFEPOINT {
+    if (pgo.gen) {
+        MPM.addPass(PGOInstrumentationGen());
+        InstrProfOptions opts;
+        opts.DoCounterPromotion = true;
+        MPM.addPass(InstrProfilingLoweringPass(opts));
+        MPM.addPass(InternalizeProfileVarsPass());
+    }
+    else if (!pgo.use.empty()) {
+        MPM.addPass(PGOInstrumentationUse(pgo.use, "", false, vfs::getRealFileSystem()));
+    }
+}
+
+namespace {
+// The caller and the callee use different alias regions for memory passed by reference.
+// That is wrong once both accesses are in one function, so drop the callee's before inlining.
+// Likewise, a field that is constant in one function may be initialized by the other.
+struct DropArgumentAliasInfoPass : OptionalPassInfoMixin<DropArgumentAliasInfoPass> {
+    static void drop_metadata(Instruction &I, ArrayRef<unsigned> Kinds, bool &changed) JL_NOTSAFEPOINT {
+        for (unsigned Kind : Kinds) {
+            if (I.getMetadata(Kind)) {
+                I.setMetadata(Kind, nullptr);
+                changed = true;
+            }
+        }
+    }
+
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        bool changed = false;
+        for (Instruction &I : instructions(F)) {
+            if (!I.mayReadOrWriteMemory() || !I.hasMetadataOtherThanDebugLoc())
+                continue;
+            bool by_reference = false, gc_object = false;
+            auto visit = [&](const Value *Ptr) JL_NOTSAFEPOINT {
+                SmallVector<const Value *, 4> Objects;
+                getUnderlyingObjects(Ptr, Objects);
+                for (const Value *V : Objects) {
+                    if (V->getType()->getPointerAddressSpace() == AddressSpace::Tracked)
+                        gc_object = true;
+                    else if (isa<Argument>(V))
+                        by_reference = true;
+                }
+            };
+            if (const Value *Ptr = getLoadStorePointerOperand(&I))
+                visit(Ptr);
+            else if (auto *Call = dyn_cast<CallBase>(&I))
+                for (const Use &U : Call->args())
+                    if (U->getType()->isPointerTy())
+                        visit(U.get());
+            if (by_reference)
+                drop_metadata(I, {LLVMContext::MD_tbaa, LLVMContext::MD_tbaa_struct, LLVMContext::MD_alias_scope,
+                                  LLVMContext::MD_noalias, LLVMContext::MD_invariant_load}, changed);
+            else if (gc_object && I.getMetadata(LLVMContext::MD_invariant_load))
+                drop_metadata(I, {LLVMContext::MD_tbaa, LLVMContext::MD_invariant_load}, changed);
+        }
+        // nothing writes to memory passed by reference during the call, which LLVM can keep
+        // track of after inlining
+        for (Argument &A : F.args()) {
+            if (A.getType()->isPointerTy() && A.getType()->getPointerAddressSpace() != AddressSpace::Tracked &&
+                A.hasAttribute(Attribute::ReadOnly) && !A.hasNoAliasAttr()) {
+                A.addAttr(Attribute::NoAlias);
+                changed = true;
+            }
+        }
+        return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+    }
+};
+
+struct CleanupAfterInliningPass : OptionalPassInfoMixin<CleanupAfterInliningPass> {
+    // Backtraces can rebuild the scopes that the Julia optimizer inlined, unless LLVM
+    // inlined them again. So reduce the others to one line and the statement index.
+    static DILocation *drop_scopes(DILocation *Loc) JL_NOTSAFEPOINT {
+        unsigned col = 0;
+        DILocation *Outer = Loc;
+        while (true) {
+            col = col ? col : Outer->getColumn();
+            DILocation *At = Outer->getInlinedAt();
+            if (!At)
+                break;
+            if (!Outer->getScope()->getSubprogram()->getName().ends_with(";"))
+                return Loc; // LLVM inlined this
+            Outer = At;
+        }
+        if (Outer == Loc || Outer->getLine() == 0 || col == 0)
+            return Loc;
+        return DILocation::get(Loc->getContext(), Outer->getLine(), col, Outer->getScope());
+    }
+
+    PreservedAnalyses run(Function &F, FunctionAnalysisManager &AM) JL_NOTSAFEPOINT {
+        DenseMap<DILocation *, DILocation *> Locs;
+        for (Instruction &I : instructions(F)) {
+            // later passes copy the metadata of calls to instructions that can't have this kind
+            I.setMetadata(LLVMContext::MD_inline_history, nullptr);
+            DILocation *Loc = I.getDebugLoc();
+            if (!Loc || jl_default_cgparams.debug_info_inline_scopes || !F.getEntryCount())
+                continue;
+            auto [it, inserted] = Locs.try_emplace(Loc);
+            if (inserted)
+                it->second = drop_scopes(Loc);
+            if (it->second != Loc)
+                I.setDebugLoc(it->second);
+        }
+        return PreservedAnalyses::all();
+    }
+};
+} // namespace
+
+static void buildPipeline(ModulePassManager &MPM, PassBuilder *PB, OptimizationLevel O, const OptimizationOptions &options, const TargetMachine *TM = nullptr, const PGOPipelineOptions *pgo = nullptr) JL_NOTSAFEPOINT {
     MPM.addPass(BeforeOptimizationMarkerPass());
     buildEarlySimplificationPipeline(MPM, PB, O, options);
+    if (pgo)
+        buildPGOPipeline(MPM, *pgo);
     if (options.always_inline)
         MPM.addPass(AlwaysInlinerPass());
+    if (options.profile_inline && getSpeedupLevel(O) >= 2) {
+        FunctionPassManager Prepare;
+        Prepare.addPass(DropArgumentAliasInfoPass());
+        MPM.addPass(createModuleToFunctionPassAdaptor(std::move(Prepare)));
+        InlineParams params = getInlineParams(225); // LLVM's default for -O2
+        params.HotCallSiteThreshold = 1000;
+        params.LocallyHotCallSiteThreshold = std::nullopt;
+        params.ColdCallSiteThreshold = 0;
+        params.HintThreshold = std::nullopt;
+        ModuleInlinerWrapperPass Inliner(params);
+        FunctionPassManager FPM;
+        FPM.addPass(SROAPass(SROAOptions::ModifyCFG));
+        FPM.addPass(EarlyCSEPass(true));
+        FPM.addPass(InstCombinePass());
+        FPM.addPass(SimplifyCFGPass(basicSimplifyCFGOptions()));
+        Inliner.getPM().addPass(createCGSCCToFunctionPassAdaptor(std::move(FPM)));
+        MPM.addPass(std::move(Inliner));
+        MPM.addPass(createModuleToFunctionPassAdaptor(CleanupAfterInliningPass()));
+        MPM.addPass(GlobalDCEPass());
+    }
     buildEarlyOptimizerPipeline(MPM, PB, O, options, TM);
     {
         FunctionPassManager FPM;
@@ -795,9 +1001,9 @@ PIC.addClassToPassName(decltype(CREATE_PASS)::name(), NAME);
         return FAM;
     }
 
-    ModulePassManager createMPM(PassBuilder &PB, OptimizationLevel O, OptimizationOptions options, const TargetMachine *TM = nullptr) JL_NOTSAFEPOINT {
+    ModulePassManager createMPM(PassBuilder &PB, OptimizationLevel O, OptimizationOptions options, const TargetMachine *TM = nullptr, const PGOPipelineOptions *pgo = nullptr) JL_NOTSAFEPOINT {
         ModulePassManager MPM;
-        buildPipeline(MPM, &PB, O, options, TM);
+        buildPipeline(MPM, &PB, O, options, TM, pgo);
         return MPM;
     }
 }
@@ -1043,7 +1249,8 @@ void NewPM::run(Module &M) {
     PB.registerCGSCCAnalyses(CGAM);
     PB.registerModuleAnalyses(MAM);
     PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-    ModulePassManager MPM = createMPM(PB, O, options, TM.get());
+    PGOPipelineOptions pgo = PGOPipelineOptions::fromModule(M);
+    ModulePassManager MPM = createMPM(PB, O, options, TM.get(), &pgo);
 #ifndef __clang_gcanalyzer__ /* the analyzer cannot prove we have not added instrumentation callbacks with safepoints */
     MPM.run(M, MAM);
 #endif

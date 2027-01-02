@@ -68,6 +68,8 @@ public:
     void shutdown() JL_NOTSAFEPOINT;
 
     using Hash = std::array<uint8_t, 20>;
+    // The content hash of a module, as used for its cache key.
+    static Hash hashModule(const llvm::Module &M) JL_NOTSAFEPOINT;
 
 protected:
     void writerThread();

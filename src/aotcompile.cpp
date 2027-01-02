@@ -7,6 +7,10 @@
 #include <llvm/TargetParser/Triple.h>
 #include "llvm/Support/CodeGen.h"
 #include <llvm/ADT/Statistic.h>
+#include <llvm/Analysis/BlockFrequencyInfo.h>
+#include <llvm/Analysis/BranchProbabilityInfo.h>
+#include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/IR/DataLayout.h>
@@ -979,6 +983,7 @@ static void jl_emit_native_to_output(jl_native_code_desc_t *data, jl_array_t *co
     aot_link_output(out);
     // including generating cfunction thunks
     generate_cfunc_thunks(out);
+    jl_set_profile_summary(out);
     aot_optimize_roots(out, method_roots, params.reuse_method_roots);
     out.temporary_roots = nullptr;
     out.foreign_link_policy.clear();
@@ -1376,6 +1381,27 @@ static inline bool verify_partitioning(const SmallVectorImpl<Partition> &partiti
     return !bad;
 }
 
+// visit the direct calls that the workload made, with their counts
+template<typename Callback>
+static void profiled_calls(Function &F, Callback &&visit)
+{
+    DominatorTree DT(F);
+    LoopInfo LI(DT);
+    BranchProbabilityInfo BPI(F, LI);
+    BlockFrequencyInfo BFI(F, BPI, LI);
+    for (BasicBlock &BB : F) {
+        auto count = BFI.getBlockProfileCount(&BB);
+        if (!count || *count == 0)
+            continue;
+        for (Instruction &I : BB) {
+            auto Call = dyn_cast<CallBase>(&I);
+            Function *Callee = Call ? Call->getCalledFunction() : nullptr;
+            if (Callee && !Callee->isDeclaration())
+                visit(Callee, *count);
+        }
+    }
+}
+
 // Chop a module up as equally as possible by weight into threads partitions
 static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
     //Start by stripping fvars and gvars, which helpfully removes their uses as well
@@ -1465,6 +1491,30 @@ static SmallVector<Partition, 32> partitionModule(Module &M, unsigned threads) {
                 continue;
             }
             partitioner.merge(i, idx->second);
+        }
+    }
+
+    // LLVM can't inline across shards, so keep the most frequent calls in one shard
+    if (M.getProfileSummary(false)) {
+        size_t max_weight = 0;
+        for (unsigned i = 0; i < partitioner.nodes.size(); ++i)
+            max_weight += partitioner.nodes[i].parent == i ? partitioner.nodes[i].weight : 0;
+        max_weight /= 2 * threads; // larger shards take longer to compile
+        SmallVector<std::tuple<uint64_t, unsigned, unsigned>, 0> calls;
+        for (unsigned i = 0; i < partitioner.nodes.size(); ++i) {
+            auto F = dyn_cast<Function>(partitioner.nodes[i].GV);
+            if (F && F->getEntryCount())
+                profiled_calls(*F, [&](Function *Callee, uint64_t count) {
+                    auto idx = partitioner.node_map.find(Callee);
+                    if (idx != partitioner.node_map.end() && !Callee->hasFnAttribute(Attribute::NoInline))
+                        calls.push_back({count, i, idx->second});
+                });
+        }
+        llvm::stable_sort(calls, [](auto &a, auto &b) { return std::get<0>(a) > std::get<0>(b); });
+        for (auto &[count, caller, callee] : calls) {
+            unsigned x = partitioner.find(caller), y = partitioner.find(callee);
+            if (x != y && partitioner.nodes[x].weight + partitioner.nodes[y].weight <= max_weight)
+                partitioner.merge(x, y);
         }
     }
 
@@ -1706,6 +1756,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         options.sanitize_memory_origins = jl_options.target_sanitize_memory_origins;
         options.sanitize_thread = jl_options.target_sanitize_thread;
         options.sanitize_address = jl_options.target_sanitize_address;
+        options.profile_inline = M.getProfileSummary(false) != nullptr;
         NewPM optimizer{std::move(PMTM), getOptLevel(jl_options.opt_level), options};
         {
             TimeTraceScope OptimizeScope("AOT Optimize", M.getModuleIdentifier());

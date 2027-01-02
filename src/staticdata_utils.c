@@ -53,6 +53,28 @@ JL_DLLEXPORT void jl_tag_newly_inferred_disable(void)
     jl_atomic_fetch_add(&jl_tag_newly_inferred_enabled, -1);  // FIXME underflow?
 }
 
+static _Atomic(uint8_t) jl_profile_workload_enabled = 0;
+
+/**
+ * @brief Count the branches of code compiled from now on, to optimize the package image with.
+ */
+JL_DLLEXPORT void jl_profile_workload_enable(void)
+{
+    jl_atomic_fetch_add(&jl_profile_workload_enabled, 1);
+}
+/**
+ * @brief Stop counting the branches of newly compiled code. Earlier counts are still used.
+ */
+JL_DLLEXPORT void jl_profile_workload_disable(void)
+{
+    jl_atomic_fetch_add(&jl_profile_workload_enabled, -1);
+}
+
+JL_DLLEXPORT int jl_is_profiling_workload(void)
+{
+    return jl_atomic_load_relaxed(&jl_profile_workload_enabled) != 0;
+}
+
 
 // Register array of newly-inferred MethodInstances
 // This gets called as the first step of Base.include_package_for_output

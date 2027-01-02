@@ -33,6 +33,7 @@
 #include "platform.h"
 #include "llvm-codegen-shared.h"
 #include "objcache.h"
+#include <map>
 #include <stack>
 #include <queue>
 #include <tuple>
@@ -110,6 +111,7 @@ struct OptimizationOptions {
     bool sanitize_memory_origins; // with sanitize_memory, also track where poisoned values come from
     bool sanitize_thread;
     bool sanitize_address;
+    bool profile_inline = false; // inline the calls that the workload profile shows to be hot
 
     static constexpr OptimizationOptions defaults(
         bool lower_intrinsics=true,
@@ -513,6 +515,7 @@ jl_code_info_t *jl_get_method_ir(jl_code_instance_t *ci) JL_CANSAFEPOINT;
 void emit_always_inline(jl_codegen_output_t &out,
                         unique_function<jl_code_info_t *(jl_code_instance_t *)> get_src) JL_CANSAFEPOINT;
 void emit_llvmcall_modules(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
+void jl_set_profile_summary(jl_codegen_output_t &out) JL_NOTSAFEPOINT;
 
 enum CompilationPolicy {
     Default = 0,
@@ -657,6 +660,57 @@ public:
                                      orc::ResourceKey SrcKey) override;
     void modifyPassConfig(orc::MaterializationResponsibility &MR, jitlink::LinkGraph &,
                           jitlink::PassConfiguration &PassConfig) override;
+};
+
+// Module flags that select profile-guided optimization for a module (see
+// jitpgo.cpp). They are part of the module, and therefore of its objcache key.
+// Instrument the module:
+#define JL_PGO_GEN_FLAG "julia.pgo.gen"
+// The path of the indexed profile to optimize the module with:
+#define JL_PGO_USE_FLAG "julia.pgo.use"
+// The content hash of that profile:
+#define JL_PGO_USE_HASH_FLAG "julia.pgo.use.hash"
+
+// Profile-guided optimization of JIT-compiled code, keyed by the objcache
+// hash of each module (see jitpgo.cpp).
+class JITPGO {
+public:
+    enum class Mode { Gen, Use };
+
+    // Returns null unless JULIA_PGO selects a mode.
+    static std::unique_ptr<JITPGO> create() JL_NOTSAFEPOINT;
+    ~JITPGO() JL_NOTSAFEPOINT;
+
+    // Tags M for instrumentation or for optimization with its profile. Call
+    // this once every other module flag is set, before the objcache lookup.
+    void prepareModule(Module &M, orc::MaterializationResponsibility &MR) JL_NOTSAFEPOINT;
+    std::unique_ptr<orc::ObjectLinkingLayer::Plugin> createPlugin() JL_NOTSAFEPOINT;
+    // Merges the counters of every instrumented module into its profile.
+    void writeProfiles() JL_NOTSAFEPOINT;
+    void printStats() JL_NOTSAFEPOINT;
+
+private:
+    friend class JITPGOPlugin;
+
+    // Where the profile data and names of one linked module are in memory
+    struct Regions {
+        SmallVector<std::pair<const char *, size_t>, 1> Data;
+        SmallVector<std::pair<const char *, size_t>, 1> Names;
+    };
+
+    JITPGO(Mode M, std::string Dir) JL_NOTSAFEPOINT;
+    std::optional<ObjCache::Hash> takePending(orc::MaterializationResponsibility &MR) JL_NOTSAFEPOINT;
+    std::string profilePath(const ObjCache::Hash &H) const JL_NOTSAFEPOINT;
+
+    const Mode PGOMode;
+    const std::string Dir;
+    // The hashes of the modules with a profile in Dir (Use mode)
+    StringSet<> Available;
+    std::atomic<size_t> NumTagged = 0;
+    std::mutex Mutex;
+    // The modules being linked and the hashes of their IR before tagging
+    DenseMap<orc::MaterializationResponsibility *, ObjCache::Hash> Pending;
+    std::map<ObjCache::Hash, SmallVector<Regions, 1>> Collected;
 };
 
 class JuliaOJIT {
@@ -966,6 +1020,7 @@ private:
     SmallVector<std::function<void()>, 0> PrintLLVMTimers;
 
     ObjCache OCache;
+    std::unique_ptr<JITPGO> PGO;
 
     _Atomic(size_t) jit_bytes_size{0};
     _Atomic(size_t) jitcounter{0};

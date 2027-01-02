@@ -13,6 +13,7 @@
 #include <string>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <array>
 #include <vector>
 #include <set>
@@ -44,6 +45,7 @@
 #include <llvm/IR/AutoUpgrade.h>
 #include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/MDBuilder.h>
+#include <llvm/ProfileData/ProfileCommon.h>
 #include <llvm/IR/ValueHandle.h>
 #include <llvm/Analysis/InstructionSimplify.h>
 
@@ -3508,7 +3510,8 @@ static std::pair<bool, bool> uses_specsig(jl_value_t *abi, jl_method_instance_t 
 
 // Logging for code coverage and memory allocation
 
-static void visitLine(jl_codectx_t &ctx, Value *pv, Value *addend, const char *name, bool hit_only)
+static void visitLine(jl_codectx_t &ctx, Value *pv, Value *addend, const char *name, bool hit_only,
+                      AtomicOrdering ordering = AtomicOrdering::Unordered)
 {
     // Separate accesses avoid the atomic RMW overhead reported in #62424.
     // Unordered accesses can be promoted out of loops, while the counters'
@@ -3524,11 +3527,11 @@ static void visitLine(jl_codectx_t &ctx, Value *pv, Value *addend, const char *n
         return;
     }
     LoadInst *v = ctx.builder.CreateAlignedLoad(getInt64Ty(ctx.builder.getContext()), pv, Align(8), name);
-    v->setOrdering(AtomicOrdering::Unordered);
+    v->setOrdering(ordering);
     ai.decorateInst(v);
     Value *sum = ctx.builder.CreateAdd(v, addend);
     StoreInst *s = ctx.builder.CreateAlignedStore(sum, pv, Align(8));
-    s->setOrdering(AtomicOrdering::Unordered);
+    s->setOrdering(ordering);
     ai.decorateInst(s);
 }
 
@@ -3634,6 +3637,84 @@ static void mallocVisitLine(jl_codectx_t &ctx, StringRef filename, int line, Val
         ConstantInt::get(ctx.types().T_size, (uintptr_t)jl_malloc_data_pointer(filename.data(), line)),
         getPointerTy(ctx.builder.getContext()));
     visitLine(ctx, pv, addend, "bytecnt", false);
+}
+
+// The precompile workload runs as JIT code in the process that then emits the image from the
+// same CodeInstances. The JIT code counts entries and branch directions for the image code.
+
+namespace {
+struct jl_branch_profile_t {
+    size_t nstmts;
+    // entry count, then for each GotoIfNot how often its condition was true and false
+    SmallVector<uint64_t, 0> counts;
+};
+} // namespace
+
+static std::mutex branch_profile_lock;
+static DenseMap<jl_code_instance_t*, std::unique_ptr<jl_branch_profile_t>> branch_profiles; // guarded by branch_profile_lock
+
+static bool use_branch_profile(bool imaging_mode) JL_NOTSAFEPOINT
+{
+    if (imaging_mode) {
+        std::lock_guard<std::mutex> lock(branch_profile_lock);
+        return !branch_profiles.empty();
+    }
+    // only package images, since other output is not made by the process that runs the workload
+    return jl_is_profiling_workload() && jl_generating_output() && jl_options.incremental &&
+           jl_options.opt_level >= 2;
+}
+
+// returns null if the counts are for different statements
+// the counts never move, since the JIT code has their address
+static jl_branch_profile_t *get_branch_profile(jl_code_instance_t *codeinst, size_t nstmts,
+                                               size_t nbranches, bool alloc) JL_NOTSAFEPOINT
+{
+    std::lock_guard<std::mutex> lock(branch_profile_lock);
+    if (alloc) {
+        auto &p = branch_profiles[codeinst];
+        if (!p) {
+            p = std::make_unique<jl_branch_profile_t>();
+            p->nstmts = nstmts;
+            p->counts.resize(1 + 2 * nbranches);
+        }
+    }
+    auto it = branch_profiles.find(codeinst);
+    if (it == branch_profiles.end() || it->second->nstmts != nstmts ||
+        it->second->counts.size() != 1 + 2 * nbranches)
+        return nullptr;
+    return it->second.get();
+}
+
+// Give LLVM the distribution of the counts, which decides what is hot.
+void jl_set_profile_summary(jl_codegen_output_t &out)
+{
+    InstrProfSummaryBuilder builder{ProfileSummaryBuilder::DefaultCutoffs.vec()};
+    bool any = false;
+    {
+        std::lock_guard<std::mutex> lock(branch_profile_lock);
+        for (auto &[ci, decls] : out.ci_funcs) {
+            auto it = branch_profiles.find(ci);
+            if (it == branch_profiles.end() || it->second->counts[0] == 0)
+                continue;
+            any = true;
+            ArrayRef<uint64_t> counts = it->second->counts;
+            builder.addEntryCount(counts[0]);
+            for (uint64_t count : counts.drop_front())
+                builder.addInternalCount(count);
+        }
+    }
+    if (any)
+        out.get_module().setProfileSummary(builder.getSummary()->getMD(out.get_context()), ProfileSummary::PSK_Instr);
+}
+
+static MDNode *branch_profile_weights(jl_codectx_t &ctx, uint64_t a, uint64_t b)
+{
+    if (a == 0 && b == 0)
+        return nullptr;
+    // a side that the workload never took is unlikely, not impossible
+    uint64_t scale = std::max(a, b) / (UINT32_MAX - 1) + 1;
+    MDBuilder MDB(ctx.builder.getContext());
+    return MDB.createBranchWeights((uint32_t)(a / scale + 1), (uint32_t)(b / scale + 1));
 }
 
 // --- constant determination ---
@@ -10440,8 +10521,20 @@ static jl_llvm_functions_t
     topinfo.loc = topdebugloc;
     topinfo.edgeid = 0;
     SmallVector<DebugLineTable, 0> prev_lineinfo, new_lineinfo;
-    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from
-    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method);
+    jl_branch_profile_t *profile = nullptr;
+    DenseMap<int, size_t> profile_index; // index of the counts for each GotoIfNot
+    if (codeinst && use_branch_profile(ctx.emission_context.imaging_mode)) {
+        for (size_t i = 0; i < stmtslen; i++) {
+            if (jl_is_gotoifnot(jl_array_ptr_ref(stmts, i)))
+                profile_index.insert({(int)i, 1 + 2 * profile_index.size()});
+        }
+        profile = get_branch_profile(codeinst, stmtslen, profile_index.size(), !ctx.emission_context.imaging_mode);
+    }
+    // LLVM only inlines functions that the workload ran
+    const bool llvm_inline = profile && ctx.emission_context.imaging_mode && profile->counts[0] && src->inlining != 2;
+    // toplevel code has no CodeInstance for a backtrace to rebuild its frames from,
+    // and neither does code that LLVM inlines
+    const bool inline_scopes = ctx.params->debug_info_inline_scopes || !jl_is_method(ctx.linfo->def.method) || llvm_inline;
     auto update_lineinfo = [&](size_t outerpc) {
         std::function<bool(jl_debuginfo_t *, jl_value_t *, size_t, size_t, bool)>
             append_lineinfo = [&](jl_debuginfo_t *debuginfo, jl_value_t *func, size_t to,
@@ -10717,6 +10810,22 @@ static jl_llvm_functions_t
         record_line_exists(src->debuginfo, (jl_value_t*)lam);
     }
 
+    Value *profile_counts = nullptr; // set if this code updates the counts
+    if (profile && !ctx.emission_context.imaging_mode) {
+        // the address is filled in when linking, so that the object can be cached
+        Constant *slot = julia_pgv(ctx.emission_context, &ctx.emission_context.get_module(), "jl_branch_counts", profile->counts.data());
+        profile_counts = ctx.alias().constant.decorateInst(
+            ctx.builder.CreateAlignedLoad(getPointerTy(ctx.builder.getContext()), slot, Align(sizeof(void*)), "branch_counts"));
+        // not atomic, since precompile workers have one thread and FastISel can't select atomics
+        visitLine(ctx, profile_counts, ConstantInt::get(getInt64Ty(ctx.builder.getContext()), 1), "entrycnt", false,
+                  AtomicOrdering::NotAtomic);
+    }
+    else if (profile && profile->counts[0]) {
+        f->setEntryCount(profile->counts[0]);
+    }
+    if (ctx.emission_context.imaging_mode && use_branch_profile(true) && !llvm_inline)
+        f->addFnAttr(Attribute::NoInline);
+
     come_from_bb[0] = ctx.builder.GetInsertBlock();
 
     for (int label : branch_targets) {
@@ -10895,8 +11004,24 @@ static jl_llvm_functions_t
                 workstack.push_back(lname - 1);
                 if (ifnot == ifso)
                     br = ctx.builder.CreateBr(ifnot);
-                else
-                    br = ctx.builder.CreateCondBr(isfalse, ifnot, ifso);
+                else {
+                    MDNode *weights = nullptr;
+                    if (profile) {
+                        size_t idx = profile_index.lookup(cursor);
+                        if (profile_counts) {
+                            Value *counter = ctx.builder.CreateInBoundsGEP(
+                                getInt64Ty(ctx.builder.getContext()), profile_counts,
+                                ctx.builder.CreateAdd(ctx.builder.CreateZExt(isfalse, ctx.types().T_size),
+                                                      ConstantInt::get(ctx.types().T_size, idx)));
+                            visitLine(ctx, counter, ConstantInt::get(getInt64Ty(ctx.builder.getContext()), 1), "brcnt", false,
+                                      AtomicOrdering::NotAtomic);
+                        }
+                        else {
+                            weights = branch_profile_weights(ctx, profile->counts[idx + 1], profile->counts[idx]);
+                        }
+                    }
+                    br = ctx.builder.CreateCondBr(isfalse, ifnot, ifso, weights);
+                }
             }
 
             // Check if backwards branch
@@ -11848,6 +11973,11 @@ extern "C" void jl_init_llvm(void)
     // track, but it still solves its dataflow problem for every function.
     clopt = llvmopts.lookup("experimental-debug-variable-locations");
     if (clopt && clopt->getNumOccurrences() == 0 && jl_options.debug_level < 2)
+        cl::ProvidePositionalOption(clopt, "false", 1);
+
+    // A workload runs only part of a package, so don't optimize the rest for size.
+    clopt = llvmopts.lookup("pgso");
+    if (clopt && clopt->getNumOccurrences() == 0)
         cl::ProvidePositionalOption(clopt, "false", 1);
 
     clopt = llvmopts.lookup("time-passes");

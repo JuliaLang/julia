@@ -570,8 +570,11 @@ static int lookup_pointer(
         free(*frames);
         *frames = new_frames;
     }
+    int pc = 0;
+    bool missing_pc = false;
     for (int i = 0; i < n_frames; i++) {
         bool inlined_frame = i != n_frames - 1;
+        bool codeinst_frame = !fromC; // not inlined by the Julia optimizer
         DILineInfo info;
         if (!noInline) {
             info = inlineInfo.getFrame(i);
@@ -601,6 +604,7 @@ static int lookup_pointer(
                 if (semi_pos != std::string::npos) {
                     func_name = func_name.substr(0, semi_pos);
                     frame->ci = NULL; // Looked up on Julia side
+                    codeinst_frame = false;
                 }
             }
         }
@@ -618,11 +622,16 @@ static int lookup_pointer(
         }
         else if (info.Column > 0) {
             // See "DWARF column" in codegen.cpp: If any frame has nonzero
-            // column, it is a PC into the first (non-inlined) frame.  Move it
-            // there for sanity.
-            jl_frame_t *frame0 = &(*frames)[n_frames - 1];
-            assert((frame0->pc == 0 || frame0->pc == (int)info.Column) && "conflicting pcs");
-            frame0->pc = info.Column;
+            // column, it is a PC into the next frame that has its own
+            // CodeInstance.  Move it there for sanity.
+            assert((pc == 0 || pc == (int)info.Column) && "conflicting pcs");
+            pc = info.Column;
+        }
+        if (codeinst_frame) {
+            // without all of the pcs, the caller has to use these frames as they are
+            missing_pc |= pc == 0;
+            frame->pc = missing_pc ? 0 : pc;
+            pc = 0;
         }
         std::string file_name(info.FileName);
 

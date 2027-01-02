@@ -1128,6 +1128,13 @@ void jl_fprint_native_codeloc(ios_t *s, uintptr_t ip) JL_NOTSAFEPOINT
         jl_value_t *def = outer->ci->def;
         if (jl_is_abioverride(def))
             def = (jl_value_t*)((jl_abi_override_t*)def)->def;
+        int ninlined = n - 1; // number of frames that LLVM inlined
+        while (ninlined > 0 && frames[ninlined - 1].pc == 0)
+            ninlined--;
+        for (i = 0; i < ninlined; i++)
+            jl_safe_fprint_codeloc(s, frames[i].func_name ? frames[i].func_name : "unknown function",
+                                   frames[i].file_name ? frames[i].file_name : "(unknown file)",
+                                   frames[i].line, 0, frames[i].pc, 1);
         jl_fprint_debugloc(s, di, def, outer->pc, 0);
         for (i = 0; i < n; i++) {
             free(frames[i].func_name);
