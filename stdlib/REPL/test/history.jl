@@ -130,6 +130,27 @@ const HISTORY_SAMPLE_INCOMPLETE = """
             @test hist[1] == HistEntry(:julia, DateTime("2025-05-10T12:34:56"), "foo()", 1)
             close(hist)
         end
+        @testset "Entry added in two parts" begin
+            entry1 = "# time: 2025-05-10 12:34:56Z\n# mode: julia\n\tfoo()\n"
+            entry2 = "# time: 2025-05-10 12:40:00Z\n# mode: shell\n\tls α\n\tls β\n"
+            for n in 1:ncodeunits(entry2)-1
+                # The first part looks like a complete entry if it ends with a whole line of the content
+                n == ncodeunits(entry2) - ncodeunits("\tls β\n") && continue
+                part1, part2 = codeunits(entry2)[1:n], codeunits(entry2)[n+1:end]
+                write(hpath, entry1, part1)
+                hist = HistoryFile(hpath)
+                for _ in 1:2
+                    @test_logs update!(hist)
+                    @test length(hist) == 1
+                end
+                open(io -> write(io, part2), hpath, append=true)
+                @test_logs update!(hist)
+                @test hist == [
+                    HistEntry(:julia, DateTime("2025-05-10T12:34:56"), "foo()", 1),
+                    HistEntry(:shell, DateTime("2025-05-10T12:40:00"), "ls α\nls β", 2)]
+                close(hist)
+            end
+        end
     end
 
     @testset "History round trip" begin
