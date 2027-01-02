@@ -969,6 +969,42 @@ function _atthreads_dynamic_with_error(a)
 end
 @test_throws "user error in the loop body" _atthreads_dynamic_with_error(zeros(threadpoolsize(:default)))
 
+# collections without indexing: the error comes from the loop itself, not from its tasks (#45517)
+function _atthreads_count(itr)
+    inc = Threads.Atomic{Int}(0)
+    Threads.@threads for _ in itr
+        Threads.atomic_add!(inc, 1)
+    end
+    return inc[]
+end
+function _atthreads_static_count(itr)
+    inc = Threads.Atomic{Int}(0)
+    Threads.@threads :static for _ in itr
+        Threads.atomic_add!(inc, 1)
+    end
+    return inc[]
+end
+@testset "`@threads` over $(typeof(itr))" for itr in Any[
+        Set(1:3), Dict(1 => 2), zip(1:3, 4:6), (x for x in 1:3), (x for x in 1:3 if isodd(x)),
+        eachline(IOBuffer("a\nb")), Iterators.countfrom(1)]
+    for f in (_atthreads_count, _atthreads_static_count)
+        @test_throws ArgumentError f(itr)
+        @test_throws ["`$(typeof(itr))`", "`Threads.@threads :greedy`", "`collect`"] f(itr)
+    end
+end
+# types that are not arrays, but can be indexed
+struct IndexableNonArray45517 end
+Base.length(::IndexableNonArray45517) = 3
+Base.firstindex(::IndexableNonArray45517) = 5
+Base.getindex(::IndexableNonArray45517, i::Int) = 5 <= i <= 7 ? i : error("out of bounds")
+@testset "`@threads` over $(typeof(itr))" for itr in Any[
+        (1, 2, 3), (a=1, b=2, c=3), "abc", Core.svec(1, 2, 3), IndexableNonArray45517()]
+    @test _atthreads_count(itr) == _atthreads_static_count(itr) == 3
+end
+# nothing is indexed if there are no iterations
+@test _atthreads_count(Set{Int}()) == _atthreads_static_count(Set{Int}()) == 0
+@test _atthreads_count(zip(1:0, 1:0)) == _atthreads_static_count(zip(1:0, 1:0)) == 0
+
 ####
 # :greedy
 ###

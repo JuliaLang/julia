@@ -511,10 +511,23 @@ function _work_distribution_code()
     end
 end
 
+# The `:dynamic` and `:static` schedules index into the collection. Check this before any
+# task starts, so that the error can say what to do instead of a `MethodError` from each task.
+_check_indexable(items::Union{AbstractArray, Tuple}) = items
+function _check_indexable(items)
+    T = typeof(items)
+    hasmethod(firstindex, Tuple{T}) && return items
+    # The loop does not index into an empty collection.
+    Base.haslength(items) && length(items) == 0 && return items
+    throw(ArgumentError(LazyString("`Threads.@threads` cannot divide a `", T, "` among tasks, because it \
+        cannot be indexed by position (it has no `firstindex` method). Use `Threads.@threads :greedy`, or \
+        `collect` it into an array first.")))
+end
+
 function default_func(itr, lidx, lbody)
     work_dist = _work_distribution_code()
     quote
-        let items = $itr
+        let items = _check_indexable($itr)
         function threadsfor_fun(tid = 1)
             # Reads: items, tid. Defines: r, loop_first, loop_last.
             $work_dist
@@ -625,6 +638,11 @@ For example, the above conditions imply that:
 
 Without the scheduler argument, the exact scheduling is unspecified and varies across Julia
 releases. Currently, `:dynamic` is used when the scheduler is not specified.
+
+A `for` loop with the `:dynamic` or `:static` scheduler needs a collection that can be indexed
+by position (with `length`, `firstindex` and `getindex`), such as an array, a range or a tuple.
+For other iterators, such as a `Set`, a `Dict` or a `Channel`, use the `:greedy` scheduler, or
+`collect` the iterator first.
 
 !!! compat "Julia 1.5"
     The `schedule` argument is available as of Julia 1.5.
