@@ -1363,6 +1363,13 @@ end
             # at the ends of the history nothing changes
             ("\e<\ep", "é", 1),
             ("\en", "", 1),
+            # ^R at an older entry keeps the input in progress
+            ("wip$pageup\x12\x07$pagedown", "wip", 1), # ^G aborts the search
+            ("wip$pageup\x12\x03$pagedown", "wip", 1), # so does ^C
+            ("wip$pageup$pageup\x12\x07$pagedown$pagedown", "wip", 1), # in another mode
+            (";wip$pageup\x12\x07$pagedown", "wip", 2),
+            ("1$up\x12\x07$down", "1", 1),
+            ("wip$pageup$pageup\x12\r$pagedown$pagedown", "wip", 1), # select an entry
             # arrows search by the prefix before the cursor, in any mode
             ("$up", "2 + 2", 1),
             ("1$up", "1 + 1", 1),

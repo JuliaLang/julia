@@ -3117,8 +3117,12 @@ function history_search(mistate::MIState)
     termbuf = TerminalBuffer(IOBuffer())
     term = terminal(mistate)
     mimode = mode(mistate)
-    mimode.hist.last_mode = mimode
-    mimode.hist.last_buffer = copy(buffer(mistate))
+    hist = mimode.hist
+    # If an older entry is shown, these already hold the unfinished input
+    if hist.cur_idx == length(hist.history) + 1
+        hist.last_mode = mimode
+        hist.last_buffer = copy(buffer(mistate))
+    end
     mistate.mode_state[mimode] =
         deactivate(mimode, state(mistate), termbuf, term)
     prefix = if mimode.prompt_prefix isa Function
