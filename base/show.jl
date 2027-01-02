@@ -3393,13 +3393,16 @@ function alignment(io::IO, x::Pair)
     fullwidth = alignment_from_show(io, x)
     if !isdelimited(io, x) # i.e. use "=>" for display
         ctx = IOContext(io, :typeinfo => gettypeinfos(io, x)[1])
-        left = alignment_from_show(ctx, x.first)
-        left += 2 * !isdelimited(ctx, x.first) # for parens around p.first
-        left += !(get(io, :compact, false)::Bool) # spaces are added around "=>"
-        (left+1, fullwidth-left-1) # +1 for the "=" part of "=>"
-    else
-        (0, fullwidth) # as for x::Any
+        s = sprint(show, x.first, context=nocolor(ctx), sizehint=0) # as in show(io, x)
+        # The padding goes before the first line, so it can't align a "=>" on a later line
+        if !occursin('\n', s)
+            left = textwidth(s)
+            left += 2 * !isdelimited(ctx, x.first) # for parens around p.first
+            left += !(get(io, :compact, false)::Bool) # spaces are added around "=>"
+            return (left+1, fullwidth-left-1) # +1 for the "=" part of "=>"
+        end
     end
+    return (0, fullwidth) # as for x::Any
 end
 
 const undef_ref_str = "#undef"
