@@ -2232,6 +2232,36 @@ end
 # issue #33227
 @test Meta.isexpr(Meta.lower(Main, :((@label a; @goto a))), :thunk)
 
+# `finally` blocks are lowered to one copy for exceptions, and one for everything else.
+# Each needs its own labels.
+function label_in_finally(x, throws)
+    log = []
+    try
+        try
+            throws && error()
+        finally
+            x == 1 && @goto skip
+            push!(log, "not skipped")
+            @label skip
+            # not the same label `after` as the one below
+            Base.Experimental.@opaque(() -> (@goto after; @label after))()
+            x == 2 && @goto after
+            push!(log, "end")
+        end
+    catch
+    end
+    @label after
+    return log
+end
+for throws in (false, true)
+    @test label_in_finally(1, throws) == ["end"]
+    @test label_in_finally(2, throws) == ["not skipped"]
+end
+@test_throws "attempt to jump into catch or finally block" @eval function (f)
+    @goto l
+    try; f(); finally; f(); @label l; end
+end
+
 # issue #33250
 @test_loweringerror(:(f(b=b...)), "\"...\" expression cannot be used as keyword argument value")
 @test_loweringerror(:(f(;a=a,b=b...)), "\"...\" expression cannot be used as keyword argument value")

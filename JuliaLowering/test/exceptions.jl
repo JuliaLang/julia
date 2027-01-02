@@ -348,6 +348,65 @@ begin
 end
 """) == (1,2)
 
+# The code of a `finally` block is repeated, so that there is a copy for exceptions
+@testset "labels in finally" for eval_str in (jl_eval, fl_eval)
+    @testset "$body" for (body, log1, log2) in [
+            ("x == 2 && @goto e; p(1); @label e; p(2)", [1, 2], [2])
+            ("p(@label l begin; break l (@label m begin; x == 2 && break m 1; 2; end); end)", [2], [1])
+            # labels within the block, and outside of it
+            ("""@label l for i in 1:3
+                    try
+                    finally
+                        @label m for j in 1:3
+                            j == 2 && continue m
+                            p((i, j))
+                        end
+                        i == x && break l
+                        continue
+                    end
+                end""", [(1, 1), (1, 3)], [(1, 1), (1, 3), (2, 1), (2, 3)])
+            # labels of another function
+            ("""g = Base.Experimental.@opaque y -> (y == 2 && @goto after; p(1); @label after; p(2))
+                g(x)
+                x == 2 && @goto after
+                p(3)""", [1, 2, 3], [2])
+        ]
+        # The old lowering doesn't look for labels inside of the value of `break`
+        eval_str === fl_eval && contains(body, "break l (@label") && continue
+        @test eval_str(@newmod(), """
+            function f(x, throws)
+                log = []
+                p(y) = push!(log, y)
+                try
+                    try
+                        throws && error()
+                    finally
+                        $body
+                    end
+                catch
+                end
+                @label after
+                return log
+            end
+            [f(x, throws) for x in 1:2 for throws in (false, true)]""") == [log1, log1, log2, log2]
+    end
+
+    # They can't be jumped to from outside of the block
+    @test_throws "attempt to jump into catch or finally block" eval_str(@newmod(), """
+        function g(f); @goto l; try; f(); finally; f(); @label l; end; end""")
+    # The error is for the first copy, where the label has the name from the source
+    eval_str === fl_eval && @test_throws "cannot goto label \"l\"" fl_eval(@newmod(), """
+        function g(f); try; f(); finally; @goto l; try; @label l; catch; end; end; end""")
+
+    # The type of a variable is repeated for each assignment
+    @test eval_str(@newmod(), """
+        let
+            x::(@label l begin; break l Int; end) = 1
+            x = 2.0
+            x
+        end""") === 2
+end
+
 @testset "continue/break and finally" for maybe_catch in ("", "catch _", "catch _\nelse")
     # break value should be evaluated before finally
     @test JuliaLowering.include_string(test_mod, """
@@ -653,19 +712,18 @@ end
             v
         end
         """) == []
-        # broken in flisp, will be broken in JL: finally blocks are cloned
-        # @test run(test_mod, """let v = []
-        #     try
-        #     catch e
-        #     else
-        #     finally
-        #         @goto lab
-        #         push!(v, 1)
-        #         @label lab
-        #     end
-        #     v
-        # end
-        # """) == []
+        @test run(test_mod, """let v = []
+            try
+            catch e
+            else
+            finally
+                @goto lab
+                push!(v, 1)
+                @label lab
+            end
+            v
+        end
+        """) == []
     end
 
 end
