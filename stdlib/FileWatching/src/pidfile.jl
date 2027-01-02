@@ -38,6 +38,7 @@ Optional keyword arguments:
      Or 25x longer if `refresh` is overridden to 0 to disable lock refreshing.
      By default this is disabled (`stale_age` = 0), but a typical recommended value would be about 3-5x an
      estimated normal completion time.
+     While it is deleted, there is a second pidfile `at * ".stale"`.
  - `refresh`: Keeps a lock from becoming stale by updating the mtime every interval of time that passes.
      By default, this is set to `stale_age/2`, which is the recommended value.
  - `wait`: If true, block until we get the lock, if false, raise error if lock fails.
@@ -208,6 +209,25 @@ function stale_pidfile(path::String, stale_age::Real, refresh::Real)
 end
 
 """
+    tryrm_stale_pidfile(path::String, stale_age::Real, refresh::Real)
+
+Helper function for `open_exclusive` that tries to remove a pidfile if it is stale.
+Return `false` if it isn't, or if `path * ".stale"` is locked, normally by a process that is just
+removing it. Otherwise return `true`, or an `IOError` if the file can't be removed.
+"""
+function tryrm_stale_pidfile(path::String, stale_age::Real, refresh::Real)
+    stale_pidfile(path, stale_age, refresh) || return false
+    # Several processes can find the same file stale. When one of them has removed it, the file at
+    # `path` can be the new lock file of another. So take a second lock for the removal, and check
+    # again when we have it: the others that found the file stale need that lock to remove it, too.
+    removed = trymkpidlock(path * ".stale"; stale_age) do
+        stale_pidfile(path, stale_age, refresh) && tryrmopenfile(path)
+    end
+    removed === false || @warn "attempting to remove probably stale pidfile" path=path
+    return removed
+end
+
+"""
     tryopen_exclusive(path::String, mode::Integer = 0o444) :: Union{Void, File}
 
 Try to create a new file for read-write advisory-exclusive access,
@@ -246,10 +266,7 @@ function open_exclusive(path::String;
     file === nothing || return file
     if !wait
         if file === nothing && stale_age > 0
-            if stale_age > 0 && stale_pidfile(path, stale_age, refresh)
-                @warn "attempting to remove probably stale pidfile" path=path
-                tryrmopenfile(path)
-            end
+            tryrm_stale_pidfile(path, stale_age, refresh)
             file = tryopen_exclusive(path, mode)
         end
         if file === nothing
@@ -295,12 +312,10 @@ function open_exclusive(path::String;
             timeout isa Timer && close(timeout)
             watch isa FileMonitor && close(watch)
         end
-        if stale_age > 0 && stale_pidfile(path, stale_age, refresh)
-            # if the file seems stale, try to remove it before attempting again
-            # set stale_age to zero so we won't attempt again, even if the attempt fails
+        # if the file seems stale, try to remove it before attempting again
+        if stale_age > 0 && tryrm_stale_pidfile(path, stale_age, refresh) isa IOError
+            # it can't be removed, so set stale_age to zero to not try (and warn) again
             stale_age -= stale_age
-            @warn "attempting to remove probably stale pidfile" path=path
-            tryrmopenfile(path)
         end
     end
 end

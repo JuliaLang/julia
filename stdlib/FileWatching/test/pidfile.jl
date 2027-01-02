@@ -14,6 +14,12 @@ end
 Base.pipe_reader(io::MemoryFile) = io.io
 Base.Filesystem.mtime(io::MemoryFile) = io.mtime
 
+# calls `f` for each warning
+struct OnWarn <: Base.CoreLogging.AbstractLogger; f::Function; end
+Base.CoreLogging.handle_message(l::OnWarn, args...; kwargs...) = l.f()
+Base.CoreLogging.shouldlog(::OnWarn, args...) = true
+Base.CoreLogging.min_enabled_level(::OnWarn) = Base.CoreLogging.Warn
+
 # set the process umask so we can test the behavior of
 # open mask without interference from parent's state
 # and create a test environment temp directory
@@ -383,6 +389,31 @@ end
     @test samefile(stat(lockf2.fd), stat("pidfile-2"))
     @test close(lockf2)
     @test !ispath("pidfile-2")
+end
+
+@testset "stale lock break and a new owner" begin
+    function stale_lock(path)
+        f = Pidfile.tryopen_exclusive(path)
+        futime(f, 0.0, 0.0)
+        close(f)
+    end
+    # Another process gets the lock just after the first check.
+    # The first warning is about "pidfile-3.stale".
+    stale_lock("pidfile-3")
+    stale_lock("pidfile-3.stale")
+    owner = nothing
+    logger = OnWarn(() -> owner === nothing && (rm("pidfile-3"); owner = mkpidlock("pidfile-3")))
+    waiter = @async Base.CoreLogging.with_logger(() -> mkpidlock("pidfile-3", stale_age=1), logger)
+    @test timedwait(() -> owner !== nothing, 60) === :ok
+    @test close(owner) # its file is still there
+    @test close(fetch(waiter))
+
+    # Another process gets the lock after the removal, and is killed.
+    stale_lock("pidfile-3")
+    killed = false
+    logger = OnWarn(() -> killed || (killed = true; stale_lock("pidfile-3")))
+    waiter = @async Base.CoreLogging.with_logger(() -> mkpidlock("pidfile-3", stale_age=1), logger)
+    @test timedwait(() -> istaskdone(waiter), 60) === :ok && close(fetch(waiter))
 end
 
 end; end # cd(tempdir)
