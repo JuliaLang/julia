@@ -667,6 +667,7 @@ end
         end
         ti = typeintersect(widev, t)
         valid_as_lattice(ti, true) || return Bottom
+        isa(unwrap_unionall(ti), DataType) || return ti
         return PartialOpaque(ti, v.env, v.parent, v.source)
     elseif isa(v, PartialTask)
         has_free_typevars(t) && return v

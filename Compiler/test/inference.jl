@@ -9667,4 +9667,12 @@ end
 f_po_pt(cond::Bool) = cond ? (Base.Experimental.@opaque (y::Int) -> y + 1) : Task(() -> 1)
 @test only(code_typed(f_po_pt, (Bool,)))[2] == Union{Core.OpaqueClosure{Tuple{Int}}, Task}
 
+# `tmeet` of `PartialOpaque` with a `Union`
+function f_po_union(x::Any)
+    oc = Base.Experimental.@opaque (y::Int) -> x
+    oc2 = oc::Union{Core.OpaqueClosure{Tuple{Int}, Int}, Core.OpaqueClosure{Tuple{Int}, Float64}}
+    return oc2(1)
+end
+@test only(code_typed(f_po_union, (Any,)))[2] === Any
+
 end # module inference
