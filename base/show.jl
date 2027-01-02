@@ -656,31 +656,36 @@ function print_without_params(@nospecialize(x))
     return isa(b, DataType) && b.name.wrapper === x
 end
 
-function io_has_tvar_name(io::IOContext, name::Symbol, @nospecialize(x))
-    for (key, val) in io.dict
-        if key === :unionall_env && val isa TypeVar && val.name === name && has_typevar(x, val)
-            return true
-        end
+function has_free_typevar_name(@nospecialize(x), name::Symbol)
+    for v in find_free_typevars(x)
+        v isa TypeVar && v.name === name && return true
     end
     return false
 end
-io_has_tvar_name(io::IO, name::Symbol, @nospecialize(x)) = false
 
-# Take the outermost type variable off `x`, to be shown in the same `where` clause as those in
-# `wheres`. If its name is `_`, or taken by one of `wheres` or by another type variable of `x`
-# that `io` has in its `:unionall_env`, rename it: a method definition cannot repeat a name.
-function open_unionall(io::IO, x::UnionAll, wheres::Vector{TypeVar})
-    var = x.var
-    taken(name::Symbol) = io_has_tvar_name(io, name, x) || any(v -> v.name === name, wheres)
-    if var.name === :_ || taken(var.name)
-        counter = 1
-        while taken(Symbol(var.name, counter))
+# Take the outer `where`s off `x`, and return their variables and the body. A variable is
+# renamed if it would capture another one with the same name that is free in `x`, whether
+# that one belongs to a `where` around `x` or to none. The name `_` is always replaced,
+# since it can't be used as a value.
+function unwrap_wheres(@nospecialize(x))
+    wheres = TypeVar[]
+    while x isa UnionAll
+        var = x.var
+        name = var.name
+        counter = 0
+        while name === :_ || has_free_typevar_name(x, name)
             counter += 1
+            name = Symbol(var.name, counter)
         end
-        newvar = TypeVar(Symbol(var.name, counter), var.lb, var.ub)
-        return newvar, x{newvar}
+        if counter == 0
+            x = x.body
+        else
+            var = TypeVar(name, var.lb, var.ub)
+            x = x{var}
+        end
+        push!(wheres, var)
     end
-    return var, x.body
+    return wheres, x
 end
 
 modulesof!(s::Set{Module}, x::TypeVar) = modulesof!(s, x.ub)
@@ -956,6 +961,9 @@ function show_typealias(io::IO, name::GlobalRef, env::SimpleVector, wheres::Vect
     nothing
 end
 
+# When `x` is printed as an alias with the parameters `env`, some variables need a `where`
+# after it. Return these variables, and the parameters. Variables with clashing names are
+# renamed in both.
 function make_wheres(io::IO, env::SimpleVector, @nospecialize(x::Type))
     seen = IdSet()
     wheres = TypeVar[]
@@ -983,7 +991,16 @@ function make_wheres(io::IO, env::SimpleVector, @nospecialize(x::Type))
             pushfirst!(wheres, p)
         end
     end
-    return wheres
+    isempty(wheres) && return wheres, env
+    # put the parameters into a type, so that renaming a variable also reaches the bounds of
+    # the others
+    params = Tuple{Any[Val{p} for p in env]...}
+    for i = length(wheres):-1:1
+        params = UnionAll(wheres[i], params)
+    end
+    wheres, params = unwrap_wheres(params)
+    env = Any[(p::DataType).parameters[1] for p in (params::DataType).parameters]
+    return wheres, Core.svec(env...)
 end
 
 function show_wheres(io::IO, wheres::Vector{TypeVar})
@@ -1003,8 +1020,8 @@ end
 function show_typealias(io::IO, @nospecialize(x::Type))
     alias = make_typealias(x, io)
     alias === nothing && return false
-    wheres = make_wheres(io, alias[2], x)
-    show_typealias(io, alias[1], alias[2], wheres)
+    wheres, env = make_wheres(io, alias[2], x)
+    show_typealias(io, alias[1], env, wheres)
     show_wheres(io, wheres)
     return true
 end
@@ -1155,16 +1172,14 @@ function show_unionaliases(io::IO, x::Union)
     end
     if first && !tvar && length(aliases) == 1
         alias = aliases[1]
-        env = alias[2]::SimpleVector
-        wheres = make_wheres(io, env, alias[3])
+        wheres, env = make_wheres(io, alias[2]::SimpleVector, alias[3])
         show_typealias(io, alias[1], env, wheres)
         show_wheres(io, wheres)
     else
         for alias in aliases
             print(io, first ? "Union{" : ", ")
             first = false
-            env = alias[2]::SimpleVector
-            wheres = make_wheres(io, env, alias[3])
+            wheres, env = make_wheres(io, alias[2]::SimpleVector, alias[3])
             show_typealias(io, alias[1], env, wheres)
             show_wheres(io, wheres)
         end
@@ -1260,12 +1275,9 @@ function _show_type(io::IO, @nospecialize(x::Type))
         return
     end
 
-    x = x::UnionAll
-    wheres = TypeVar[]
+    wheres, x = unwrap_wheres(x::UnionAll)
     let io = IOContext(io)
-        while x isa UnionAll
-            var, x = open_unionall(io, x, wheres)
-            push!(wheres, var)
+        for var in wheres
             io = IOContext(io, :unionall_env => var)
         end
         if x isa DataType
@@ -3029,13 +3041,11 @@ function show_tuple_as_call(out::IO, name::Symbol, sig::Type;
         print(out, demangle ? demangle_function_name(name) : name, "(...)")
         return
     end
-    tv = TypeVar[]
+    tv, sig = unwrap_wheres(sig)
     buf = IOBuffer()
     io = IOContext(buf, out)
     env_io = io
-    while isa(sig, UnionAll)
-        var, sig = open_unionall(env_io, sig, tv)
-        push!(tv, var)
+    for var in tv
         env_io = IOContext(env_io, :unionall_env => var)
     end
     n = 1

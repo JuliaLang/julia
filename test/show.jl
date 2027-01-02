@@ -2802,6 +2802,42 @@ end
 
 
 is_juliarepr(x) = eval(Meta.parse(repr(x))) == x
+
+# The variable of a `where` is renamed if another one with the same name is used inside of it
+@testset "typevars with clashing names" begin
+    T, T′, T1 = TypeVar(:T), TypeVar(:T), TypeVar(:T1)
+    T″, S = TypeVar(:T, Ref{T}), TypeVar(:S, Ref{T′})
+    for (ty, str) in Pair{Any,String}[
+            UnionAll(T′, Ref{Pair{T,T′}}) => "Ref{Pair{T, T1}} where T1",
+            UnionAll(T′, Ref{Tuple{T,T1,T′}}) => "Ref{Tuple{T, T1, T2}} where T2",
+            # type aliases
+            UnionAll(T′, Vector{Pair{T,T′}}) => "Vector{Pair{T, T1}} where T1",
+            UnionAll(T′, Vector{Tuple{T,T1,T′}}) => "Vector{Tuple{T, T1, T2}} where T2",
+            UnionAll(T′, UnionAll(S, Vector{Tuple{T,S}})) =>
+                "Vector{Tuple{T, S}} where {T1, S<:Ref{T1}}",
+            UnionAll(T″, Vector{Tuple{T″,T″}}) => "Vector{Tuple{T1, T1}} where T1<:Ref{T}",
+            Union{Nothing, UnionAll(T′, Vector{Pair{T,T′}})} =>
+                "Union{Nothing, Vector{Pair{T, T1}} where T1}",
+            Union{Nothing, UnionAll(T′, StridedVector{Pair{T,T′}})} =>
+                "Union{Nothing, StridedVector{Pair{T, T1}} where T1}",
+        ]
+        @test repr(ty) == str
+        # the other variable can also belong to an outer `where`
+        @test repr(UnionAll(T1, UnionAll(T, Pair{Pair{T,T1},ty}))) ==
+            "Pair{Pair{T, T1}, $str} where {T1, T}"
+        @test is_juliarepr(UnionAll(T1, UnionAll(T, ty)))
+    end
+    @test repr(UnionAll(T, UnionAll(T′, Vector{Pair{T,T′}}))) ==
+        "Vector{Pair{T, T1}} where {T, T1}"
+    @test repr(UnionAll(T, Union{Vector{Int}, Vector{T}})) == "Union{Vector{$Int}, Vector{T}} where T"
+    let x = TypeVar(:_)
+        @test repr(UnionAll(x, Vector{Pair{x,x}})) == "Vector{Pair{_1, _1}} where _1"
+    end
+    PairVector{S} = Vector{Pair{S,T}} where {T}
+    f(x::PairVector{T}, y::T) where {T} = 1
+    @test occursin("(x::Vector{Pair{T, T1}} where T1, y::T) where T", repr(only(methods(f))))
+end
+
 @testset "unionall types" begin
     X = TypeVar(gensym())
     Y = TypeVar(gensym(), Ref, Ref)
