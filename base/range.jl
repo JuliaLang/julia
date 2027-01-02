@@ -229,7 +229,12 @@ end
 # Stop and length as the only argument
 function range_stop_length(a, len::Integer)
     step = oftype(a - a, 1) # assert that step is representable
-    start = _range_wrapping_sub(a, len - oneunit(len))
+    if len isa Unsigned && iszero(len)
+        # `len - oneunit(len)` would wrap around
+        start = _range_wrapping_add(_range_wrapping_sub(a, len), oneunit(len))
+    else
+        start = _range_wrapping_sub(a, len - oneunit(len))
+    end
     if start isa Signed
         # overflow in recomputing length from stop is okay
         return UnitRange(start, oftype(start, a))
@@ -240,8 +245,11 @@ end
 # Start and length as the only argument
 function range_start_length(a, len::Integer)
     step = oftype(a - a, 1) # assert that step is representable
-    stop = _range_wrapping_add(a, len - oneunit(len))
+    # `len - oneunit(len)` would wrap around if `len` is an unsigned zero
+    unsigned_zero = len isa Unsigned && iszero(len)
+    stop = _range_wrapping_add(a, unsigned_zero ? len : len - oneunit(len))
     if stop isa Signed
+        unsigned_zero && (stop = _range_wrapping_sub(stop, oneunit(len)))
         # overflow in recomputing length from stop is okay
         return UnitRange(oftype(stop, a), stop)
     end
