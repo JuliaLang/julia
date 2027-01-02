@@ -838,15 +838,19 @@ if Sys.ARCH === :x86_64 || occursin(ix86, string(Sys.ARCH))
     code_native(buf, linear_foo, (), syntax = :att, debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test occursin(rgx, output)
+    # the directive has to name the syntax that the instructions are in
+    @test occursin(".att_syntax", output)
 
     #test that the code output is intel syntax by checking it has no occurrences of '%'
     code_native(buf, linear_foo, (), syntax = :intel, debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test !occursin(rgx, output)
+    @test occursin(".intel_syntax noprefix", output)
 
     code_native(buf, linear_foo, (), debuginfo = :none)
     output = replace(String(take!(buf)), r"#[^\r\n]+" => "")
     @test !occursin(rgx, output)
+    @test occursin(".intel_syntax noprefix", output)
     @test_throws "'debuginfo' must be either :source or :none" code_native(buf, linear_foo, (), debuginfo = :bad)
     @test_throws "'syntax' must be either :intel or :att" code_native(buf, linear_foo, (), syntax = :bad)
 
