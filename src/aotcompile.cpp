@@ -1633,6 +1633,7 @@ struct ShardTimers {
 namespace {
 struct AOTOutputs {
     SmallVector<char, 0> unopt, opt, obj, asm_;
+    bool has_errors = false; // LLVM reported errors, so the output is wrong
 };
 }  // anonymous namespace
 
@@ -1794,6 +1795,7 @@ static AOTOutputs add_output_impl(Module &M, TargetMachine &SourceTM, ShardTimer
         timers.asm_.stopTimer();
     }
 
+    out.has_errors = hasLLVMErrors(M.getContext());
     return out;
 }
 
@@ -2267,7 +2269,8 @@ static unsigned compute_image_shard_count(const ModuleInfo &info, unsigned worke
 
 jl_emission_params_t default_emission_params = { 1 };
 
-static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
+// Returns false, and writes no files, if LLVM reported errors.
+static bool jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fname,
                            const char *unopt_bc_fname, const char *obj_fname,
                            const char *asm_fname, ios_t *z, uint32_t checksum,
                            const char *unpack_func, jl_emission_params_t *params,
@@ -2276,6 +2279,8 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
     // `data` is deleted when the text outputs finish compiling, well before
     // the metadata module is built, so take what the coverage table needs now.
     auto coverage_entries = std::move(data->jl_coverage_entries);
+    // Its context also records errors from before this, such as from linking `llvmcall` modules.
+    bool has_errors = hasLLVMErrors(dataM.getContext());
 
     // We don't want to use MCJIT's target machine because
     // it uses the large code model and we may potentially
@@ -2623,6 +2628,12 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         metadata_outputs = compile(metadataM, "data", 1, 1, nullptr, [](Module &) {});
     }
 
+    for (auto *outputs : {&sysimg_outputs, &data_outputs, &metadata_outputs})
+        for (auto &out : *outputs)
+            has_errors |= out.has_errors;
+    if (has_errors)
+        return false;
+
     {
         JL_TIMING(NATIVE_AOT, NATIVE_Write);
 
@@ -2652,6 +2663,7 @@ static void jl_dump_native_locked(jl_native_code_desc_t *data, const char *bc_fn
         WRITE_ARCHIVE(asm_fname, asm_, "", ".s");
 #undef WRITE_ARCHIVE
     }
+    return true;
 }
 
 // takes the running content that has collected in the shadow module and dump it to disk
@@ -2676,16 +2688,19 @@ jl_dump_native_impl(void *native_code, const char *bc_fname, const char *unopt_b
 
     // We can destroy the LLVM context earlier if we own ThreadSafeModule and
     // ThreadSafeContext.
+    bool success;
     if (data->TSM_ref == &data->TSM) {
-        jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                              checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
+        success = jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
+                                        checksum, unpack_func, params, *data->TSM.getModuleUnlocked());
     }
     else {
-        data->TSM_ref->withModuleDo([&](Module &dataM) {
-            jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
-                                  checksum, unpack_func, params, dataM);
+        success = data->TSM_ref->withModuleDo([&](Module &dataM) {
+            return jl_dump_native_locked(data, bc_fname, unopt_bc_fname, obj_fname, asm_fname, z,
+                                         checksum, unpack_func, params, dataM);
         });
     }
+    if (!success)
+        jl_error("LLVM reported errors while generating native code");
 }
 
 

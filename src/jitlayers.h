@@ -83,6 +83,14 @@ void addTargetPasses(legacy::PassManagerBase *PM, const Triple &triple, TargetIR
 GlobalVariable *jl_emit_RTLD_DEFAULT_var(Module *M) JL_NOTSAFEPOINT;
 DataLayout jl_create_datalayout(TargetMachine &TM) JL_NOTSAFEPOINT;
 
+// Whether LLVM reported an error for any module in this context (see LLVMContext::diagnose).
+// LLVM prints the error and then continues, so whoever runs its passes has to check for this:
+// the code they emit is wrong, and must not be run or saved.
+static inline bool hasLLVMErrors(const LLVMContext &Ctx) JL_NOTSAFEPOINT
+{
+    return Ctx.getDiagHandlerPtr()->HasErrors;
+}
+
 // RAII scope for running in the architectural default fp environment.
 struct jl_fpctrl_default_scope {
     uint64_t saved;
