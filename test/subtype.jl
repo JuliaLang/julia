@@ -1325,6 +1325,13 @@ call_nondiagonal(x, y, z) = nondiagonal(x[]::Int, y::Vector{Tuple{Integer}}, z[]
 # but two occurrences in the same bound do
 @testintersect(Tuple{Vector{Tuple{Integer,Integer}}, Any}, Tuple{Vector{<:Tuple{T,T}}, Int} where T, Bottom)
 
+# The union has two members, but `T` still occurs only once in `Tuple{T}`
+let V = Vector{Union{Tuple{Int},Tuple{Char}}}, S = Tuple{Vector{<:Tuple{T}},Int} where T
+    @test Tuple{V,Int} <: S
+    @test typeintersect(Tuple{V,Any}, S) == Tuple{V,Int}
+    @test typeintersect(S, Tuple{V,Any}) == Tuple{V,Int}
+end
+
 
 let S = ccall(:jl_new_unionall, Any, (Any, Any), TypeVar(:T), Any),
     VS = TypeVar(:T),
