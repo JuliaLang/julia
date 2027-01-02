@@ -409,6 +409,26 @@ end
     @test x == 3.0
 end
 
+@testset "exact numbers of different types (#58188)" begin
+    # the plain operations give a result for these, but `promote` throws
+    for (x, y) in ((-1, UInt(1)), (UInt(1), -1), (Int8(-2), 0x0001), (0x01, Int8(-2)))
+        @test_throws InexactError promote(x, y)
+        for op in (:+, :-, :*, :/, :(==), :!=, :<, :<=, :>, :>=, :cmp, :rem, :min, :max, :minmax, :atan)
+            @test @eval(@fastmath $op($x, $y)) === @eval($op($x, $y))
+        end
+        for op in (:+, :*, :min, :max)
+            @test @eval(@fastmath $op($x, $y, $x)) === @eval($op($x, $y, $x))
+            @test @eval(@fastmath $op($x, $y, $x, $y)) === @eval($op($x, $y, $x, $y))
+        end
+    end
+    @test @fastmath(-1//2 < UInt(1))
+    @test @fastmath(UInt(4)^(-1//2)) === 0.5
+    @test @fastmath((1 - im) * UInt(1)) === (1 - im) * UInt(1)
+    @test @fastmath(minimum(Integer[UInt(1), -1])) === -1
+    # with a floating-point number, all arguments are still promoted
+    @test @fastmath(-1 + UInt(1) + 1.5f0) === 1.5f0
+end
+
 # fastmath functions that are nothrow should be removable if unused
 @testset "fastmath functions are removable if unused" begin
     for T in (Float32, Float64)

@@ -255,6 +255,15 @@ end
 
 # fall-back implementations and type promotion
 
+# integers and numbers made of integers, which have no fast-math implementations
+const ExactNumber = Union{Integer, Rational, Complex{<:Union{Integer, Rational}}}
+
+# Call `op_fast` on numbers of different types after promoting them. Don't promote if all
+# of them are exact, since `op` may have a method for their types that gives a result where
+# promotion throws an error, for example for `-1 < UInt(1)` (#58188).
+call_promoted(op_fast, op, xs::Number...) = op_fast(promote(xs...)...)
+call_promoted(op_fast, op, xs::ExactNumber...) = op(xs...)
+
 for op in (:abs, :abs2, :conj, :inv, :sign)
     op_fast = fast_op[op]
     @eval begin
@@ -270,7 +279,7 @@ for op in (:-, :/, :(==), :!=, :<, :<=, :cmp, :rem, :minmax)
         $op_fast(xs...) = $op(xs...)
         # type promotion
         $op_fast(x::Number, y::Number, zs::Number...) =
-            $op_fast(promote(x,y,zs...)...)
+            call_promoted($op_fast, $op, x, y, zs...)
         # fall-back implementation that applies after promotion
         $op_fast(x::T,ys::T...) where {T<:Number} = $op(x,ys...)
     end
@@ -284,7 +293,7 @@ for op in (:+, :*, :min, :max)
         $op_fast(x, y) = $op(x, y)
         # type promotion
         $op_fast(x::Number, y::Number) =
-            $op_fast(promote(x,y)...)
+            call_promoted($op_fast, $op, x, y)
         # fall-back implementation that applies after promotion
         $op_fast(x::T,y::T) where {T<:Number} = $op(x,y)
         # note: these definitions must not cause a dispatch loop when +(a,b) is
@@ -296,7 +305,7 @@ for op in (:+, :*, :min, :max)
         # definitions down to avoid losing type information.
         # type promotion
         $op_fast(a::Number, b::Number, c::Number, xs::Number...) =
-            $op_fast(promote(a,b,c,xs...)...)
+            call_promoted($op_fast, $op, a, b, c, xs...)
         # fall-back implementation that applies after promotion
         $op_fast(a::T, b::T, c::T, xs::T...) where {T<:Number} = (@inline; afoldl($op_fast, ($op_fast)(($op_fast)(a,b),c), xs...))
     end
@@ -399,7 +408,7 @@ for f in (:^, :atan, :log)
         # fall-back implementation for non-numeric types
         $f_fast(x, y) = $f(x, y)
         # type promotion
-        $f_fast(x::Number, y::Number) = $f_fast(promote(x, y)...)
+        $f_fast(x::Number, y::Number) = call_promoted($f_fast, $f, x, y)
         # fall-back implementation that applies after promotion
         $f_fast(x::T, y::T) where {T<:Number} = $f(x, y)
     end
