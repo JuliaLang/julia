@@ -337,6 +337,12 @@ function replace(str::AnnotatedString, pat_f::Pair...; count=typemax(Int))
     read(seekstart(out), AnnotatedString)
 end
 
+replace(out::AnnotatedIOBuffer, str::SubString{<:AnnotatedString}, pat_f::Pair...; count=typemax(Int)) =
+    replace(out, AnnotatedString(str), pat_f...; count)
+
+replace(str::SubString{<:AnnotatedString}, pat_f::Pair...; count=typemax(Int)) =
+    replace(AnnotatedString(str), pat_f...; count)
+
 # Printing
 
 function printstyled end

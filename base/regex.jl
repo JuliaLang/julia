@@ -453,25 +453,26 @@ function match(re::Regex, str::DenseUTF8String, idx::Integer,
     return result
 end
 
-function _annotatedmatch(m::RegexMatch{S}, str::AnnotatedString{S}) where {S<:AbstractString}
-    RegexMatch{AnnotatedString{S}}(
-        (@inbounds raw_substring(str, m.match.offset + 1, m.match.ncodeunits)),
-        Union{Nothing,SubString{AnnotatedString{S}}}[
-            if !isnothing(cap)
-                (@inbounds raw_substring(str, cap.offset + 1, cap.ncodeunits))
-            end for cap in m.captures],
-        m.offset, m.offsets, m.regex)
+# `m` is a match in `unannotate(str)`. Use its offsets, which are relative to `str`, and not
+# those of its substrings, which are relative to their parent.
+function _annotatedmatch(m::RegexMatch, str::Union{AnnotatedString, SubString{<:AnnotatedString}})
+    mat = @inbounds raw_substring(str, m.offset, m.match.ncodeunits)
+    captures = Union{Nothing,typeof(mat)}[
+        if !isnothing(cap)
+            @inbounds raw_substring(str, offset, cap.ncodeunits)
+        end for (cap, offset) in zip(m.captures, m.offsets)]
+    RegexMatch(mat, captures, m.offset, m.offsets, m.regex)
 end
 
-function match(re::Regex, str::AnnotatedString)
-    m = match(re, str.string)
+function match(re::Regex, str::Union{AnnotatedString, SubString{<:AnnotatedString}})
+    m = match(re, unannotate(str))
     if !isnothing(m)
         _annotatedmatch(m, str)
     end
 end
 
-function match(re::Regex, str::AnnotatedString, idx::Integer, add_opts::UInt32=UInt32(0))
-    m = match(re, str.string, idx, add_opts)
+function match(re::Regex, str::Union{AnnotatedString, SubString{<:AnnotatedString}}, idx::Integer, add_opts::UInt32=UInt32(0))
+    m = match(re, unannotate(str), idx, add_opts)
     if !isnothing(m)
         _annotatedmatch(m, str)
     end
@@ -739,6 +740,8 @@ struct RegexMatchIterator{S <: AbstractString}
         new{String}(regex, String(string), ovr)
     RegexMatchIterator(regex::Regex, string::AnnotatedString, ovr::Bool=false) =
         new{AnnotatedString{String}}(regex, AnnotatedString(String(string.string), string.annotations), ovr)
+    RegexMatchIterator(regex::Regex, string::SubString{<:AnnotatedString}, ovr::Bool=false) =
+        RegexMatchIterator(regex, AnnotatedString(string), ovr)
 end
 compile(itr::RegexMatchIterator) = (compile(itr.regex); itr)
 eltype(::Type{<:RegexMatchIterator}) = RegexMatch

@@ -124,6 +124,9 @@ AnnotatedChar(c::AbstractChar, annots) =
 AnnotatedString(s::AnnotatedString, annots::Vector{RegionAnnotation}) =
     AnnotatedString(s.string, vcat(s.annotations, annots))
 
+AnnotatedString(s::SubString{<:AnnotatedString}, annots::Vector{RegionAnnotation}) =
+    AnnotatedString(AnnotatedString(s), annots)
+
 AnnotatedChar(c::AnnotatedChar, annots::Vector{Annotation}) =
     AnnotatedChar(c.char, vcat(c.annotations, Vector{Annotation}(annots)))
 
@@ -133,6 +136,7 @@ String(s::AnnotatedString{String}) = s.string
 ## Conversion/promotion ##
 
 convert(::Type{AnnotatedString}, s::AnnotatedString) = s
+convert(::Type{AnnotatedString}, s::SubString{<:AnnotatedString}) = AnnotatedString(s)
 convert(::Type{AnnotatedString{S}}, s::S) where {S <: AbstractString} =
     AnnotatedString(s, Vector{RegionAnnotation}())
 convert(::Type{AnnotatedString}, s::S) where {S <: AbstractString} =
