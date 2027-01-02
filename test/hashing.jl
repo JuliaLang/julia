@@ -232,6 +232,15 @@ end
 # issue #20744
 @test hash(:c, hash(:b, hash(:a))) != hash(:a, hash(:b, hash(:c)))
 
+@testset "one-argument hash agrees with the two-argument method: $(repr(x))" for x in (:a, Symbol(""), "a", 1, [1], Int)
+    @test hash(x) === hash(x, Base.HASH_SEED)
+    # `WeakRef` only forwards the two-argument method to its value
+    @test isequal(WeakRef(x), x)
+    @test hash(WeakRef(x)) === hash(x)
+    @test haskey(Dict(x => 1), WeakRef(x))
+    @test haskey(Dict(WeakRef(x) => 1), x)
+end
+
 # issue #5849, objectid of types
 @test Vector === (Array{T,1} where T)
 @test (Pair{A,B} where A where B) !== (Pair{A,B} where B where A)

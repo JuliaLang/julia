@@ -1190,6 +1190,17 @@ Dict(1 => rand(2,3), 'c' => "asdf") # just make sure this does not trigger a dep
     @test wkd == WeakKeyDict(A=>2, B=>3, C=>4)
     @test get!(()->5, wkd, [1.0]) == 2
 
+    # `Symbol` keys
+    wkd = WeakKeyDict(:a=>1, :b=>2)
+    @test wkd == WeakKeyDict(:b=>2, :a=>1)
+    @test haskey(wkd, :a)
+    @test wkd[:a] == 1
+    @test get!(wkd, :a, 3) == 1
+    wkd[:a] = 4
+    @test length(wkd) == 2
+    @test pop!(wkd, :a) == 4
+    @test isempty(delete!(wkd, :b))
+
     GC.@preserve A B C D nothing
 end
 
