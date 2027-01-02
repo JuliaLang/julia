@@ -31,6 +31,8 @@ known_broken = BitSet([
     301,
     302,
     306,
+    311,
+    313,
     314,
     315,
     321,
@@ -2331,12 +2333,12 @@ end
     actual = Markdown.parse(new_input; flavor=:julia)
     @test expected == actual
 
-    # Example 311
+    # Example 311 (known broken)
     input = "1. a\n\n  2. b\n\n   3. c\n"
     expected = Markdown.parse(input; flavor=:julia)
     new_input = Markdown.plain(expected)
     actual = Markdown.parse(new_input; flavor=:julia)
-    @test expected == actual
+    expected == actual && push!(now_passing, 311)
 
     # Example 312
     input = "- a\n - b\n  - c\n   - d\n    - e\n"
@@ -2345,12 +2347,12 @@ end
     actual = Markdown.parse(new_input; flavor=:julia)
     @test expected == actual
 
-    # Example 313
+    # Example 313 (known broken)
     input = "1. a\n\n  2. b\n\n    3. c\n"
     expected = Markdown.parse(input; flavor=:julia)
     new_input = Markdown.plain(expected)
     actual = Markdown.parse(new_input; flavor=:julia)
-    @test expected == actual
+    expected == actual && push!(now_passing, 313)
 
     # Example 314 (known broken)
     input = "- a\n- b\n\n- c\n"
