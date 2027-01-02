@@ -6350,6 +6350,60 @@ precompile_test_harness("dispatch cache entries shadowed by one image") do dir
     end
 end
 
+# `--math-mode=ieee` changes the generated code, so sessions with and without it need
+# package images of their own.
+precompile_test_harness("package images and --math-mode") do dir
+    Base.CacheFlags().use_pkgimages || return
+    for (name, uuid, deps, body) in (
+            ("MathModeDep", "3a5b7c3e-41b5-4a53-8f7c-6a4c3ce0f7a1", "",
+             "hasnan(x) = @fastmath x != x"),
+            ("MathModePkg", "9d2b6a52-0c0e-4c6b-b0f5-0f7e5e0f3f52",
+             "[deps]\nMathModeDep = \"3a5b7c3e-41b5-4a53-8f7c-6a4c3ce0f7a1\"",
+             "using MathModeDep; hasnan(x) = @fastmath x != x"))
+        mkpath(joinpath(dir, name, "src"))
+        write(joinpath(dir, name, "Project.toml"),
+              """
+              name = "$name"
+              uuid = "$uuid"
+              version = "0.1.0"
+              $deps
+              """)
+        write(joinpath(dir, name, "src", "$name.jl"),
+              """
+              module $name
+              $body
+              precompile(hasnan, (Float64,))
+              end
+              """)
+    end
+    code = """
+        using MathModePkg
+        for m in (MathModePkg.MathModeDep, MathModePkg)
+            println(m.hasnan(NaN))
+            println(Base.pkgorigins[Base.PkgId(m)].cachepath)
+        end
+        """
+    sep = Sys.iswindows() ? ';' : ':'
+    function run_mode(mode)
+        cmd = addenv(`$(Base.julia_cmd()) --startup-file=no --math-mode=$mode -e $code`,
+                     "JULIA_LOAD_PATH" => dir,
+                     "JULIA_DEPOT_PATH" => joinpath(dir, "depot") * sep)
+        dep, depcache, pkg, pkgcache = readlines(cmd)
+        return (dep, pkg), (depcache, pkgcache)
+    end
+
+    result, user = run_mode("user")
+    @test result == ("false", "false")
+    result, ieee = run_mode("ieee")
+    @test result == ("true", "true")
+    # both images are kept, and used again
+    @test run_mode("user") == (("false", "false"), user)
+    @test run_mode("ieee") == (("true", "true"), ieee)
+    for (a, b) in zip(user, ieee)
+        @test sort(filter(endswith(".ji"), readdir(dirname(a); join=true))) == sort([a, b])
+    end
+end
+
 # Cache rejection reasons and how they are reported when loading triggers precompilation:
 # caches left behind by another version of Julia collapse into one generic message, while
 # actionable reasons (e.g. changed source) are reported by name without version noise.
@@ -6384,7 +6438,7 @@ precompile_test_harness("cache rejection reasons") do dir
         flagscache = joinpath(dirname(cachefile), "RejectReasons_flagsonly.ji")
         header = open(cachefile) do io
             Base.isvalid_cache_header(io)
-            nbytes = position(io) + 2
+            nbytes = position(io) + 3
             read(seekstart(io), nbytes)
         end
         write(flagscache, header)

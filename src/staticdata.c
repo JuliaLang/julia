@@ -3700,7 +3700,7 @@ static uint8_t jl_get_toplevel_syntax_version(void) JL_CANSAFEPOINT
 
 static void jl_write_header_for_incremental(ios_t *f, jl_array_t *worklist, jl_array_t *mod_array, jl_array_t **udeps, bool_t emit_split) JL_CANSAFEPOINT
 {
-    write_uint8(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
+    write_uint16(f, (jl_cache_flags() & ~1) | (emit_split ? 1 : 0));
     // coverage instrumentation of the image, part of the cache identity
     write_uint8(f, jl_image_coverage_config());
     // write the syntax version marker. Note that unlike a VersionNumber, this is
@@ -4731,7 +4731,7 @@ static void jl_validate_cache_file(const jl_image_buf_t *buf, jl_array_t *depmod
     ios_static_buffer(&f, (char*)buf->header, buf->header->payload_start);
     ios_seek(&f, sizeof(jl_ji_header_t));
 
-    if (!jl_match_cache_flags_current(read_uint8(&f)))
+    if (!jl_match_cache_flags_current(read_uint16(&f)))
         jl_image_fatal("The cache file for %s was compiled with different flags.", what);
     int coverage_ok = jl_match_cache_coverage(jl_image_coverage_config(), read_uint8(&f));
 

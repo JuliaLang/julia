@@ -666,12 +666,13 @@ end
 
 
 struct CacheFlags
-    # OOICCDDP - see jl_cache_flags
+    # MOOICCDDP - see jl_cache_flags
     use_pkgimages::Bool
     debug_level::Int
     check_bounds::Int
     inline::Bool
     opt_level::Int
+    ieee_math::Bool # --math-mode=ieee
     # coverage instrumentation of the image (jl_image_coverage_config):
     # 0 none, 1 hit counters, 2 execution counters
     coverage::Int
@@ -680,23 +681,25 @@ struct CacheFlags
     # This lets a driver judge caches for a process collecting a different scope.
     coverage_path::Union{Nothing,String}
 end
-CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage) =
-    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage, nothing)
-function CacheFlags(f::UInt8, coverage::Integer=0)
+CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage) =
+    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage, nothing)
+function CacheFlags(f::UInt16, coverage::Integer=0)
     use_pkgimages = Bool(f & 1)
     debug_level = Int((f >> 1) & 3)
     check_bounds = Int((f >> 3) & 3)
     inline = Bool((f >> 5) & 1)
     opt_level = Int((f >> 6) & 3) # define OPT_LEVEL in staticdata_utils
-    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, Int(coverage))
+    ieee_math = Bool((f >> 8) & 1)
+    CacheFlags(use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, Int(coverage))
 end
-CacheFlags(f::Int) = CacheFlags(UInt8(f))
-function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt8, ()), ccall(:jl_image_coverage_config, UInt8, ()), current_coverage_path());
+CacheFlags(f::Int) = CacheFlags(UInt16(f))
+function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt16, ()), ccall(:jl_image_coverage_config, UInt8, ()), current_coverage_path());
             use_pkgimages::Union{Nothing,Bool}=nothing,
             debug_level::Union{Nothing,Int}=nothing,
             check_bounds::Union{Nothing,Int}=nothing,
             inline::Union{Nothing,Bool}=nothing,
             opt_level::Union{Nothing,Int}=nothing,
+            ieee_math::Union{Nothing,Bool}=nothing,
             coverage::Union{Nothing,Int}=nothing,
             coverage_path::Union{Nothing,String}=cf.coverage_path
         )
@@ -707,11 +710,12 @@ function CacheFlags(cf::CacheFlags=CacheFlags(ccall(:jl_cache_flags, UInt8, ()),
         check_bounds === nothing ? cf.check_bounds : check_bounds,
         inline === nothing ? cf.inline : inline,
         opt_level === nothing ? cf.opt_level : opt_level,
+        ieee_math === nothing ? cf.ieee_math : ieee_math,
         coverage,
         coverage == 0 ? nothing : coverage_path
     )
 end
-CacheFlags(f::UInt8, coverage::Integer, coverage_path::Union{Nothing,String}) =
+CacheFlags(f::UInt16, coverage::Integer, coverage_path::Union{Nothing,String}) =
     CacheFlags(CacheFlags(f, coverage); coverage_path)
 
 # The tracked paths if this process collects `@path` coverage with instrumented images.
@@ -721,15 +725,16 @@ function current_coverage_path()
     return unsafe_string(opts.tracked_path)
 end
 # reflecting jloptions.c defaults
-const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, coverage=0)
+const DefaultCacheFlags = CacheFlags(use_pkgimages=true, debug_level=isdebugbuild() ? 2 : 1, check_bounds=0, inline=true, opt_level=2, ieee_math=false, coverage=0)
 
-function _cacheflag_to_uint8(cf::CacheFlags)::UInt8
-    f = UInt8(0)
+function _cacheflag_to_uint16(cf::CacheFlags)::UInt16
+    f = UInt16(0)
     f |= cf.use_pkgimages << 0
     f |= cf.debug_level << 1
     f |= cf.check_bounds << 3
     f |= cf.inline << 5
     f |= cf.opt_level << 6
+    f |= cf.ieee_math << 8
     return f
 end
 
@@ -740,6 +745,7 @@ function translate_cache_flags(cacheflags::CacheFlags, defaultflags::CacheFlags)
     cacheflags.check_bounds     != defaultflags.check_bounds    && push!(opts, ("--check-bounds=auto", "--check-bounds=yes", "--check-bounds=no")[cacheflags.check_bounds + 1])
     cacheflags.inline           != defaultflags.inline          && push!(opts, cacheflags.inline ? "--inline=yes" : "--inline=no")
     cacheflags.opt_level        != defaultflags.opt_level       && push!(opts, "-O$(cacheflags.opt_level)")
+    cacheflags.ieee_math        != defaultflags.ieee_math       && push!(opts, cacheflags.ieee_math ? "--math-mode=ieee" : "--math-mode=user")
     (cacheflags.coverage != defaultflags.coverage ||
      cacheflags.coverage_path != defaultflags.coverage_path) && append!(opts, coverage_cache_options(cacheflags))
     return opts
@@ -828,6 +834,8 @@ function show(io::IO, cf::CacheFlags)
     print(io, cf.inline)
     print(io, ", opt_level=")
     print(io, cf.opt_level)
+    print(io, ", ieee_math=")
+    print(io, cf.ieee_math)
     print(io, ", coverage=")
     print(io, cf.coverage)
     # explicit, as evaluating the output would otherwise take the current process's path
@@ -852,12 +860,13 @@ function Base.parse(::Type{CacheFlags}, s::AbstractString)
     check_bounds = get(params, :check_bounds, nothing)
     inline = get(params, :inline, nothing)
     opt_level = get(params, :opt_level, nothing)
+    ieee_math = get(params, :ieee_math, nothing)
     coverage = get(params, :coverage, nothing)
     # unlike the other flags, a missing path is not taken from the current process
     coverage_path = get(params, :coverage_path, nothing)
     coverage_path === :nothing && (coverage_path = nothing)
     coverage_path isa Union{Nothing,String} || throw(ArgumentError("Malformed CacheFlags string"))
-    return CacheFlags(; use_pkgimages, debug_level, check_bounds, inline, opt_level, coverage, coverage_path)
+    return CacheFlags(; use_pkgimages, debug_level, check_bounds, inline, opt_level, ieee_math, coverage, coverage_path)
 end
 
 struct ImageTarget
@@ -1080,7 +1089,7 @@ function parse_cache_buildid(cachepath::String)
     try
         checksum = isvalid_cache_header(f)
         checksum === nothing && throw(ArgumentError("Incompatible header in cache file $cachepath."))
-        read(f, UInt8) # flags
+        read(f, UInt16) # flags
         read(f, UInt8) # coverage
         read(f, UInt8) # syntax_version
         n = read(f, Int32)
@@ -2677,7 +2686,9 @@ function create_expr_cache(pkg::PkgId, input::PkgLoadSpec, output::String, outpu
         # remove options that make no difference given the other cache options
         cacheflags = CacheFlags(cacheflags, opt_level=0)
     end
-    opts = translate_cache_flags(cacheflags, CacheFlags()) # julia_cmd is generated for the running system, and must be fixed if running for precompile instead
+    # julia_cmd is generated for the running system, and must be fixed if running for precompile instead
+    # (it does not forward --math-mode)
+    opts = translate_cache_flags(cacheflags, CacheFlags(; ieee_math=false))
     # julia_cmd forwards --code-coverage only for pid-dependent output paths,
     # so request the image's instrumentation explicitly (later options win)
     append!(opts, coverage_cache_options(cacheflags))
@@ -2771,7 +2782,7 @@ function compilecache_path(pkg::PkgId, prefs_blob::String; flags::CacheFlags=Cac
         isempty(environment_id) || (crc = _crc32c(environment_id, crc))
         crc = _crc32c(unsafe_string(JLOptions().image_file), crc)
         crc = _crc32c(unsafe_string(JLOptions().julia_bin), crc)
-        crc = _crc32c(_cacheflag_to_uint8(flags), crc)
+        crc = _crc32c(_cacheflag_to_uint16(flags), crc)
         crc = _crc32c(UInt8(flags.coverage), crc)
 
         cpu_target = get(ENV, "JULIA_CPU_TARGET", nothing)
@@ -3228,7 +3239,7 @@ function read_module_list(f::IO, has_buildid_hi::Bool)
 end
 
 function _parse_cache_header(f::IO, cachefile::AbstractString)
-    flags = CacheFlags(read(f, UInt8), read(f, UInt8))
+    flags = CacheFlags(read(f, UInt16), read(f, UInt8))
     syntax_version = read(f, UInt8)
     modules = read_module_list(f, false)
     totbytes = Int64(read(f, UInt64)) - 8 # total bytes for file dependencies + preferences
@@ -3853,15 +3864,15 @@ end
         # is tried first depends on file modification times, so rejecting the wrong
         # one should be cheap.
         header_start = position(io)
-        actual_flags = CacheFlags(read(io, UInt8), read(io, UInt8))
+        actual_flags = CacheFlags(read(io, UInt16), read(io, UInt8))
         coverage_mismatch = !match_cache_coverage(requested_flags, actual_flags)
         current_request = coverage_mismatch && is_current_coverage_request(requested_flags)
-        if @ccall(jl_match_cache_flags(_cacheflag_to_uint8(requested_flags)::UInt8, _cacheflag_to_uint8(actual_flags)::UInt8)::UInt8) == 0 ||
+        if @ccall(jl_match_cache_flags(_cacheflag_to_uint16(requested_flags)::UInt16, _cacheflag_to_uint16(actual_flags)::UInt16)::UInt8) == 0 ||
            (coverage_mismatch && !can_use_plain_coverage_cache(requested_flags, actual_flags))
             @debug """
             Rejecting cache file $cachefile for $modkey since the flags are mismatched
-              requested flags: $(requested_flags) [$(_cacheflag_to_uint8(requested_flags))]
-              cache file:      $(actual_flags) [$(_cacheflag_to_uint8(actual_flags))]
+              requested flags: $(requested_flags) [$(_cacheflag_to_uint16(requested_flags))]
+              cache file:      $(actual_flags) [$(_cacheflag_to_uint16(actual_flags))]
             """
             record_reason(reasons, :flags_mismatch)
             return true
