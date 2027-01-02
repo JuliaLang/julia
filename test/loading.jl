@@ -3298,6 +3298,53 @@ end
     end
 end
 
+# The search for a workspace looks at directories that the user did not name (#65043)
+@testset "workspace search ignores inaccessible directories" begin
+    mktempdir() do dir
+        locked = joinpath(dir, "locked")
+        proj_file = joinpath(dir, "Active", "Project.toml")
+        foreach(mkpath, (joinpath(locked, "Member"), dirname(proj_file), joinpath(dir, "Foo", "src")))
+        foo_uuid = "11111111-1111-1111-1111-111111111111"
+        write(joinpath(dir, "Project.toml"), """
+            [workspace]
+            projects = ["locked/Member", "Active"]
+            """)
+        write(joinpath(dir, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.Foo]]
+            path = "Foo"
+            uuid = "$foo_uuid"
+            version = "0.1.0"
+            """)
+        write(proj_file, """
+            [deps]
+            Foo = "$foo_uuid"
+            """)
+        write(joinpath(dir, "Foo", "Project.toml"), """
+            name = "Foo"
+            uuid = "$foo_uuid"
+            version = "0.1.0"
+            """)
+        write(joinpath(dir, "Foo", "src", "Foo.jl"), "module Foo end")
+        old_load_path = copy(LOAD_PATH)
+        # Root has access anyway, and on Windows `chmod` changes ACLs, which can't always be undone.
+        # The results are the same there.
+        Sys.iswindows() || chmod(locked, 0o000)
+        try
+            # as for an ancestor of the project that must not be examined
+            @test Base.env_project_file(joinpath(locked, "nonexistent")) === false
+            # as a member of the workspace
+            @test Base.base_project(proj_file) == joinpath(dir, "Project.toml")
+            @test Base.Precompilation.collect_workspace_deps(proj_file) == Dict(Base.UUID(foo_uuid) => "Foo")
+            copy!(LOAD_PATH, [dirname(proj_file)])
+            @test Base.locate_package(Base.identify_package("Foo")) == joinpath(dir, "Foo", "src", "Foo.jl")
+        finally
+            copy!(LOAD_PATH, old_load_path)
+            Sys.iswindows() || chmod(locked, 0o700)
+        end
+    end
+end
+
 @testset "project path handling" begin
     old_load_path = copy(LOAD_PATH)
     try

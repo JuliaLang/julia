@@ -134,11 +134,13 @@ function get_pkgversion_from_path(path)
 end
 
 # classify the LOAD_PATH entry to be one of:
-#  - `false`: nonexistent / nothing to see here
+#  - `false`: nonexistent or inaccessible / nothing to see here
 #  - `true`: `env` is an implicit environment
 #  - `path`: the path of an explicit project file
+# Also called for directories that the user did not name, such as the members of a workspace.
+# Loading must not fail if access to them is denied.
 function env_project_file(env::String)::Union{Bool,String}
-    if isdir(env)
+    if isaccessibledir(env)
         return locate_project_file(env)
     elseif basename(env) in project_names && isfile_casesensitive(env)
         return env
@@ -186,7 +188,7 @@ function find_base_project(project_file)
                     workspace_root = dirname(base_project_file)
                     for project in projects
                         project_path = joinpath(workspace_root, project)
-                        if isdir(project_path)
+                        if isaccessibledir(project_path)
                             if samefile(project_path, project_dir)
                                 return base_project_file
                             end
