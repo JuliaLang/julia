@@ -121,6 +121,17 @@ JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_rt(const ch
     jl_throw(ex);
 }
 
+// `got` was returned by `f`, the target of a `@cfunction` with the return type `expected`
+JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_cfunction(jl_value_t *f JL_MAYBE_UNROOTED,
+                                               jl_value_t *expected JL_MAYBE_UNROOTED,
+                                               jl_value_t *got JL_MAYBE_UNROOTED)
+{
+    jl_value_t *ft = jl_is_type(f) ? jl_unwrap_unionall(f) : (jl_value_t*)jl_typeof(f);
+    // a `Union` doesn't have a name
+    const char *name = jl_is_datatype(ft) ? jl_symbol_name(((jl_datatype_t*)ft)->name->singletonname) : "";
+    jl_type_error_rt("cfunction", name, expected, got);
+}
+
 JL_DLLEXPORT void JL_NORETURN JL_NO_SAFEPOINT_ANALYSIS jl_type_error_global(const char *fname, jl_module_t *mod, jl_sym_t *sym,
                                                jl_value_t *expected JL_MAYBE_UNROOTED,
                                                jl_value_t *got JL_MAYBE_UNROOTED)

@@ -437,6 +437,9 @@ let undefvar
 
     err_str = @except_str 0::Bool TypeError
     @test err_str == "TypeError: non-boolean ($Int) used in boolean context"
+    kwbool(; flag::Bool) = flag
+    err_str = @except_str kwbool(flag=0) TypeError
+    @test err_str == "TypeError: in keyword argument flag, expected Bool, got a value of type $Int"
     err_str = @except_str 0::AbstractFloat TypeError
     @test err_str == "TypeError: in typeassert, expected AbstractFloat, got a value of type $Int"
     err_str = @except_str 0::7 TypeError

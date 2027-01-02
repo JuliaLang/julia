@@ -1113,6 +1113,38 @@ unstable26078(x) = x > 0 ? x : "foo"
 handle26078 = @cfunction(unstable26078, Int32, (Int32,))
 @test ccall(handle26078, Int32, (Int32,), 1) == 1
 
+# issue #58942: when the return value is checked, the function is no longer on the stack,
+# so the error has to name it
+badret58942(@nospecialize(x)) = Core.compilerbarrier(:type, 1.5)
+unionret58942(x) = x === 1 ? "one" : 1.5
+struct BadRet58942
+    BadRet58942(x) = badret58942(x)
+end
+struct CallableBadRet58942 end
+(::CallableBadRet58942)(x) = badret58942(x)
+@test_throws(TypeError(:cfunction, "unstable26078", Int32, "foo"),
+             ccall(handle26078, Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "unionret58942", String, 1.5),
+             ccall(@cfunction(unionret58942, Ref{String}, (Any,)), Any, (Any,), 0))
+@test_throws(TypeError(:cfunction, "badret58942", Int32, 1.5),
+             ccall(@cfunction(badret58942, Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "badret58942", String, 1.5),
+             ccall(@cfunction(badret58942, Ref{String}, (Any,)), Any, (Any,), 0))
+@test_throws(TypeError(:cfunction, "BadRet58942", Int32, 1.5),
+             ccall(@cfunction(BadRet58942, Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws(TypeError(:cfunction, "CallableBadRet58942", Int32, 1.5),
+             ccall(@cfunction(CallableBadRet58942(), Int32, (Int32,)), Int32, (Int32,), 0))
+@test_throws("in cfunction, in badret58942, expected Bool, got a value of type Float64",
+             ccall(@cfunction(badret58942, Bool, (Int32,)), Bool, (Int32,), 0))
+if cfunction_closure
+    let mk(@nospecialize(f)) = @cfunction($f, Int32, (Int32,)), cf = mk(badret58942)
+        GC.@preserve cf begin
+            @test_throws(TypeError(:cfunction, "badret58942", Int32, 1.5),
+                         ccall(Base.unsafe_convert(Ptr{Cvoid}, cf), Int32, (Int32,), 0))
+        end
+    end
+end
+
 # issue #39804
 let f = @cfunction(Base.last, String, (Tuple{Int,String},))
     # String inside a struct is a pointer even though String.size == 0
