@@ -1422,6 +1422,7 @@ end
     slots: [slot₁/#self#(!read) slot₂/x(!read,single_assign)]
     1   (return 1)
     2   (= slot₂/x core.nothing)
+    3   (return core.nothing)
 10  latestworld
 11  TestMod.f
 12  (return %₁₁)
