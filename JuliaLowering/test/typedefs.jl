@@ -579,6 +579,32 @@ struct S_new_kwargs1
 end
 S_new_kwargs1(1,2).x
 """; edition=JL_OLD_EDITION) == 1
+# ...as long as there are none
+@test_throws MethodError test_mod.S_new_kwargs1(1, 2; z=3)
+@test jl_eval(test_mod, """
+mutable struct S_new_kwargs2
+    x::Int
+    y
+    S_new_kwargs2(x;) = new(x;)
+    S_new_kwargs2(x, y; kwargs...) = new(x, y; kwargs...)
+    S_new_kwargs2(::Nothing; kwargs...) = new(0; kwargs...)
+end
+S_new_kwargs2(1.0, 2).x
+"""; edition=JL_OLD_EDITION) === 1
+@test_throws MethodError test_mod.S_new_kwargs2(1, 2; z=3)
+@test_throws MethodError test_mod.S_new_kwargs2(nothing; z=3)
+@test !isdefined(test_mod.S_new_kwargs2(1), :y)
+@test !isdefined(test_mod.S_new_kwargs2(nothing), :y)
+@testset "$call" for call in ("new(; x=1)", "new(; x)", "new(x; y)", "new{}(x; y=1)",
+                              "new(x, y; kwargs..., z=1)", "new(args...; z=1)")
+    @test_throws "`new` does not accept keyword arguments" jl_eval(test_mod, """
+    mutable struct S_new_kwargs3
+        x
+        y
+        S_new_kwargs3(x, y, args...; kwargs...) = $call
+    end
+    """; edition=JL_OLD_EDITION)
+end
 
 # new() with splats and untyped fields
 @test JuliaLowering.include_string(test_mod, """
