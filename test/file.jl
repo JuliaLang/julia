@@ -1542,6 +1542,43 @@ if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
     end
 end
 
+@testset "cp with a missing source preserves the destination" begin
+    mktempdir() do tmpdir
+        missing_src = joinpath(tmpdir, "missing")
+        dst_file = joinpath(tmpdir, "backup.txt")
+        dst_dir = joinpath(tmpdir, "backup")
+        write(dst_file, "previous backup")
+        mkdir(dst_dir)
+        write(joinpath(dst_dir, "data.txt"), "previous data")
+        parent_file = joinpath(tmpdir, "parent")
+        write(parent_file, "not a directory")
+
+        for follow_symlinks in (false, true), dst in (dst_file, dst_dir)
+            @test_throws Base.IOError cp(missing_src, dst; force=true, follow_symlinks)
+            @test_throws Base.IOError cp(joinpath(parent_file, "child"), dst; force=true, follow_symlinks)
+            @test isfile(dst_file) && read(dst_file, String) == "previous backup"
+            @test isfile(joinpath(dst_dir, "data.txt")) && read(joinpath(dst_dir, "data.txt"), String) == "previous data"
+        end
+
+        if !Sys.iswindows() || Sys.windows_version() >= Sys.WINDOWS_VISTA_VER
+            link = joinpath(tmpdir, "link")
+            symlink("missing", link)
+            @test_throws Base.IOError cp(link, dst_file; force=true, follow_symlinks=true)
+            @test isfile(dst_file) && read(dst_file, String) == "previous backup"
+
+            # Copying the dangling link itself is still allowed.
+            cp(link, dst_file; force=true, follow_symlinks=false)
+            @test islink(dst_file)
+            @test readlink(dst_file) == "missing"
+            rm(dst_file)
+            write(dst_file, "previous backup")
+        end
+
+        cp(parent_file, dst_file; force=true)
+        @test read(dst_file, String) == "not a directory"
+    end
+end
+
 # issue #10506 #10434
 ## Tests for files and links to files as well as directories and links to directories
 if !Sys.iswindows()

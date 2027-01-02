@@ -393,6 +393,13 @@ function checkfor_mv_cp_cptree(src::AbstractString, dst::AbstractString, txt::Ab
             if _is_within(src_path, dst_path)
                 throw(ArgumentError("'$dst' contains '$src', so it cannot be removed before $(txt)."))
             end
+            if txt == "copying"
+                # Preserve the destination if the source does not exist.
+                src_stat = follow_symlinks ? stat(src) : lstat(src)
+                if Int(src_stat.ioerrno) in (Base.UV_ENOENT, Base.UV_ENOTDIR)
+                    uv_error("copyfile", src_stat.ioerrno)
+                end
+            end
             rm(dst; recursive=true, force=true)
         else
             throw(ArgumentError(string("'$dst' exists. `force=true` ",
