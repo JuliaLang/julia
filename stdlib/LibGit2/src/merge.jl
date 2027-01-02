@@ -25,6 +25,7 @@ end
 function GitAnnotated(repo::GitRepo, ref::GitReference)
     ensure_initialized()
     ann_ref_ref = Ref{Ptr{Cvoid}}(C_NULL)
+    check_repository(ref)
     @check ccall((:git_annotated_commit_from_ref, libgit2), Cint,
                   (Ptr{Ptr{Cvoid}}, Ptr{Cvoid}, Ptr{Cvoid}),
                    ann_ref_ref, repo, ref)
@@ -151,6 +152,7 @@ function merge!(repo::GitRepo, anns::Vector{GitAnnotated};
                 checkout_opts::CheckoutOptions = CheckoutOptions())
     ensure_initialized()
     anns_size = Csize_t(length(anns))
+    foreach(check_repository, anns)
     GC.@preserve anns begin
         @check ccall((:git_merge, libgit2), Cint,
                      (Ptr{Cvoid}, Ptr{Ptr{Cvoid}}, Csize_t,

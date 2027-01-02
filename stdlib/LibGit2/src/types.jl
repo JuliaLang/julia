@@ -1085,6 +1085,15 @@ end
 
 Base.isempty(obj::AbstractGitObject) = (obj.ptr == C_NULL)
 
+# In libgit2, an object points to its repository, but doesn't keep it alive: `close(repo)`
+# frees the repository even if there are objects left. Call this before each libgit2
+# function that uses the repository of `obj`. A detached remote has none.
+function check_repository(obj::AbstractGitObject)
+    repo = obj.owner
+    @assert repo === nothing || repo.ptr != C_NULL "the repository of this $(nameof(typeof(obj))) is closed"
+    return nothing
+end
+
 # `GitObject`s must obey the following interface:
 # - `obj.owner` must be a `GitRepo`
 # - `obj.ptr` must be a Ptr{Cvoid}
