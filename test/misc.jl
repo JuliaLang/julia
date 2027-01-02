@@ -1903,6 +1903,23 @@ end
     @test readchomp(`$(Base.julia_cmd()) --startup-file=no -e $script`) == ""
 end
 
+# issue #63545: the dynamic linker can be loaded through a symlink with another name
+if !Sys.iswindows() && !Sys.isapple()
+    @testset "Base.Linking._find_loaded with a symlink" begin
+        Libdl = Base.Libc.Libdl
+        mktempdir() do dir
+            file = joinpath(dir, "libreal-63545.so.1")
+            link = joinpath(dir, "alias.so")
+            cp(Libdl.dlpath("libccalltest"), file; follow_symlinks=true)
+            symlink(file, link)
+            Libdl.dlopen(link) do _
+                @test Base.Linking._find_loaded(r"/libreal-63545\.so\.\d+$") == link
+                @test Base.Linking._find_loaded_or_nothing(r"/libfake-63545\.so\.\d+$") === nothing
+            end
+        end
+    end
+end
+
 @testset "`@constprop`, `@assume_effects` handling of an unknown setting" begin
     for x ∈ ("constprop", "assume_effects")
         try
