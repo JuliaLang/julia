@@ -1725,6 +1725,100 @@ end
 # For performance
 findall(::typeof(!iszero), B::BitArray) = findall(B)
 
+# Direct findall(testf, A) for CPU-backed Array and Memory avoids specializing
+# the Broadcast machinery for every predicate closure while matching its
+# 64-bit chunk SIMD packing throughput.
+@noinline findall_alloc_bitarray(sz::Dims{N}) where {N} = BitArray(undef, sz)
+
+@noinline function findall_chunk(z::UInt64)
+    nnz = count_ones(z)
+    I = Vector{Int}(undef, nnz)
+    nnz == 0 && return I
+    if (z & (z + UInt64(1))) == 0
+        @inbounds for i = 1:nnz
+            I[i] = i
+        end
+        return I
+    end
+    i = 1
+    @inbounds while z != 0
+        tz = trailing_zeros(z)
+        z = _blsr(z)
+        I[i] = tz + 1
+        i += 1
+    end
+    return I
+end
+
+@noinline function findall_chunk(z::UInt64, sz::Dims{N}) where {N}
+    nnz = count_ones(z)
+    I = Vector{CartesianIndex{N}}(undef, nnz)
+    nnz == 0 && return I
+    i = 1
+    i1 = 1
+    irest = ntuple(one, N - 1)
+    @inbounds while z != 0
+        tz = trailing_zeros(z)
+        z = _blsr(z)
+        i1, irest = _overflowind(i1 + tz, irest, sz)
+        I[i] = _toind(i1, irest)
+        i += 1
+        i1 -= tz
+    end
+    return I
+end
+
+@noinline function findall_pack_small(testf::F, ref::MemoryRef, n::Int) where {F<:Function}
+    z = UInt64(0)
+    bit = UInt64(1)
+    @inbounds for i = 1:n
+        z |= ifelse(testf(memoryrefget(memoryrefnew(ref, i, false), :not_atomic, false))::Bool, bit, UInt64(0))
+        bit <<= 1
+    end
+    return z
+end
+
+@noinline function findall_fill_chunks!(Bc::Vector{UInt64}, testf::F, ref::MemoryRef, n::Int) where {F<:Function}
+    nfull = n >>> 6
+    i = 0
+    @inbounds for c = 1:nfull
+        z = UInt64(0)
+        for j = 0:63
+            z |= UInt64(testf(memoryrefget(memoryrefnew(ref, i + j + 1, false), :not_atomic, false))::Bool) << (j & 63)
+        end
+        Bc[c] = z
+        i += 64
+    end
+    if i < n
+        @inbounds Bc[nfull + 1] = findall_pack_small(testf, memoryrefnew(ref, i + 1, false), n - i)
+    end
+    return nothing
+end
+
+@inline function findall(testf::F, A::Array{<:Any,N}) where {F<:Function, N}
+    n = length(A)
+    n == 0 && return Vector{eltype(keys(A))}()
+    N == 0 && return (testf(@inbounds A[])::Bool) ? [CartesianIndex()] : CartesianIndex{0}[]
+    ref = getfield(A, :ref)
+    if n <= 64
+        z = findall_pack_small(testf, ref, n)
+        return N == 1 ? findall_chunk(z) : findall_chunk(z, size(A))
+    end
+    B = findall_alloc_bitarray(size(A))
+    findall_fill_chunks!(B.chunks, testf, ref, n)
+    return findall(B)
+end
+
+@inline function findall(testf::F, A::Memory) where {F<:Function}
+    n = length(A)
+    n == 0 && return Int[]
+    ref = memoryref(A)
+    n <= 64 && return findall_chunk(findall_pack_small(testf, ref, n))
+    B = findall_alloc_bitarray((n,))
+    findall_fill_chunks!(B.chunks, testf, ref, n)
+    return findall(B)
+end
+
 ## Reductions ##
 
 _sum(A::BitArray, dims)    = reduce(+, A, dims=dims)

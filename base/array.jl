@@ -3043,6 +3043,8 @@ function findall(pred::Fix2{typeof(in),<:Union{Array{<:Real},Real}}, x::Array{<:
 end
 # issorted fails for some element types so the method above has to be restricted
 # to element with isless/< defined.
+findall(pred::Fix2{typeof(in)}, x::Array) = _findin(x, pred.x)
+findall(pred::Fix2{typeof(in)}, x::Memory) = _findin(x, pred.x)
 findall(pred::Fix2{typeof(in)}, x::AbstractArray) = _findin(x, pred.x)
 findall(pred::Fix2{typeof(in)}, x::Tuple) = _findin(x, pred.x)
 
