@@ -874,8 +874,10 @@ end
 @test Base.infer_effects(invmod, (Int,Int)) |> Core.Compiler.is_foldable
 @test Base.infer_effects(binomial, (Int,Int)) |> Core.Compiler.is_foldable
 @testset "concrete-foldability: `hastypemax`" begin
-    @test Base.infer_effects(Base.hastypemax, (Type,)) |> Core.Compiler.is_foldable
-    @test Base.infer_effects(Base.hastypemax, (DataType,)) |> Core.Compiler.is_foldable
+    # Without a known type, there is no edge for the methods that the answer depends on. So it must not
+    # be folded: it would stay `false` after a type gets a `typemax`.
+    @test !(Base.infer_effects(Base.hastypemax, (Type,)) |> Core.Compiler.is_foldable)
+    @test !(Base.infer_effects(Base.hastypemax, (DataType,)) |> Core.Compiler.is_foldable)
     for t in (Bool, Int, BigInt, Union{})
         @test Base.infer_effects(Base.hastypemax, (Type{t},)) |> Core.Compiler.is_foldable
     end

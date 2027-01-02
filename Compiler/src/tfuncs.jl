@@ -4305,7 +4305,12 @@ end
 # a simplified model of abstract_call_gf_by_type for applicable
 function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any}, sv::AbsIntState)
     length(argtypes) < 2 && return Future(CallMeta(Bottom, ArgumentError, EFFECTS_THROWS, NoCallInfo()))
-    isvarargtype(argtypes[2]) && return Future(CallMeta(Bool, ArgumentError, EFFECTS_THROWS, NoCallInfo()))
+    # If the answer isn't known, no edge is added. So nothing would invalidate the answer of a concrete
+    # evaluation when a method is added or deleted, and this must not be `:foldable`.
+    unknown_effects = Effects(EFFECTS_TOTAL; consistent=ALWAYS_FALSE)
+    if isvarargtype(argtypes[2])
+        return Future(CallMeta(Bool, ArgumentError, Effects(unknown_effects; nothrow=false), NoCallInfo()))
+    end
     argtypes = argtypes[2:end]
     atype = argtypes_to_type(argtypes)
     info = NoCallInfo()
@@ -4333,7 +4338,7 @@ function abstract_applicable(interp::AbstractInterpreter, argtypes::Vector{Any},
             end
         end
     end
-    return Future(CallMeta(rt, Union{}, EFFECTS_TOTAL, info))
+    return Future(CallMeta(rt, Union{}, rt === Bool ? unknown_effects : EFFECTS_TOTAL, info))
 end
 add_tfunc(applicable, 1, INT_INF, @nospecs((𝕃::AbstractLattice, f, args...)->Bool), 40)
 

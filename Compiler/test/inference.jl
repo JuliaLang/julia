@@ -7750,6 +7750,16 @@ fapplicable(::Integer, ::Int32) = 3
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(tuple, x...)); end) === Val{true}
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(sin, 1, x...)); end) == Val
 @test only(Base.return_types((Tuple{Vararg{Int}},)) do x; Val(applicable(sin, 1, 2, x...)); end) === Val{false}
+# If the answer isn't known, there is no edge, so it must not be evaluated at compile time
+struct HiddenCall; f; args::Tuple; end
+hidden_fapplicable() = 0
+hidden_gapplicable(c) = applicable(c.f, 1), applicable(c.args...)
+hidden_happlicable() = hidden_gapplicable(HiddenCall(hidden_fapplicable, (hidden_fapplicable, 1)))
+@test hidden_happlicable() === (false, false)
+hidden_fapplicable(x::Int) = x
+@test hidden_happlicable() === (true, true)
+Base.delete_method(which(hidden_fapplicable, (Int,)))
+@test hidden_happlicable() === (false, false)
 
 function fhasmethod end
 ghasmethod() = Val(hasmethod(fhasmethod, Tuple{}))
