@@ -1311,6 +1311,12 @@ end
         setrounding(BigFloat, RoundDown)
         @test rounding(BigFloat) == RoundDown
         @test BigFloat(1) / 3 < 1//3
+        # MPFR does not have these
+        for r in (RoundNearestTiesAway, RoundNearestTiesUp)
+            @test_throws ArgumentError setrounding(BigFloat, r)
+            @test_throws ArgumentError setrounding(() -> BigFloat(1) / 3, BigFloat, r)
+            @test rounding(BigFloat) == RoundDown
+        end
     finally
         setrounding(BigFloat, old)
     end

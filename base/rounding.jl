@@ -41,6 +41,9 @@ Currently supported rounding modes are:
 - [`RoundUp`](@ref)
 - [`RoundDown`](@ref)
 
+[`setrounding`](@ref) supports all of these except `RoundNearestTiesAway` and
+`RoundNearestTiesUp`.
+
 !!! compat "Julia 1.9"
     `RoundFromZero` requires at least Julia 1.9. Prior versions support
     `RoundFromZero` for `BigFloat`s only.
@@ -195,7 +198,8 @@ arithmetic functions ([`+`](@ref), [`-`](@ref), [`*`](@ref),
 functions may give incorrect or invalid values when using rounding modes other than the
 default [`RoundNearest`](@ref).
 
-Note that this is currently only supported for `T == BigFloat`.
+Note that this is currently only supported for `T == BigFloat`, and not for the modes
+[`RoundNearestTiesAway`](@ref) and [`RoundNearestTiesUp`](@ref).
 
 !!! warning
 
