@@ -2116,6 +2116,26 @@ end
     @test all(i -> r[i] == i/1000, 1:997:length(r))
 end
 
+@testset "ranges between fractions with a large common denominator" begin
+    for (a, b, n) in ((1//94911, 1//94985, 10^6), (-1//46301, 1//46309, 10^7),
+                      (-45678//46301, -12345//46309, 10^7 + 3))
+        r = range(Float64(a), Float64(b); length=n)
+        @test first(r) === Float64(a)
+        @test last(r) === Float64(b)
+    end
+    @test last(range(0.8964840931331621, 0.7493010292268887; length=44)) === 0.7493010292268887
+    # the elements in between
+    a, b, n = -1//46301, 1//46309, 10^7
+    r = range(Float64(a), Float64(b); length=n)
+    for i in 1:99_999:n
+        @test r[i] === Float64(big(a) + (i - 1) * (big(b) - a) / (n - 1))
+    end
+    # the denominator is not a Float64
+    d = Int64(2)^53 + 1
+    x = Base.TwicePrecision{Float64}((1, d))
+    @test big(x) ≈ 1 / big(d) rtol=big(2.0)^-100
+end
+
 # issue #20382
 let r = @inferred((:)(big(1.0),big(2.0),big(5.0)))
     @test eltype(r) == BigFloat

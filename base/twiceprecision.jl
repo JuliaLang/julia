@@ -219,6 +219,12 @@ function TwicePrecision{T}(nd::Tuple{Integer,Integer}) where {T<:Union{Float16,F
     TwicePrecision{T}(n/d)
 end
 
+function TwicePrecision{T}(nd::Tuple{Integer,Integer}) where {T<:AbstractFloat}
+    n, d = nd
+    # `x / d` would round `d` to a `T`, but it can be larger than `maxintfloat(T)`
+    TwicePrecision{T}(n) / TwicePrecision{T}(d)
+end
+
 function TwicePrecision{T}(nd::Tuple{Any,Any}) where {T}
     n, d = nd
     TwicePrecision{T}(TwicePrecision{T}(n) / d)
