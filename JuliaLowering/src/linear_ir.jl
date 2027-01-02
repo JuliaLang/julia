@@ -1732,9 +1732,7 @@ function compile_lambda(outer_ctx, ex)
     end
     let ns_slots = SyntaxList(), s_slots = SyntaxList()
         # Must come after any bare `@[no]specialize`, which resets every arg
-        is_bare(e) = head(e) === :meta && numchildren(e) == 1 &&
-            head(e[1]) === :symbol && syntax_name(e[1]) in ("nospecialize", "specialize")
-        pos = 1 + something(findlast(is_bare, ctx.code), 0)
+        pos = 1 + something(findlast(is_argwide_nospecialize_meta, ctx.code), 0)
         for (i, s) in enumerate(slots)
             if s.is_nospecialize
                 s.kind === :argument || throw(LoweringError(

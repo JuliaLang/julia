@@ -2785,3 +2785,61 @@ end
     # In a method signature, where flisp rejects keyword methods of local functions
     @test jl_eval(Module(), "let; g(::(f() = 0; let; f(x; k=1) = x; end; f(Int))) = 1; g(0); end") === 1
 end
+
+# The field is `Any` for an argument that the method does not specialize on
+@testset "capturing @nospecialize arguments" for eval_ in (fl_eval, jl_eval)
+    # The type of the field in the closure that `f(1)` returns, where `f` is
+    # defined in a module without and with a `@nospecialize` at top level
+    @testset for (def, T, T_nospecialize) in [
+        (:(f(x) = () -> x), Int, Any)
+        (:(f(@nospecialize(x)) = () -> x), Any, Any)
+        (:(f(@specialize(x)) = () -> x), Int, Int)
+        (:(f(x) = (@nospecialize; () -> x)), Any, Any)
+        (:(f(x) = (@specialize; () -> x)), Int, Int)
+        (:(f(x) = (@nospecialize x; () -> x)), Any, Any)
+        (:(f(x, y=1) = (@nospecialize x y; () -> y)), Any, Any)
+        # annotations apply in order
+        (:(f(x) = (@nospecialize; @specialize x; () -> x)), Int, Int)
+        (:(f(x) = (@specialize x; @nospecialize; () -> x)), Any, Any)
+        (:(f(x) = (@specialize; @nospecialize x; () -> x)), Any, Any)
+        # at any depth in the body
+        (:(f(x) = (if true; @nospecialize; end; () -> x)), Any, Any)
+        (:(f(x) = (let; @specialize; end; () -> x)), Int, Int)
+        # default values and keywords
+        (:(f(x, y=1) = (@nospecialize; () -> x)), Any, Any)
+        (:(f(x, y=() -> x) = (@nospecialize; y)), Any, Any)
+        (:(f(x; y=x) = (@nospecialize; () -> y)), Any, Any)
+        (:(f(x; y=() -> x) = (@nospecialize; y)), Any, Any)
+        # only the arguments of the method itself
+        (:(f(x) = (@nospecialize; y = x; () -> y)), Int, Int)
+        (:(f(x) = (@nospecialize; (y -> () -> y)(x))), Int, Any)
+    ]
+        for (nospecialize, FT) in (false => T, true => T_nospecialize)
+            mod = Module()
+            nospecialize && eval_(mod, :(@nospecialize))
+            eval_(mod, def)
+            c = @invokelatest mod.f(1)
+            @test fieldtypes(typeof(c)) === (FT,)
+            @test @invokelatest(c()) === 1
+        end
+    end
+
+    # methods are always specialized on the function itself
+    mod = Module()
+    eval_(mod, :(struct S end))
+    eval_(mod, :((s::S)(x) = (@nospecialize; () -> (s, x))))
+    c = @invokelatest mod.S()(1)
+    @test fieldtypes(typeof(c)) === (mod.S, Any)
+end
+
+@testset "capturing arguments after a top-level @nospecialize in the same block" begin
+    mod = Module()
+    jl_eval(mod, :(begin
+        @nospecialize
+        f(x) = () -> x
+        @specialize
+        g(x) = () -> x
+    end))
+    @test fieldtypes(typeof(@invokelatest mod.f(1))) === (Any,)
+    @test fieldtypes(typeof(@invokelatest mod.g(1))) === (Int,)
+end

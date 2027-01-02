@@ -213,6 +213,7 @@
     XX(jl_get_module_compile) \
     XX(jl_get_module_edition) \
     XX(jl_get_module_infer) \
+    XX(jl_get_module_nospecialize) \
     XX(jl_get_module_of_binding) \
     XX(jl_get_module_optlevel) \
     XX(jl_get_module_usings_backedges) \

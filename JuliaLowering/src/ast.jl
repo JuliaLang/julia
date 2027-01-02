@@ -322,6 +322,12 @@ function is_quoted(ex)
                  :syntaxinert, :meta, :inbounds, :inline, :noinline, :loopinfo)
 end
 
+# `@nospecialize` or `@specialize` without arguments, after desugaring
+function is_argwide_nospecialize_meta(ex)
+    head(ex) === :meta && numchildren(ex) == 1 && head(ex[1]) === :symbol &&
+        syntax_name(ex[1]) in ("nospecialize", "specialize")
+end
+
 function extension_type(ex)
     @jl_assert head(ex) == :assert ex
     @jl_assert numchildren(ex) >= 1 ex

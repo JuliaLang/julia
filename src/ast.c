@@ -88,6 +88,13 @@ static value_t fl_defined_julia_global(fl_context_t *fl_ctx, value_t *args, uint
     return (bpart != NULL && jl_binding_kind(bpart) == PARTITION_KIND_GLOBAL) ? fl_ctx->T : fl_ctx->F;
 }
 
+static value_t fl_module_nospecialize(fl_context_t *fl_ctx, value_t *args, uint32_t nargs)
+{
+    // tells whether `@nospecialize` is in effect for methods defined in the current module
+    argcount(fl_ctx, "module-nospecialize?", nargs, 0);
+    return jl_ast_ctx(fl_ctx)->module->nospecialize ? fl_ctx->T : fl_ctx->F;
+}
+
 // Used to generate a unique suffix for a given symbol (e.g. variable or type name)
 // first argument contains a stack of method definitions seen so far by `closure-convert` in flisp.
 // if the top of the stack is non-NIL, we use it to augment the suffix so that it becomes
@@ -135,6 +142,7 @@ static jl_value_t *scm_to_julia_(fl_context_t *fl_ctx, value_t e, jl_module_t *m
 static const builtinspec_t julia_flisp_ast_ext[] = { // TODO: can we kill these safepoint?
     { "defined-julia-global", fl_defined_julia_global }, // NOLINT(julia-first-decl-annotations)
     { "current-julia-module-counter", fl_module_unique_name }, // NOLINT(julia-first-decl-annotations)
+    { "module-nospecialize?", fl_module_nospecialize },
     { NULL, NULL }
 };
 

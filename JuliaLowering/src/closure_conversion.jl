@@ -428,8 +428,8 @@ function convert_local_function_decl(ctx, ex)
         end
     end
     field_is_nospec = Bool[
-        !boxed && get_binding(ctx, id).is_nospecialize &&
-            !is_self_captured(ctx, binding_ex(ctx, id))
+        !boxed && !is_self_captured(ctx, binding_ex(ctx, id)) &&
+            is_nospecialize_arg(current_lambda_bindings(ctx), get_binding(ctx, id))
         for (id, boxed) in zip(field_orig_bindings, field_is_box)]
     nospec_arg = !any(field_is_nospec) ? nothing :
         @ast ctx ex [:call "svec"::core [f::value for f in field_is_nospec]...]
