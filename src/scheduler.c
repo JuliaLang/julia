@@ -335,8 +335,9 @@ void jl_wake_io_loop_thread(void) JL_NOTSAFEPOINT
     int16_t tid = jl_atomic_load_relaxed(&io_loop_tid);
     if (tid == jl_atomic_load_relaxed(&ct->tid))
         return; // it runs uv_run itself before it sleeps
-    jl_fence(); // [^store_buffering_1]
-    wake_thread(tid);
+    // If we released the iolock before this, it may be in uv_run by now. It will look awake to
+    // later wakes, which then skip it, so this one must also get it out of there.
+    wakeup_thread(ct, tid);
 }
 
 // Round-robin start hint for jl_wakeup_threadpool, sharded across cache-line-padded
@@ -617,6 +618,8 @@ JL_DLLEXPORT jl_task_t *jl_task_get_next(jl_value_t *trypoptask, jl_value_t *q, 
                             // whoever leaves work in the loop from now on wakes the event loop thread
                             jl_uv_loop_unwatched = !active;
                             jl_mutex_unlock_nogc(&jl_uv_mutex);
+                            if (active && jl_threadpoolid(ptls->tid) == -1)
+                                jl_wake_io_loop_thread(); // like JL_UV_UNLOCK
                         }
                     }
                     // optimization: check again first if we may have work to do.

@@ -876,6 +876,60 @@ end
     close(t)
 end
 
+@testset "event loop thread wakeup after a foreign thread ran the event loop (#47201)" begin
+    # if this fails, the child hangs: no thread runs the event loop, so its timer never fires
+    program = raw"""
+        # spin without yielding, since a thread in the scheduler may run the event loop
+        function spin_until(f)
+            while !f()
+                GC.safepoint()
+                ccall(:jl_cpu_pause, Cvoid, ())
+            end
+        end
+        spin(seconds) = (t = time_ns() + seconds * 1e9; spin_until(() -> time_ns() > t))
+
+        const event = Threads.Event()
+        const waiting = Threads.Atomic{Bool}(false)
+
+        # leave the scheduler, but don't exit, which would wake the event loop thread
+        stay_in_c() = @ccall gc_safe=true uv_sleep(typemax(Cuint)::Cuint)::Cvoid
+        function waiter(::Ptr{Cvoid})
+            waiting[] = true
+            wait(event) # runs the event loop, since the pool threads are busy
+            stay_in_c()
+        end
+        function notifier(::Ptr{Cvoid})
+            spin_until(() -> waiting[])
+            spin(0.5) # until the pool threads are asleep
+            notify(event)
+            stay_in_c()
+        end
+        precompile(waiter, (Ptr{Cvoid},))
+        precompile(notifier, (Ptr{Cvoid},))
+        start_thread(f::Ptr{Cvoid}) = Base.uv_error("uv_thread_create",
+            @ccall uv_thread_create(Ref{UInt}(0)::Ptr{UInt}, f::Ptr{Cvoid}, C_NULL::Ptr{Cvoid})::Cint)
+
+        Threads.@threads :static for i in 1:2
+            if i == 1
+                global sleeper = @async sleep(1)
+                yield() # start the timer
+                start_thread(@cfunction(waiter, Cvoid, (Ptr{Cvoid},)))
+                start_thread(@cfunction(notifier, Cvoid, (Ptr{Cvoid},)))
+            end
+            spin_until(() -> waiting[])
+            spin(0.2)
+            i == 1 && wait(sleeper)
+        end
+    """
+    cmd = `$(Base.julia_cmd()) --depwarn=error --rr-detach --startup-file=no --threads=2,0 -e $program`
+    proc = run(pipeline(cmd; stdout, stderr); wait=false)
+    t = Timer(60) do _
+        kill(proc, Base.SIGKILL)
+    end
+    @test success(proc)
+    close(t)
+end
+
 @testset "GC with a foreign thread reusing an exited thread's pthread id" begin
     # if this fails, the child hangs waiting for the foreign thread to reach a safepoint
     script = joinpath(@__DIR__, "foreign_thread_reuse.jl")
