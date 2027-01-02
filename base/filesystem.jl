@@ -401,8 +401,17 @@ bytesavailable(f::File) = max(0, filesize(f) - position(f)) # position can be > 
 
 eof(f::File) = bytesavailable(f) == 0
 
-function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))
-    nr = min(nb, bytesavailable(f))
+# The number of bytes left to read, or `nothing` if only reading can tell. The size of a pipe or
+# device doesn't say it, nor does a size of 0, which most files in `/proc` have.
+function bytesleft(f::File)
+    st = stat(f)
+    return isfile(st) && filesize(st) > 0 ? max(0, filesize(st) - position(f)) : nothing
+end
+
+function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))::Int
+    left = bytesleft(f)
+    left === nothing && return readbytes_nosize!(f, b, nb)
+    nr = min(nb, left)
     if length(b) < nr
         resize!(b, nr)
     end
@@ -411,9 +420,41 @@ function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))
     uv_error("read", ret)
     return ret
 end
-read(io::File) = read!(io, Base.StringVector(bytesavailable(io)))
-readavailable(io::File) = read(io)
-read(io::File, nb::Integer) = read!(io, Base.StringVector(min(nb, bytesavailable(io))))
+
+# `readbytes!` for a file whose size doesn't tell how much there is. If `all` is false, stop after
+# one system call, which returns what is there, and only waits if there is nothing.
+function readbytes_nosize!(f::File, b::MutableDenseArrayType{UInt8}, nb::Integer, all::Bool=true)
+    olb = lb = length(b)
+    nr = 0
+    GC.@preserve b while true
+        if nr == lb < nb
+            lb += Int(min(nb - lb, max(lb, 1024)))
+            resize!(b, lb)
+        end
+        ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
+                    f.handle, pointer(b, nr + 1), min(lb, nb) - nr)
+        # there is no more for now, in non-blocking mode; don't lose what was read before
+        ret == Base.UV_EAGAIN && nr > 0 && break
+        uv_error("read", ret)
+        nr += Int(ret)
+        (ret == 0 || nr == nb || !all) && break
+    end
+    lb > olb && resize!(b, max(olb, nr))
+    return nr
+end
+
+read(io::File) = read(io, typemax(Int))
+function read(io::File, nb::Integer)
+    left = bytesleft(io)
+    left === nothing || return read!(io, Base.StringVector(min(nb, left)))
+    b = Base.StringVector(min(nb, 1024))
+    return resize!(b, readbytes_nosize!(io, b, nb))
+end
+function readavailable(io::File)
+    bytesleft(io) === nothing || return read(io)
+    b = Base.StringVector(1024)
+    return resize!(b, readbytes_nosize!(io, b, length(b), false))
+end
 
 const SEEK_SET = Int32(0)
 const SEEK_CUR = Int32(1)
