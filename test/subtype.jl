@@ -4120,6 +4120,10 @@ let A = Tuple{Problem65566, Int, Union{C1, C2}} where {
     @test @elapsed(typeintersect(A, B)) < 10
 end
 
+# `B` can be `Union{}` although its lower bound is `A`, since `A` can be `Union{}`, too
+@testintersect((Tuple{Ref{A}, Ref{B}} where {A, A<:B<:Ref{A}}), (Tuple{Ref{A}, Ref{B}} where {A, B<:Ref{Ref{A}}}),
+               Tuple{Ref{Union{}}, Ref{Union{}}})
+
 # `obviously_unequal` looks inside `Type{X}`
 let unequal(a, b) = ccall(:jl_obviously_unequal, Cint, (Any, Any), a, b) != 0
     @test unequal(Type{Int}, Type{Integer})
