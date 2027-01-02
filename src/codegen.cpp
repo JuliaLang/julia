@@ -7382,9 +7382,9 @@ static void emit_ssaval_assign(jl_codectx_t &ctx, ssize_t ssaidx_0based, jl_valu
     ctx.ssavalue_assigned[ssaidx_0based] = true;
 }
 
-// The tindex for storing a union to a place without a box. There, 0 is not valid, but `tindex` is 0
-// if the value is undefined (or has a type that is not in the union, and so is never read). Such a
-// value may still be copied or boxed, so it needs any inbounds tindex.
+// The tindex for storing a union to a place without a box. `tindex` may be 0, if the value is
+// undefined or has a type that is not in the union. The program never reads such a value, but
+// `box_union` may still box it, and traps on 0 if there is no box. So use the first type instead.
 static Value *inbounds_tindex(jl_codectx_t &ctx, Value *tindex)
 {
     return ctx.builder.CreateSelect(ctx.builder.CreateIsNull(tindex),
@@ -11563,7 +11563,9 @@ static jl_llvm_functions_t
             // PHI is undef on this branch. But still may need to put a valid pointer in place.
             if (VN)
                 VN->addIncoming(undef_value_for_type(VN->getType()), FromBB);
-            if (TindexN) // 0 lets the runtime / optimizer know this is unknown / null, so that it won't try to union_move / copy it later
+            // With a (null) box, 0 means that there is no value, so that nothing is copied or boxed later.
+            // Without a box, 0 is not valid (see `inbounds_tindex`).
+            if (TindexN)
                 TindexN->addIncoming(ConstantInt::get(getInt8Ty(ctx.builder.getContext()), VN ? 0x00 : 0x01), FromBB);
             if (dest)
                 ctx.builder.CreateLifetimeStart(dest);
