@@ -1413,6 +1413,26 @@ ftwoparams(::TwoParams{<:Real,<:Real}) = 3
 @testintersect(Tuple{Val{Val{0}}, Val{N}} where N, Tuple{Val{Val{N}}, Val{N}} where N, Tuple{Val{Val{0}},Val{0}})
 @testintersect(Tuple{Val{Val{N}}, Val{0}} where N, Tuple{Val{Val{N}}, Val{N}} where N, Tuple{Val{Val{0}},Val{0}})
 
+# a `Union` is a type, so it can't equal a type parameter that is not a type
+union_or_value(::Ref{<:Union{Nothing,Val{Union{M,K}}}}) where {M,K} = 1
+union_or_value(::Any) = 2
+let A = Union{Nothing,Val{2}},
+    B2 = Union{Nothing,Val{Union{M,K}}} where {M,K},
+    B3 = Union{Nothing,Val{Union{M,K,Int}}} where {M,K}
+    @test !(Val{2} <: (Val{Union{M,K}} where {M,K}))
+    @test !(Ref{Val{2}} <: (Ref{<:Val{Union{M,K}}} where {M,K}))
+    @test !(Union{Nothing,Ref{Tuple{2}}} <: (Union{Nothing,Ref{Tuple{Union{M,K}}}} where {M,K}))
+    @test !(A <: B2)
+    @test !(A <: B3)
+    @test Union{Nothing,Val{Union{Int,String}}} <: B2
+    @testintersect(A, B2, Nothing)
+    @testintersect(A, B3, Nothing)
+    @test Base.morespecific(A, B2)
+    @test Base.morespecific(A, B3)
+    @test union_or_value(Ref(Val(2))) == 2
+    @test union_or_value(Ref(Val(Int))) == 1
+end
+
 # a bunch of cases found by fuzzing
 let a = Tuple{Float64,T7} where T7,
     b = Tuple{S5,Tuple{S5}} where S5
@@ -4253,7 +4273,8 @@ end
 @test Tuple{Val{1}, Pair{1,1}} <: typeintersect(Tuple{Val{N}, Pair{S,T} where {S, T<:Union{N,Int}}} where N, Tuple{Val{1}, Pair})
 @test Tuple{Val{0}, Vector{Tuple{}}} <: typeintersect(Tuple{Val{N}, Vector{NTuple{N,S} where S<:N}} where N, Tuple{Val{0}, Vector})
 @test Tuple{Val{1}, 1} <: typeintersect(Tuple{Val{1}, T} where {S, T>:S}, Tuple{Val{N}, N} where N)
-@test intersection_env(Tuple{Type{3}}, Tuple{Type{Union{T,S}}} where {T, S})[1] == Tuple{Type{3}}
+# but `Union{T,S}` is a type, so it can't be 3 (this threw a `TypeError` for the static parameters)
+@test intersection_env(Tuple{Type{3}}, Tuple{Type{Union{T,S}}} where {T, S})[1] === Union{}
 let S = Tuple{Ref{X}, Val{-1}, Ref{X}} where X
     @test Tuple{Ref{Any}, Val{-1}, Ref{Any}} <: typeintersect(S, Tuple{Ref{B}, Val{N}, Ref{B}} where {N, B>:NTuple{N,Int}})
 end
