@@ -1149,6 +1149,45 @@ end
 global global_error_switch = false
 @test f_must_throw_phinode_edge() == 1
 
+# A `NewvarNode` in a `try` also resets the variable for the `catch` block
+function gen_newvar_in_try(world::UInt, source, _)
+    x = SlotNumber(2)
+    ci = make_codeinfo(Any[
+        # block 1
+        Expr(:(=), x, 1),
+        # block 2
+        EnterNode(6),
+        # block 3
+        NewvarNode(x),
+        Expr(:call, error, "This error is expected"),
+        ReturnNode(),
+        # block 4
+        Expr(:isdefined, x),
+        ReturnNode(SSAValue(6))
+    ]; slottypes=Any[Any, Any])
+    ci.slotnames = Symbol[:var"#self#", :x]
+    ci.nargs = 1
+    ci.isva = false
+    return ci
+end
+@eval function f_newvar_in_try()
+    $(Expr(:meta, :generated, gen_newvar_in_try))
+    $(Expr(:meta, :generated_only))
+    #= no body =#
+end
+@test !f_newvar_in_try()
+
+# In code that isn't inferred, codegen resets the variable, which a `catch` has to see too
+@eval module UninferredNewvar
+    Base.Experimental.@compiler_options infer=false
+    function f_newvar_in_try()
+        $(Expr(:meta, :generated, gen_newvar_in_try))
+        $(Expr(:meta, :generated_only))
+        #= no body =#
+    end
+end
+@test !UninferredNewvar.f_newvar_in_try()
+
 # Test that IRShow debuginfo printing works with IRCode owned by the active Compiler module.
 function irshow_debuginfo_smoke(x)
     y = x + 1
