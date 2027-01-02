@@ -1630,7 +1630,6 @@ function prepend!(a::AbstractVector, iter...)
 end
 
 function _prepend!(a::Vector, ::Union{HasLength,HasShape}, iter)
-    @_terminates_locally_meta
     require_one_based_indexing(a)
     len = Int(length(iter))::Int
     sizehint!(a, length(a) + len; first=true, shrink=false)
