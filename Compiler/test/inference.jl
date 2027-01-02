@@ -9970,6 +9970,15 @@ let code = Compiler.typeinf_ext_toplevel(Any[Core.svec(Any,Tuple{typeof(tt57873)
     #   @ Main REPL[1]:4
 end
 
+# `--compile=all` compiles the generic fallback of each method, also if it has static parameters
+generic_fallback(x) = x
+generic_fallback_sparams(x::Vector{T}) where {T} = T
+for f in (generic_fallback, generic_fallback_sparams)
+    mi = ccall(:jl_get_unspecialized, Any, (Any,), only(methods(f)))::Core.MethodInstance
+    code = Compiler.typeinf_ext_toplevel(Any[mi], [Base.get_world_counter()], false, false)[1]
+    @test any(ci -> ci isa Core.CodeInstance && Compiler.get_ci_mi(ci) === mi, code)
+end
+
 function ss57873(a::Vector{String}, pref)
     ret = String[]
     for j in a

@@ -2756,7 +2756,11 @@ function compile!(codeinfos::Vector{Any}, workqueue::CompilationQueue;
             callee = item
             isinspected(workqueue, callee) && continue
             mi = get_ci_mi(callee)
-            if !has_valid_abi_sparams(mi)
+            # Compiled code cannot call this, but dispatch can call the generic fallback of a
+            # method, which gets the static parameters as an argument.
+            def = mi.def
+            is_fallback = def isa Method && isdefined(def, :unspecialized) && mi === def.unspecialized
+            if !is_fallback && !has_valid_abi_sparams(mi)
                 markinspected!(workqueue, callee)
                 continue
             end

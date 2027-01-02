@@ -75,5 +75,8 @@ precompile_test_harness() do dir
         Base.Linking.link_image(joinpath(dir, "sys.o.a"), joinpath(dir, "sys.so"))
         str = readchomp(`$(Base.julia_cmd()) -t1,0 -J  $(dir)/sys.so -e 'Base.scrub_repl_backtrace(nothing); println("loaded"); main()'`)
         @test split(str, '\n') == ["loaded", "Running thread init..."]
+        # this calls methods with static parameters that are not specialized in the image
+        str = readchomp(`$(Base.julia_cmd()) -t1,0 -J $(dir)/sys.so -e 'try [1, 2][3] catch e; showerror(stdout, e) end'`)
+        @test str == "BoundsError: attempt to access 2-element Vector{Int64} at index [3]"
     end
 end
