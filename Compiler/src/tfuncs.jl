@@ -2768,20 +2768,25 @@ end
 end
 
 function memorynew_nothrow(argtypes::Vector{Any})
+    length(argtypes) == 2 || return false
     if !(argtypes[1] isa Const && argtypes[2] isa Const)
         return false
     end
     MemT = argtypes[1].val
-    if !(isconcretetype(MemT) && MemT <: GenericMemory)
+    if !(isconcretetype(MemT) && MemT <: GenericMemory && isdefined(MemT, :instance))
         return false
     end
     len = argtypes[2].val
-    if !(len isa Int && 0 <= len < typemax(Int))
+    if !(len isa Int && 0 <= len < typemax(Int) - 1)
         return false
     end
     elsz = datatype_layoutsize(MemT)
-    overflows = checked_smul_int(len, elsz)[2]
-    return !overflows
+    nbytes, overflows = checked_smul_int(len, elsz)
+    if datatype_arrayelem(MemT) == 2
+        nbytes, ovf2 = checked_sadd_int(nbytes, len)
+        overflows |= ovf2
+    end
+    return !overflows && nbytes < typemax(Int) - 1
 end
 
 # Query whether the given builtin is guaranteed not to throw given the `argtypes`.

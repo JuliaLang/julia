@@ -2213,3 +2213,9 @@ end
     @test !Compiler.is_consistent(Base.infer_effects((m::Union{Module, Symbol},) -> getfield(m, :x), (Union{Module, Symbol},)))
     @test !Compiler.is_nothrow(Base.infer_effects((m::Module, s::Symbol) -> getfield(m, s, false), (Module, Symbol)))
 end
+
+@testset "memorynew_nothrow" begin
+    @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(GenericMemory{:invalid, Int, Core.CPU}, 1), ()))
+    @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(Memory{Union{Int, Float64}}, div(typemax(Int), 8)), ()))
+    @test !Compiler.is_nothrow(Base.infer_effects(() -> Core.memorynew(Memory{UInt8}, typemax(Int) - 1), ()))
+end
