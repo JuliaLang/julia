@@ -615,6 +615,8 @@ const SRC_DIR = normpath(Base.SOURCEDIR, "src")
 
 # Take a file-system path and try to form a concise representation of it
 # based on the package ecosystem
+# This only looks for a nicer way to print the path, so a file that cannot be accessed is
+# treated like one that does not exist, instead of throwing an error
 # filenamecache is a dict of spath -> (fullpath or "" if !isfile, modulename, shortpath)
 function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,String,String}})
     return get!(filenamecache, spath) do
@@ -624,12 +626,12 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
         lib_dir = abspath(Sys.BINDIR, Base.LIBDIR)
         if startswith(path_norm, SRC_DIR)
             remainder = only(split(path_norm, SRC_DIR, keepempty=false))
-            return (isfile(path_norm) ? path_norm : ""), "@juliasrc", remainder
+            return (Base.isaccessiblefile(path_norm) ? path_norm : ""), "@juliasrc", remainder
         elseif startswith(path_norm, lib_dir)
             remainder = only(split(path_norm, lib_dir, keepempty=false))
-            return (isfile(path_norm) ? path_norm : ""), "@julialib", remainder
+            return (Base.isaccessiblefile(path_norm) ? path_norm : ""), "@julialib", remainder
         elseif isabspath(path)
-            if ispath(path)
+            if Base.isaccessiblepath(path)
                 # try to replace the file-system prefix with a short "@Module" one,
                 # assuming that profile came from the current machine
                 # (or at least has the same file-system layout)
@@ -644,11 +646,11 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
                             name = try
                                 get(Base.parsed_toml(project_file), "name", "")::String
                             catch err
-                                # a syntax error, or a name that isn't a string
-                                err isa Union{Base.TOML.ParserError, TypeError} || rethrow()
+                                # a syntax error, or a name that isn't a string, or the file can't be read
+                                err isa Union{Base.TOML.ParserError, TypeError, Base.IOError, SystemError} || rethrow()
                                 ""
                             end
-                            isempty(name) && return path, "", path # bad Project file
+                            isempty(name) && return path, "", path # bad or unreadable Project file
                             # return the joined the module name prefix and path suffix
                             _short_path = path[nextind(path, sizeof(root)):end]
                             return path, string("@", name), _short_path
@@ -657,7 +659,7 @@ function short_path(spath::Symbol, filenamecache::Dict{Symbol, Tuple{String,Stri
                 end
             end
             return path, "", path
-        elseif isfile(possible_base_path)
+        elseif Base.isaccessiblefile(possible_base_path)
             # do the same mechanic for Base (or Core/Compiler) files as above,
             # but they start from a relative path
             return possible_base_path, "@Base", path_norm
