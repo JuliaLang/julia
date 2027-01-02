@@ -375,6 +375,22 @@ a[is..., end, js..., begin]
 15  (return %₁₄)
 
 ########################################
+# multidimensional getindex with end and nested splat
+a[(is...)..., end]
+#---------------------
+1   TestMod.a
+2   (call core.tuple top.iterate core.tuple)
+3   TestMod.is
+4   (call core._apply_iterate top.iterate core._apply_iterate %₂ %₃)
+5   (call top.length %₄)
+6   (call top.+ 1 %₅)
+7   (call top.lastindex %₁ %₆)
+8   (call core.tuple %₁)
+9   (call core.tuple %₇)
+10  (call core._apply_iterate top.iterate top.getindex %₈ %₄ %₉)
+11  (return %₁₀)
+
+########################################
 # getindex with nontrivial array expression and begin/end
 f()[end]
 #---------------------

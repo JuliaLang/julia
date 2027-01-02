@@ -670,6 +670,9 @@ end
     u = (1,2:3)
     @test X[u...,begin+1:end] == @view X[u...,begin+1:end]
     @test X[(1,)...,(2,)...,2:end] == @view X[(1,)...,(2,)...,2:end]
+    v = ((1,), (2:3,))
+    @test X[1,2:3,2:4] == @view X[(v...)...,begin+1:end]
+    @test X[1,2:3,4] == @view X[(v...)...,end]
 
     # test macro hygiene
     let size=(x,y)-> error("should not happen"), Base=nothing
@@ -736,7 +739,8 @@ end
         @test x == [5,6,35,4]
         x[Y[2:3]] .= 7:8
         @test x == [5,8,7,4]
-        x[(3,)..., ()...] += 3
+        x[(3,)..., ()...] += 1
+        x[(((3,), ())...)...] += 2
         @test x == [5,8,10,4]
         i = Int[]
         # test that lhs expressions in update operations are evaluated only once:
@@ -762,6 +766,7 @@ end
     @test X[begin:end,2,Y[begin+1:end]] == @views X[begin:end,2,Y[begin+1:end]]
     @test X[u...,begin+1:end] == @views X[u...,begin+1:end]
     @test X[(1,)...,(2,)...,2:end] == @views X[(1,)...,(2,)...,2:end]
+    @test X[1,2:3,2:4] == @views X[(v...)...,begin+1:end]
 
     # @views for zero dimensional arrays
     A = Array{Int, 0}(undef)
