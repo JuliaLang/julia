@@ -1651,6 +1651,30 @@ let result = code_escapes() do
     @test has_no_escape(result.state[SSAValue(i)])
 end
 
+# a callee can return an object that is known elsewhere, even if this frame doesn't let it escape
+mutable struct ReturnedObject; x::Any; end
+const known_object = ReturnedObject(nothing)
+@noinline return_new_object(x) = ReturnedObject(x)
+@noinline return_known_object(c::Bool) = c ? known_object : ReturnedObject(nothing)
+@noinline return_known_svec(c::Bool) = c ? Core.svec(known_object) : Core.svec()
+@noinline return_element(xs::Vector{ReturnedObject}) = xs[1]
+let result = code_escapes(() -> (obj = return_new_object(1); obj.x))
+    i = only(findall(isinvoke(:return_new_object), result.ir.stmts.stmt))
+    @test !has_all_escape(result.state[SSAValue(i)])
+end
+let result = code_escapes(c -> (obj = return_known_object(c); obj.x), (Bool,))
+    i = only(findall(isinvoke(:return_known_object), result.ir.stmts.stmt))
+    @test has_all_escape(result.state[SSAValue(i)])
+end
+let result = code_escapes(c -> length(return_known_svec(c)), (Bool,))
+    i = only(findall(isinvoke(:return_known_svec), result.ir.stmts.stmt))
+    @test has_all_escape(result.state[SSAValue(i)])
+end
+let result = code_escapes(xs -> (obj = return_element(xs); obj.x), (Vector{ReturnedObject},))
+    i = only(findall(isinvoke(:return_element), result.ir.stmts.stmt))
+    @test has_all_escape(result.state[SSAValue(i)])
+end
+
 function with_self_aliased(from_bb::Int, succs::Vector{Int})
     worklist = Int[from_bb]
     visited = BitSet(from_bb)
