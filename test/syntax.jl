@@ -2848,6 +2848,12 @@ end
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :broadcasted)) == 3
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :materialize)) == 1
     @test ncalls_in_lowered(:((.+)(a, b .- (.^)(c, 2))), GlobalRef(Base, :BroadcastFunction)) == 0
+
+    # macros can replace the operator by any expression, also with flisp lowering (#53494)
+    ex = Expr(:., :(Base.:+))
+    fl_ex = Base.fl_lower(@__MODULE__, ex, Base.get_world_counter(), false, LineNumberNode(0))[1]
+    @test Core.eval(@__MODULE__, ex) === Base.BroadcastFunction(+)
+    @test Core.eval(@__MODULE__, fl_ex) === Base.BroadcastFunction(+)
 end
 
 module M59008 # dotop with globalref LHS

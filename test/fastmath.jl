@@ -263,6 +263,10 @@ end
     @test @fastmath(minimum!(abs2, x1, x .+ im)) ≈ minimum(abs2, x .+ im; dims=1)
 end
 
+@testset "standalone dotted operator (#53494)" begin
+    @test @fastmath(mapreduce(x -> (x - 1, x + 1), .+, [1.0, 2.0, 3.0])) == (3.0, 9.0)
+end
+
 @testset "issue #10544" begin
     a = fill(1.,2,2)
     b = fill(1.,2,2)
