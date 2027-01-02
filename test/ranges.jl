@@ -2232,6 +2232,39 @@ end
         end
     end
 end
+
+# has `+` and `*`, but neither `-`, `isfinite` nor broadcasting
+struct LinRangePoint
+    x::Float64
+end
+LinRangePoint(p::LinRangePoint) = p
+Base.:+(p::LinRangePoint, q::LinRangePoint) = LinRangePoint(p.x + q.x)
+Base.:*(s::Real, p::LinRangePoint) = LinRangePoint(s * p.x)
+
+@testset "LinRange of points, nested arrays and other elements" begin
+    p, q, pq = LinRangePoint(1), LinRangePoint(2), LinRangePoint(1.5)
+    @test @inferred(LinRange{LinRangePoint}(p, q, 3)[2]) === pq
+    @test LinRange{Vector{LinRangePoint}}([p], [q], 3)[2] == [pq]
+
+    # nested arrays
+    @test @inferred(LinRange([[1.0]], [[2.0]], 3)[2]) == [[1.5]]
+    @test LinRange([[[1.0], [2.0]]], [[[2.0], [4.0]]], 3)[2] == [[[1.5], [3.0]]]
+    @test all(==([[0.1]]), LinRange([[0.1]], [[0.1]], 6))
+    @test LinRange([[-floatmax()]], [[floatmax()]], 3)[2] == [[0.0]]
+
+    # 0-dimensional arrays
+    @test @inferred(LinRange(fill(1.0), fill(2.0), 3)[2]) == fill(1.5)
+    @test LinRange(fill([1.0]), fill([2.0]), 3)[2] == fill([1.5])
+    @test LinRange([fill(1.0)], [fill(2.0)], 3)[2] == [fill(1.5)]
+
+    # arrays whose type is not kept by broadcasting
+    a, b = 1.0:3.0, 3.0:5.0
+    @test LinRange{typeof(a)}(a, b, 3)[2] === 2.0:4.0
+
+    @test isequal(LinRange{Vector{Union{Missing,Float64}}}([1.0, missing], [2.0, missing], 3)[2], [1.5, missing])
+    @test_throws DimensionMismatch LinRange{Vector{Float64}}([1.0, 2.0], [1.0], 3)[2]
+end
+
 @testset "issue #23178" begin
     r = range(Float16(0.1094), stop=Float16(0.9697), length=300)
     @test r[1] == Float16(0.1094)
