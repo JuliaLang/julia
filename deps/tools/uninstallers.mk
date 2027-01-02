@@ -25,8 +25,11 @@ endef
 $(foreach dep,$(DEP_LIBS_STAGED_ALL),$(eval $(call define-uninstaller,$(dep))))
 
 # for each subproject with a manifest, keep the user aware if something is not the expected version
+# A subproject that does not define UNINSTALL_* never writes a manifest, so do not expect one
+# (but still report one that another configuration left behind).
 $(addprefix version-check-,$(DEP_LIBS_STAGED_ALL)) : version-check-% : install-%
-	@if [ ! -e $(build_prefix)/manifest/$* ] || ( \
+	@if ( [ ! -e $(build_prefix)/manifest/$* ] && [ -n "$(UNINSTALL_$*)" ] ) || ( \
+			[ -e $(build_prefix)/manifest/$* ] && \
 			[ "1" != "`wc -w $(build_prefix)/manifest/$* | cut -f 1 -d ' '`" ] && \
 			[ "$(UNINSTALL_$*)" != "`cat $(build_prefix)/manifest/$*`" ]) ; then \
 		echo "WARNING: using mismatched version for $$( if [ -e $(build_prefix)/manifest/$* ]; then cat $(build_prefix)/manifest/$*; else echo $*; fi):" ; \
