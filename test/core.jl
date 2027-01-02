@@ -4849,6 +4849,33 @@ let effects = Base.infer_effects((Union{_CtorSlotNarrowVal, _CtorSlotNarrowVal2}
     @test Core.Compiler.is_nothrow(effects)
 end
 
+@testset "default constructors with reserved field names" begin
+    struct _CtorSpecialFieldNames
+        ccall::Int
+        cglobal::Int
+        var"#ctor-self#"::Int
+        var"#self#"::Any
+        var"#unused#"::Int
+    end
+    s = _CtorSpecialFieldNames(1, 2, 3, 4, 5)
+    s2 = _CtorSpecialFieldNames(1.0, 2.0, 3.0, 4, 5.0)
+    @test (s.ccall, s.cglobal, getfield(s, 3), getfield(s, 4), getfield(s, 5)) === (1, 2, 3, 4, 5)
+    @test (s2.ccall, s2.cglobal, getfield(s2, 3), getfield(s2, 4), getfield(s2, 5)) === (1, 2, 3, 4, 5)
+    @test Base.uncompressed_ir(first(methods(_CtorSpecialFieldNames))).slotnames[2:3] == [:ccall, :cglobal]
+
+    struct _CtorSpecialFieldNamesParam{T}
+        ccall::T
+        cglobal::T
+        var"#ctor-self#"::T
+        var"#self#"::T
+        var"#unused#"::T
+    end
+    p = _CtorSpecialFieldNamesParam(1, 2, 3, 4, 5)
+    p2 = _CtorSpecialFieldNamesParam{Float64}(1, 2, 3, 4, 5)
+    @test (p.ccall, p.cglobal, getfield(p, 3), getfield(p, 4), getfield(p, 5)) === (1, 2, 3, 4, 5)
+    @test (p2.ccall, p2.cglobal, getfield(p2, 3), getfield(p2, 4), getfield(p2, 5)) === (1.0, 2.0, 3.0, 4.0, 5.0)
+end
+
 # issue #8846, generic macros
 macro m8846(a, b=0)
     a, b
