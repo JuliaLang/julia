@@ -159,6 +159,8 @@
                      Expr(:block, LineNumberNode(1), :c))
             @test parsestmt("a::T -> b") ==
                 Expr(:->, Expr(:(::), :a, :T), Expr(:block, LineNumberNode(1), :b))
+            @test parsestmt("a::(T) -> b") ==
+                Expr(:->, Expr(:(::), :a, :T), Expr(:block, LineNumberNode(1), :b))
         end
 
         @testset "elseif" begin

@@ -366,8 +366,20 @@ tests = [
         "x::T->c"  =>  "(-> (tuple (::-i x T)) c)"
         "\$a->b"   =>  "(-> (tuple (\$ a)) b)"
         "\$(a)->b" =>  "(-> (tuple (\$ (parens a))) b)"
-        # FIXME "&(a)->b"  =>  "(-> (tuple-p (& (parens a))) b)"
-        # FIXME "::(a)->b" =>  "(-> (tuple-p (:: (parens a))) b)"
+        "&(a)->b"  =>  "(-> (tuple (& (parens a))) b)"
+        "::(a)->b" =>  "(-> (tuple (::-pre (parens a))) b)"
+        "\$&(a)->b" => "(-> (tuple (\$ (& (parens a)))) b)"
+        # Parens are only an argument list if they start the left hand side
+        "(a)->b"      =>  "(-> (tuple-p a) b)"
+        "x::(T)->c"   =>  "(-> (tuple (::-i x (parens T))) c)"
+        "x::(A.T)->c" =>  "(-> (tuple (::-i x (parens (. A T)))) c)"
+        "(x)::(T)->c" =>  "(-> (tuple (::-i (parens x) (parens T))) c)"
+        ":(a)->b"     =>  "(-> (tuple (quote-: (parens a))) b)"
+        ":(a;b)->c"   =>  "(-> (tuple (quote-: (block-p a b))) c)"
+        "x.:(a)->b"   =>  "(-> (tuple (. x (quote-: (parens a)))) b)"
+        "x.\$(a)->b"  =>  "(-> (tuple (. x (\$ (parens a)))) b)"
+        "x::(a,b)->c" =>  "(-> (tuple (::-i x (tuple-p a b))) c)"
+        "x^(a)->b"    =>  "(call-i x ^ (-> (tuple-p a) b))"
         # `where` combined with `->` still parses strangely. However:
         # * It's extra hard to add a tuple around the `x` in this syntax corner case.
         # * The user already needs to add additional, ugly, parens to get this
