@@ -298,6 +298,24 @@ drs2 = map(x->Dates.Date(first(x)):step(x):Dates.Date(last(x)), drs)
 @test all(x->findall(in(x), x)==[1:length(x);], drs[1:4])
 @test isempty(dr2)
 @test all(x->reverse(x) == range(last(x), step=-step(x), length=length(x)), drs)
+@testset "comparing a StepRange and a StepRangeLen" begin
+    r = typemin(DateTime):Day(1):typemax(DateTime) # too many elements to compare each
+    s = range(first(r); step=step(r), length=length(r))
+    @test s isa StepRangeLen
+    @test r == s == r
+    @test r != range(first(r); step=step(r), length=length(r)-1) != r
+    @test r != range(first(r); step=Hour(24), length=2) != r
+    # these differ only between their ends, where a month is added to another day
+    r = Date(2020, 2, 29):Month(1):Date(2021, 2, 28)
+    s = StepRangeLen(Date(2020, 3, 31), Month(1), 13, 2)
+    @test (first(r), step(r), last(r), length(r)) == (first(s), step(s), last(s), length(s))
+    @test r[2] != s[2]
+    @test r != s != r
+    @test r == StepRangeLen(Date(2020, 2, 29), Month(1), 13) == r
+    # the same elements from another reference
+    r = Date(2020, 1, 1):Day(1):Date(2020, 12, 31)
+    @test r == StepRangeLen(Date(2020, 3, 1), Day(1), 366, 61) == r
+end
 @test all(x->minimum(x) == (step(x) < zero(step(x)) ? last(x) : first(x)), drs[4:end])
 @test all(x->maximum(x) == (step(x) < zero(step(x)) ? first(x) : last(x)), drs[4:end])
 @test all(drs[1:3]) do dd

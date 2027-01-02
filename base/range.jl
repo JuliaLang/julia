@@ -1215,15 +1215,39 @@ end
 
 ==(r::OneTo, s::OneTo) = last(r) == last(s)
 
-==(r::T, s::T) where {T<:Union{StepRangeLen,LinRange}} =
+==(r::T, s::T) where {T<:LinRange} =
     (isempty(r) & isempty(s)) | ((first(r) == first(s)) & (length(r) == length(s)) & (last(r) == last(s)))
 
-function ==(r::Union{StepRange{T},StepRangeLen{T,T}}, s::Union{StepRange{T},StepRangeLen{T,T}}) where {T}
-    isempty(r) && return isempty(s)
+function ==(r::StepRangeLen, s::StepRangeLen)
+    if r === s && !isempty(r)
+        # All elements are equal to themselves, unless they are NaN. An infinite step gives
+        # NaN at the offset; if there is any other NaN, the first or the last element is one.
+        return (first(r) == first(s)) &
+               (unsafe_getindex(r, r.offset) == unsafe_getindex(s, s.offset)) &
+               (last(r) == last(s))
+    end
+    # The elements are rounded after they are computed from the reference and the step, so
+    # those in between can differ even if the first, the last and the rounded step are equal.
+    return invoke(==, Tuple{AbstractRange,AbstractRange}, r, s)
+end
+
+# Integer elements are exact, so the ends and the step determine them
+function ==(r::StepRange{T,S}, s::StepRangeLen{T,T,S}) where {T<:Integer,S<:Integer}
+    (isempty(r) | isempty(s)) && return isempty(r) & isempty(s)
     _has_length_one(r) && return _has_length_one(s) & (first(r) == first(s))
-    iszero(step(r)) && return iszero(step(s)) && (first(r) == first(s)) && (length(r) == length(s))
     (first(r) == first(s)) & (step(r) == step(s)) & (last(r) == last(s))
 end
+==(r::StepRangeLen{T,T,S}, s::StepRange{T,S}) where {T<:Integer,S<:Integer} = s == r
+
+# Other ranges have the same elements if they compute them from the same numbers. Only compare the
+# elements if those differ, since there can be billions, for example in a range of dates.
+function ==(r::StepRange{T,S}, s::StepRangeLen{T,T,S}) where {T,S}
+    if isone(s.offset) && length(r) == length(s) && first(r) == s.ref && step(r) == step(s)
+        return true
+    end
+    return invoke(==, Tuple{AbstractRange,AbstractRange}, r, s)
+end
+==(r::StepRangeLen{T,T,S}, s::StepRange{T,S}) where {T,S} = s == r
 
 _has_length_one(r::OrdinalRange) = first(r) == last(r)
 _has_length_one(r::AbstractRange) = isone(length(r))
