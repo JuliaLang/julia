@@ -167,12 +167,12 @@ function validate_tokens(stream::ParseStream)
     fbyte = stream.output[1].byte_span+1  # Start after sentinel
     for i = 2:length(stream.output)
         node = stream.output[i]
-        if !is_terminal(node) || kind(node) == K"TOMBSTONE"
+        if !is_terminal(node)
             continue
         end
 
         k = kind(node)
-        nbyte = fbyte + node.byte_span
+        nbyte = fbyte + node.byte_span # A K"TOMBSTONE" can have bytes too
         tokrange = fbyte:nbyte-1
         error_kind = K"None"
 
@@ -239,6 +239,17 @@ function validate_tokens(stream::ParseStream)
                 _token_error_descriptions[k]
             end
             emit_diagnostic(stream, tokrange, error=msg)
+        elseif k == K"error" && i < length(stream.output) &&
+                kind(stream.output[i+1]) in KSet"string cmdstring"
+            # The closing delimiter of this string is missing, see parse_string().
+            # The error node is where the string ends, usually at the end of the
+            # file. Refer to the whole string, to show where it starts. But if
+            # there's an error inside of the string, that one is more specific
+            # and should come first.
+            str = stream.output[i+1]
+            has_inner_error = any(is_error, view(stream.output, i+1-str.node_span:i-1))
+            str_fbyte = has_inner_error ? fbyte : nbyte - str.byte_span
+            emit_diagnostic(stream, str_fbyte:nbyte-1, error="unterminated string literal")
         end
 
         if error_kind != K"None"

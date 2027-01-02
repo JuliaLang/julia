@@ -3690,7 +3690,9 @@ function parse_string(ps::ParseState, raw::Bool)
     else
         # Missing delimiter recovery
         # "str   ==> (string "str" (error-t))
-        bump_invisible(ps, K"error", TRIVIA_FLAG, error="unterminated string literal")
+        # The message is emitted in validate_tokens() when all errors inside of
+        # the string are known.
+        bump_invisible(ps, K"error", TRIVIA_FLAG)
     end
     # String interpolations
     # "$x$y$z"  ==> (string x y z)
@@ -3892,8 +3894,8 @@ function parse_atom(ps::ParseState, check_identifiers=true, has_unary_prefix=fal
             if peek(ps) == K"\""
                 bump(ps, TRIVIA_FLAG)
             else
-                bump_invisible(ps, K"error", TRIVIA_FLAG,
-                               error="unterminated `var\"\"` identifier")
+                bump_invisible(ps, K"error", TRIVIA_FLAG)
+                emit_diagnostic(ps, mark, error="unterminated `var\"\"` identifier")
             end
             t = peek_token(ps)
             k = kind(t)

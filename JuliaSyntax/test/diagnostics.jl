@@ -318,6 +318,43 @@ end
     ]
     @test diagnostic("\"\$x෴  \"") ==
         Diagnostic(4, 6, :error, "interpolated variable ends with invalid character; use `\$(...)` instead")
+
+    # Missing closing delimiter: start at the opening one
+    for (str, fbyte) in [
+            "x = \"abc\ny\n"        => 5,
+            "x = \"\"\"abc\ny\n"    => 5,
+            "x = `abc\ny\n"         => 5,
+            "x = r\"abc\ny\n"       => 6,
+            "x = \"\$y\n\$(z)\n"    => 5,
+            "x = \"\"\"\n  a\n  b"  => 5,
+            "x = \""                => 5,
+            "\"a\" \"b"             => 5,
+        ]
+        @test diagnostic(str) ==
+            Diagnostic(fbyte, ncodeunits(str), :error, "unterminated string literal")
+    end
+    @test diagnostic("x = var\"abc\ny\n") ==
+        Diagnostic(5, 14, :error, "unterminated `var\"\"` identifier")
+    # An error inside of the string comes first
+    @test diagnostic("\"\\k \$x\n", allow_multiple=true) == [
+        Diagnostic(2, 3, :error, "invalid escape sequence"),
+        Diagnostic(8, 7, :error, "unterminated string literal")
+    ]
+    @test diagnostic("\"\$(f(x)\n", allow_multiple=true) == [
+        Diagnostic(8, 7, :error, "Expected `)` or `,`"),
+        Diagnostic(8, 7, :error, "unterminated string literal")
+    ]
+    # Positions after a misplaced `@`, which the parser deletes
+    @test diagnostic("@A.@b.c \"abc", allow_multiple=true)[end] ==
+        Diagnostic(9, 12, :error, "unterminated string literal")
+    @test diagnostic("@A.@b.c \"\\k\"", allow_multiple=true)[end] ==
+        Diagnostic(10, 11, :error, "invalid escape sequence")
+    # The inner string is unterminated, and the outer one as a consequence
+    @test diagnostic("\"\$(\"x\n", allow_multiple=true) == [
+        Diagnostic(4, 6, :error, "unterminated string literal"),
+        Diagnostic(7, 6, :error, "Expected `)` or `,`"),
+        Diagnostic(7, 6, :error, "unterminated string literal")
+    ]
 end
 
 @testset "diagnostic printing" begin
