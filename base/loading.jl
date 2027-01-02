@@ -1831,14 +1831,16 @@ function __require(into::Module, mod::Symbol)
             if where.uuid === nothing
                 hint, dots = invokelatest(check_for_hint, into, mod)
                 hint_message = hint ? ", maybe you meant `import/using $(dots)$(mod)`" : ""
+                misnamed = misnamed_entry_point_message(PkgId(String(mod)))
+                misnamed_message = misnamed === nothing ? "" : "\n- $misnamed"
                 install_message = if mod != :Pkg
-                    start_sentence = hint ? "Otherwise, run" : "Run"
+                    start_sentence = hint || misnamed !== nothing ? "Otherwise, run" : "Run"
                     "\n- $start_sentence `import Pkg; Pkg.add($(repr(String(mod))))` to install the $mod package."
                 else  # for some reason Pkg itself isn't availability so do not tell them to use Pkg to install it.
                     ""
                 end
 
-                throw(ArgumentError("Package $mod not found in current path$hint_message.$install_message"))
+                throw(ArgumentError("Package $mod not found in current path$hint_message.$misnamed_message$install_message"))
             else
                 manifest_warnings = collect_manifest_warnings()
                 throw(ArgumentError("""
@@ -2125,10 +2127,81 @@ end
 
 disable_parallel_precompile::Bool = false
 
+# If there is no file `path`, find one next to it whose name differs only in case
+function find_file_with_other_case(path::String)::Union{Nothing,String}
+    dir, name = splitdir(path)
+    files = try
+        readdir(dir)
+    catch err
+        err isa IOError || rethrow()
+        return nothing
+    end
+    name in files && return nothing
+    for file in files
+        # `lowercase` throws if the name is not valid
+        isvalid(file) && isvalid(name) && lowercase(file) == lowercase(name) || continue
+        file = joinpath(dir, file)
+        isaccessiblefile(file) && return file
+    end
+    return nothing
+end
+
+# Look for a misnamed file where `entry_point_and_project_file` looks for the entry point of `pkg`
+function find_misnamed_implicit_entry_point(dir::String, pkg::PkgId)::Union{Nothing,String}
+    name = "$(pkg.name).jl"
+    for pkgdir in (joinpath(dir, pkg.name), joinpath(dir, name))
+        file = find_file_with_other_case(joinpath(pkgdir, "src", name))
+        file === nothing && continue
+        uuid = nothing
+        project_file = locate_project_file(pkgdir)
+        if project_file isa String
+            d = parsed_toml(project_file)
+            get(d, "name", pkg.name)::String == pkg.name || continue
+            uuid = get(d, "uuid", nothing)::Union{Nothing, String}
+            uuid = uuid === nothing ? dummy_uuid(project_file) : UUID(uuid)
+        end
+        # a `pkg` without UUID stands for any package of that name
+        (pkg.uuid === nothing || uuid == pkg.uuid) && return file
+    end
+    # a file without a project has no UUID
+    return pkg.uuid === nothing ? find_file_with_other_case(joinpath(dir, name)) : nothing
+end
+
+# If `pkg` cannot be located because the name of its entry-point file has the wrong case, such as
+# `src/foo.jl` for the package `Foo`, return a message that says so. `stopenv` is as in `_locate_package`.
+function misnamed_entry_point_message(pkg::PkgId, stopenv::Union{String, Nothing}=nothing)::Union{Nothing,String}
+    stack = loading_env_stack()
+    for (i, root) in enumerate(stack.load_path)
+        # a package without a uuid is not in a manifest, so none is read for it
+        env = pkg.uuid === nothing ? env_or_project_file(stack, i) : read_env(stack, i)
+        spec = env isa Union{ExplicitEnv, ImplicitEnv} ? _locate_package(env, pkg) : nothing
+        spec === missing && break
+        name = "$(pkg.name).jl"
+        file = nothing
+        if spec !== nothing
+            name = basename(spec.path)
+            file = find_file_with_other_case(spec.path)
+        elseif env isa ImplicitEnv
+            file = find_misnamed_implicit_entry_point(root, pkg)
+        end
+        if file !== nothing
+            return "The file $(repr(file)) was ignored, because its name differs in case from $(repr(name))."
+        end
+        (spec !== nothing || root == stopenv) && break
+    end
+    return nothing
+end
+
 # The error message for when `locate_package_load_spec(pkg, stopenv)` finds nothing.
 # `parent` is the package that `pkg` is an extension of, if it is one.
 function package_not_found_message(pkg::PkgId, stopenv::Union{String, Nothing}, parent::Union{PkgId, Nothing})
     pkgstr = repr(MIME"text/plain"(), pkg)
+    what = parent === nothing ? "Package $pkgstr" : "Extension $pkgstr of $(parent.name)"
+    misnamed = @lock require_lock misnamed_entry_point_message(pkg, search_stopenv(stopenv))
+    misnamed === nothing || return """
+        $what is required but its entry-point file was not found:
+         - $misnamed
+        """
     # unlike `_locate_package`, this finds the package also if the file does not exist
     found = @lock require_lock _search_package(loading_env_stack(), pkg, search_stopenv(stopenv))
     if found === nothing
@@ -2140,10 +2213,7 @@ function package_not_found_message(pkg::PkgId, stopenv::Union{String, Nothing}, 
     # An environment says where the file should be, and `Pkg.instantiate()` would not add it.
     path = found.spec.path
     paths = String[path]
-    if parent === nothing
-        what = "Package $pkgstr"
-    else
-        what = "Extension $pkgstr of $(parent.name)"
+    if parent !== nothing
         # `find_ext_path` looks in two places. If `path` exists, its name differs in case, and is all that matters.
         isaccessiblefile(path) || push!(paths, joinpath(dirname(path), pkg.name, pkg.name * ".jl"))
     end

@@ -2085,6 +2085,77 @@ end
     end
 end
 
+@testset "entry-point file whose name has the wrong case #29938" begin
+    mktempdir() do dir
+        uuid = "46c74a11-416d-571a-8466-59f4bcfc4ddb"
+        pkg = PkgId(UUID(uuid), "WrongCase")
+        pkgs = mkdir(joinpath(dir, "pkgs"))
+        project = joinpath(pkgs, "WrongCase")
+        file = joinpath(mkpath(joinpath(project, "src")), "wrongcase.jl")
+        write(joinpath(project, "Project.toml"), "name = \"WrongCase\"\nuuid = \"$uuid\"\n")
+        env = mkdir(joinpath(dir, "env"))
+        write(joinpath(env, "Project.toml"), "[deps]\nWrongCase = \"$uuid\"\n")
+        write(joinpath(env, "Manifest.toml"), """
+            manifest_format = "2.0"
+            [[deps.WrongCase]]
+            path = "../pkgs/WrongCase"
+            uuid = "$uuid"
+            """)
+        files = mkdir(joinpath(dir, "files"))
+        message(file) = "- The file $(repr(file)) was ignored, because its name differs in case from \"WrongCase.jl\".\n"
+        old_load_path = copy(LOAD_PATH)
+        function load_error(path, args...)
+            copy!(LOAD_PATH, [path])
+            err = try
+                Base.require(args...)
+            catch err
+                err
+            end
+            @test err isa ArgumentError
+            return err.msg
+        end
+        try
+            # the generic messages if there is no such file, also if a directory has the name
+            mkdir(joinpath(files, "wrongcase.jl"))
+            for path in (env, project)
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("its source file was not found", msg) && !occursin("ignored", msg)
+            end
+            for path in (pkgs, files)
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("not found in current path.\n- Run `import Pkg;", msg) && !occursin("ignored", msg)
+            end
+            rm(joinpath(files, "wrongcase.jl"))
+
+            # a dependency in the manifest, the active project, a dependency in a package directory
+            write(file, "module WrongCase end")
+            for (path, args) in ((env, (Main, :WrongCase)), (project, (Main, :WrongCase)), (pkgs, (pkg,)))
+                msg = load_error(path, args...)
+                @test occursin("entry-point file was not found:\n " * message(file), msg)
+                @test !occursin("Pkg.instantiate", msg)
+            end
+            # packages and files in a directory in the load path
+            write(joinpath(files, "wrongcase.jl"), "module WrongCase end")
+            for (path, file) in ((pkgs, file), (files, joinpath(files, "wrongcase.jl")))
+                msg = load_error(path, Main, :WrongCase)
+                @test occursin("not found in current path.\n" * message(file) * "- Otherwise, run `import Pkg;", msg)
+            end
+            # not the reason if the package there has another UUID or name
+            renamed = mkdir(joinpath(pkgs, "Renamed"))
+            write(joinpath(renamed, "Project.toml"), "name = \"Other\"\nuuid = \"$uuid\"\n")
+            write(joinpath(mkdir(joinpath(renamed, "src")), "Renamed.jl"), "module Renamed end")
+            msg = load_error(pkgs, Main, :Renamed)
+            @test occursin("not found in current path.\n- Run `import Pkg;", msg) && !occursin("ignored", msg)
+            for (path, name) in ((pkgs, "Renamed"), (pkgs, "WrongCase"), (files, "WrongCase"))
+                msg = load_error(path, PkgId(UUID(UInt128(1)), name))
+                @test occursin("does not seem to be installed", msg) && !occursin("ignored", msg)
+            end
+        finally
+            copy!(LOAD_PATH, old_load_path)
+        end
+    end
+end
+
 @testset "Extensions" begin
     test_ext = """
     function test_ext(parent::Module, ext::Symbol)
