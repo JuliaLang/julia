@@ -1878,6 +1878,17 @@ end
     # test that `@allocations` counts the expected number of allocations (even on fastpaths)
     @test (@allocations allocs_inlined_fastpath(1000)) >= 1000
 
+    # issue #53694: the macros do not count allocations of their own in code that is compiled
+    # without inference, such as a top-level expression that also defines a method
+    @eval let
+        f() = 1
+        stats = @timed 1
+        @test stats.bytes == 0
+        @test Base.gc_alloc_count(stats.gcstats) == 0
+        @test (@allocations 1) == 0
+        @test (@allocated 1) == 0
+    end
+
     # test that all wrapped allocations are counted and constprop is not done
     @test (@allocated @noinline maybealloc59278(10, [])) > (@allocated maybealloc59278(10, 0)) > 0
     # but if you wrap it in another function it can be constprop'd
