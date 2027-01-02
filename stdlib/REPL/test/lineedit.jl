@@ -21,9 +21,9 @@ function new_state()
 end
 
 # Run `keys` through the real input loop of a prompt. The final `\r` ends the prompt.
-function press(keys; prompt=LineEdit.Prompt("test> "))
+function press(keys; prompt=LineEdit.Prompt("test> "), modes=LineEdit.TextInterface[prompt])
     term = FakeTerminal(IOBuffer(keys * "\r"), IOBuffer(), IOBuffer(), false)
-    s = LineEdit.init_state(term, LineEdit.ModalInterface(LineEdit.TextInterface[prompt]))
+    s = LineEdit.init_state(term, LineEdit.ModalInterface(modes))
     LineEdit.prompt!(term, s.interface, s)
     return s
 end
@@ -1060,6 +1060,38 @@ end
     @test getcompletion(named2) ==
         "\033[0B\n" * "\rfoo\r\e[5Cfoo\n" ^ 3 * "\rInternal:\n" * "\rinternal\r\e[10Cinternal\n" ^ 3
     @test getcompletion([LineEdit.NamedCompletion("x", "x", true)]) == "\033[0B\n\rInternal:\n\rx\n"
+end
+
+# Some terminals send Enter with modifiers as "\e[27;<modifiers>;13~" (#48955).
+@testset "Enter with modifiers" begin
+    function press_with_search(keys; on_enter=_->true, bindings=Dict{Any,Any}())
+        hist = LineEdit.EmptyHistoryProvider()
+        prompt = LineEdit.Prompt("test> "; hist, on_enter)
+        search, search_keymap = LineEdit.setup_prefix_keymap(hist, prompt)
+        prompt.keymap_dict = LineEdit.keymap([bindings, search_keymap, LineEdit.default_keymap, LineEdit.escape_defaults])
+        return press(keys; prompt, modes=LineEdit.TextInterface[prompt, search])
+    end
+    on_enter(s) = endswith(content(s), 'b') # whether the input is complete
+    # Up starts a prefix search, which has a keymap of its own.
+    for up in ("", "\e[A")
+        for m in (2, 5, 6) # Shift, Ctrl, Ctrl-Shift: the same as Enter
+            keys = "a$up\e[27;$m;13~b"
+            s = press_with_search(keys)
+            @test (keys => content(s)) == (keys => "a")
+            @test !s.aborted
+            @test (keys => content(press_with_search(keys; on_enter))) == (keys => "a\nb")
+        end
+        for m in (3, 4, 7, 8) # with Meta: the same as Meta-Enter
+            keys = "a$up\e[27;$m;13~b"
+            @test (keys => content(press_with_search(keys))) == (keys => "a\nb")
+        end
+        # A binding for Meta-Enter applies to them too, unless they have their own.
+        bindings = Dict{Any,Any}("\e\r" => (s, o...) -> LineEdit.edit_insert(s, "!"),
+                                 "\e[27;2;13~" => (s, o...) -> LineEdit.edit_insert(s, "?"))
+        @test content(press_with_search("a$up\e[27;4;13~b$up\e[27;2;13~c"; bindings)) == "a!b?c"
+    end
+    # The third Enter in a row ends the input even if it is incomplete.
+    @test content(press_with_search("a\r\e[27;2;13~\e[27;5;13~b"; on_enter)) == "a\n\n"
 end
 
 # Each binding of the default keymap, with `|` typed at the end to show where the cursor is.
