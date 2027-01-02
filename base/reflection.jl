@@ -1354,22 +1354,43 @@ macro invoke(ex)
     types = Expr(:curly, :Tuple)
     out = Expr(:call, GlobalRef(Core, :invoke))
     isempty(kwargs) || push!(out.args, Expr(:parameters, Any[esc(kw) for kw in kwargs]...))
-    push!(out.args, esc(f))
+    needs_binding = any(arg -> isexpr(arg, :...) || (!isexpr(arg, :(::)) && arg isa Expr), args)
+    if !needs_binding
+        push!(out.args, esc(f))
+        push!(out.args, types)
+        for arg in args
+            if isexpr(arg, :(::))
+                push!(out.args, esc(arg.args[1]))
+                push!(types.args, esc(arg.args[2]))
+            else
+                push!(out.args, esc(arg))
+                push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), esc(arg)))
+            end
+        end
+        return out
+    end
+    f_tmp = gensym(:f)
+    bindings = Any[:($f_tmp = $(esc(f)))]
+    push!(out.args, f_tmp)
     push!(out.args, types)
     for arg in args
+        tmp = gensym(:arg)
         if isexpr(arg, :(::))
-            push!(out.args, esc(arg.args[1]))
+            push!(bindings, :($tmp = $(esc(arg.args[1]))))
+            push!(out.args, tmp)
             push!(types.args, esc(arg.args[2]))
         elseif isexpr(arg, :...)
-            push!(out.args, esc(arg))
-            elts = Expr(:call, GlobalRef(Base, :map), GlobalRef(Core, :Typeof), esc(arg.args[1]))
+            push!(bindings, :($tmp = ($(esc(arg.args[1]))...,)))
+            push!(out.args, Expr(:..., tmp))
+            elts = Expr(:call, GlobalRef(Base, :map), GlobalRef(Core, :Typeof), tmp)
             push!(types.args, Expr(:..., elts))
         else
-            push!(out.args, esc(arg))
-            push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), esc(arg)))
+            push!(bindings, :($tmp = $(esc(arg))))
+            push!(out.args, tmp)
+            push!(types.args, Expr(:call, GlobalRef(Core, :Typeof), tmp))
         end
     end
-    return out
+    return Expr(:let, Expr(:block, bindings...), out)
 end
 
 getglobalref(gr::GlobalRef, world::UInt) = ccall(:jl_eval_globalref, Any, (Any, UInt), gr, world)
