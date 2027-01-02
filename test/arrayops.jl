@@ -567,6 +567,35 @@ end
     @test length(v.ref.mem) == 100
     @test v == 0:10
     @test nassigned(v) == 11
+
+    # test that `append!` can read an array that shares the memory in which it moves the data
+    function queue(n, removed)
+        v = string.(1:n)
+        foreach(_ -> popfirst!(v), 1:removed)
+        return v
+    end
+    v = queue(64, 60)
+    @test append!(v, vec(reshape(v, 2, 2))) == string.([61:64; 61:64])
+    @test length(v.ref.mem) == 64 # the data was moved
+    v = queue(64, 60)
+    @test append!(v, view(reshape(v, 2, 2), 2, :)) == string.([61:64; 62; 64])
+    v = queue(64, 60)
+    @test append!(v, v, vec(reshape(v, 2, 2)), view(v, 1:2)) == string.([61:64; 61:64; 61:64; 61:62])
+    v = queue(64, 60)
+    @test append!(v, reshape(v, 2, 2)) == string.([61:64; 61:64])
+    v = queue(64, 60)
+    @test append!(v, PermutedDimsArray(reshape(v, 2, 2), (2, 1))) == string.([61:64; 61; 63; 62; 64])
+    # `unalias` throws for these arrays, because the copy has another type
+    v = queue(64, 60)
+    @test append!(v, OffsetArray(view(vec(reshape(v, 2, 2)), [4, 1]), 1)) == string.([61:64; 64; 61])
+    v = string.(1:4)
+    @test append!(v, OffsetArray(view(vec(reshape(v, 2, 2)), [4, 1]), 1), v) == string.([1:4; 4; 1; 1:4])
+    v = queue(64, 60)
+    @test append!(v, OffsetArray(view(reshape(v, 2, 2), :, [2, 1]), 1, 1)) == string.([61:64; 63; 64; 61; 62])
+    # elements that are stored inline are not unset, but could be overwritten too early
+    v = collect(1:24)
+    foreach(_ -> popfirst!(v), 1:14)
+    @test append!(v, PermutedDimsArray(reshape(v, 2, 5), (2, 1))) == [15:24; 15:2:23; 16:2:24]
 end
 
 @testset "growat!" begin
