@@ -871,11 +871,21 @@ end
 
 @testset "Specific algorithms" begin
     let
+        legacy_tree = Base.Sort.SubArrayOptimization(
+            Base.Sort.MissingOptimization(
+                Base.Sort.BoolOptimization(
+                    Base.Sort.Small{10}(
+                        Base.Sort.IEEEFloatOptimization(
+                            Base.Sort.IsUIntMappable(
+                                Base.Sort._DEFAULT_UINT_ALG,
+                                Base.Sort.StableCheckSorted(
+                                    Base.Sort.ScratchQuickSort())))))))
+
         requires_uint_mappable = Union{Base.Sort.RadixSort, Base.Sort.ConsiderRadixSort,
             Base.Sort.CountingSort, Base.Sort.ConsiderCountingSort,
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes),
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes.big),
-            typeof(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS.next.next.next.big.next.yes.big.next)}
+            typeof(Base.Sort._DEFAULT_UINT_ALG),
+            typeof(Base.Sort._DEFAULT_UINT_ALG.big),
+            typeof(Base.Sort._DEFAULT_UINT_ALG.big.next)}
 
         function test_alg(kw, alg, float=true)
             for order in [Base.Forward, Base.Reverse, Base.By(x -> x^2)]
@@ -916,6 +926,12 @@ end
         end
 
         test_alg_rec(Base.Sort._DEFAULT_ALGORITHMS_FOR_VECTORS)
+        test_alg_rec(legacy_tree)
+
+        # BoolOptimization must return scratch (not v) even when false and true compare equal
+        b = [true, false, true]
+        @test Base.Sort._sort!(b, Base.Sort.BoolOptimization(InsertionSort), Base.Order.Lt((x, y) -> false), (;)) === nothing
+        @test Base.Sort._sort!(b, Base.Sort.InitialOptimizations(InsertionSort), Base.Order.Lt((x, y) -> false), (;)) === nothing
     end
 end
 
@@ -1076,6 +1092,9 @@ function test_allocs()
     @test 0 == @allocations sort!(i, rev=false)
     rand!(i)
     @test 0 == @allocations sort!(i, order=Base.Reverse)
+    p = [Pair(rand(1:5), k) for k in 1:16]
+    sort!(copy(p); by=first) # compile
+    @test 0 == @allocations sort!(p; by=first)
 end
 @testset "Small calls do not unnecessarily allocate" begin
     test_allocs()
@@ -1089,6 +1108,14 @@ end
             @test issorted(sort(x), by=x -> x+7)
             reverse!(x)
         end
+    end
+    # StableCheckSorted must preserve relative order of equal keys when reversing
+    for alg in (Base.DEFAULT_STABLE, Base.Sort.StableCheckSorted(InsertionSort))
+        @test sort([3 => 1, 2 => 2, 2 => 3, 1 => 4]; by=first, alg) == [1 => 4, 2 => 2, 2 => 3, 3 => 1]
+        @test sort([2 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 1, 2 => 2]
+        @test sort([3 => 1, 2 => 2, 1 => 3]; by=first, alg) == [1 => 3, 2 => 2, 3 => 1]
+        o_hi = OffsetArray([3 => 1, 2 => 2, 1 => 3], typemax(Int)-3)
+        @test sort(o_hi; by=first, alg) == OffsetArray([1 => 3, 2 => 2, 3 => 1], typemax(Int)-3)
     end
 end
 
