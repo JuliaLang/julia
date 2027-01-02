@@ -1195,7 +1195,7 @@ function mightalias(A::SubArray, B::SubArray)
         # Each SubArray unaliases its own parent from its own indices upon construction, so if
         # the two parents are the same, then by construction one cannot alias the other's indices
         # and therefore this is the only test we need to perform:
-        return _indicesmightoverlap(A.indices, B.indices)
+        return _indicesmightoverlap(map(_int_range, A.indices), map(_int_range, B.indices))
     else
         A_parent_ids = dataids(A.parent)
         B_parent_ids = dataids(B.parent)
@@ -1208,6 +1208,17 @@ end
 _parentsmatch(A::AbstractArray, B::AbstractArray) = A === B
 _parentsmatch(A::DenseArray, B::DenseArray) = elsize(A) == elsize(B) && pointer(A) == pointer(B) && size(A) == size(B)
 _parentsmatch(A::StridedArray, B::StridedArray) = elsize(A) == elsize(B) && pointer(A) == pointer(B) && strides(A) == strides(B)
+
+# Indices fit in an `Int`, but computing the intersection of two ranges may overflow in a smaller
+# or unsigned type
+_int_range(i) = i
+_int_range(r::Union{OneTo, UnitRange{<:Integer}}) = AbstractUnitRange{Int}(r)
+_int_range(r::StepRange{Int,Int}) = r
+function _int_range(r::StepRange{<:Integer})
+    start, stop = Int(first(r)), Int(last(r))
+    # With only one element, the step doesn't matter, and it may not fit in an `Int`
+    return StepRange(start, start == stop ? 1 : Int(step(r)), stop)
+end
 
 # Given two SubArrays with the same parent, check if the indices might overlap (returning true if unsure)
 _indicesmightoverlap(A::Tuple{}, B::Tuple{}) = true
