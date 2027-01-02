@@ -1456,6 +1456,15 @@ namespace {
         if (force_elf) {
             TheTriple.setObjectFormat(Triple::ELF);
         }
+        if (TheTriple.isOSWindows() && TheTriple.getArch() == Triple::x86_64) {
+            // Windows looks up the unwind info of a frame by its return address, and debuginfo
+            // registers each function up to its last instruction. If that is a call that does not
+            // return, Windows unwinds the frame as a leaf function, and an exception raised in the
+            // callee (such as a safepoint fault) may never reach a handler. LLVM keeps such calls
+            // from ending a function only in COFF objects (X86AvoidTrailingCall), so emit a trap
+            // at unreachable code, which follows each of them.
+            options.TrapUnreachable = true;
+        }
         //options.PrintMachineCode = true; //Print machine code produced during JIT compiling
 #if defined(MSAN_EMUTLS_WORKAROUND)
         options.EmulatedTLS = true;
