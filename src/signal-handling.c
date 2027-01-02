@@ -1139,7 +1139,7 @@ void jl_task_frame_noreturn(jl_task_t *ct)
 #endif
         locks->len = 0;
         ptls->in_pure_callback = 0;
-        ptls->in_finalizer = 0;
+        jl_atomic_store_relaxed(&ptls->in_finalizer, 0);
         ptls->defer_signal = 0;
         // forcibly exit GC (if we were in it) or safe into unsafe, without the mandatory safepoint
         jl_atomic_store_release(&ptls->gc_state, JL_GC_STATE_UNSAFE);
