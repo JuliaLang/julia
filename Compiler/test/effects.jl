@@ -2004,6 +2004,30 @@ let; Base.Experimental.@force_compile; func52843(); end
 # pointerref nothrow for invalid pointer
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Type{Ptr{Vector{Int64}}}, Int, Int])
 @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Type{Ptr{T}} where T, Int, Int])
+for T in (Integer, Vector{Int}, Union{Int,Nothing}, Union{})
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr{T}, Int, Int])
+    @test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Ptr{T}, Int, Int, Int])
+end
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr, Int, Int])
+@test !Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Int, Int, Int, Int])
+for T in (Any, Int, Nothing, Base.RefValue{Any})
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.pointerref, Any[Ptr{T}, Int, Int])
+    @test Compiler.intrinsic_nothrow(Core.Intrinsics.pointerset, Any[Ptr{T}, T, Int, Int])
+end
+let catch_load(p) = try
+        unsafe_load(p)
+        false
+    catch
+        true
+    end
+    r = Ref(1)
+    GC.@preserve r begin
+        p = Base.unsafe_convert(Ptr{Int}, r)
+        @test !catch_load(p)
+        @test catch_load(Ptr{Integer}(p))
+        @test catch_load(Ptr{Vector{Int}}(p))
+    end
+end
 
 # post-opt :consistent-cy analysis correctness
 # https://github.com/JuliaLang/julia/issues/53508

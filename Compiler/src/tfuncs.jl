@@ -3954,8 +3954,8 @@ end
 
 function known_is_valid_intrinsic_elptr(𝕃::AbstractLattice, @nospecialize(ptr))
     ptrT = typeof_tfunc(𝕃, ptr)
-    isa(ptrT, Const) || return false
-    return is_valid_intrinsic_elptr(ptrT.val)
+    isa(ptrT, Const) && ptrT.val <: Ptr || return false
+    return is_valid_intrinsic_elptr(pointer_eltype(ptr))
 end
 
 function intrinsic_exct(𝕃::AbstractLattice, f::IntrinsicFunction, argtypes::Vector{Any})
