@@ -123,7 +123,9 @@ function backtrace()
     # skip frame for backtrace(). Note that for this to work properly,
     # backtrace() itself must not be interpreted nor inlined.
     skip = 1
-    bt1, bt2 = ccall(:jl_backtrace_from_here, Ref{SimpleVector}, (Cint, Cint), false, skip)
+    # Look up the address here. The first `ccall` of a name goes through a stub that looks it up,
+    # which has a frame of its own on some platforms, such as Apple silicon, that would be skipped.
+    bt1, bt2 = ccall(cglobal(:jl_backtrace_from_here), Ref{SimpleVector}, (Cint, Cint), false, skip)
     return _reformat_bt(bt1::Vector{Ptr{Cvoid}}, bt2::Vector{Any})
 end
 
