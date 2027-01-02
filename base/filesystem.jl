@@ -427,12 +427,23 @@ end
 
 read(f::File, ::Type{T}) where {T<:AbstractChar} = T(read(f, Char)) # fallback
 
-function unsafe_read(f::File, p::Ptr{UInt8}, nel::UInt)
+# Read `nb` bytes, or fewer if the file ends before that, and return how many were read.
+# A single call can return less without being at the end: a pipe returns the bytes that are
+# there, and libuv reads at most `UV__IO_MAX_BYTES` (just below 2 GiB) at once.
+function unsafe_readall(f::File, p::Ptr{UInt8}, nb::UInt)
     check_open(f)
-    ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
-                f.handle, p, nel)
-    uv_error("read", ret)
-    ret == nel || throw(EOFError())
+    nread = UInt(0)
+    while true
+        ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
+                    f.handle, p + nread, nb - nread)
+        uv_error("read", ret)
+        nread += ret % UInt
+        (nread == nb || ret == 0) && return nread
+    end
+end
+
+function unsafe_read(f::File, p::Ptr{UInt8}, nel::UInt)
+    unsafe_readall(f, p, nel) == nel || throw(EOFError())
     nothing
 end
 
@@ -454,10 +465,7 @@ function readbytes!(f::File, b::MutableDenseArrayType{UInt8}, nb=length(b))::Int
     if length(b) < nr
         resize!(b, nr)
     end
-    ret = ccall(:jl_fs_read, Int32, (OS_HANDLE, Ptr{Cvoid}, Csize_t),
-                f.handle, b, nr)
-    uv_error("read", ret)
-    return ret
+    return GC.@preserve b Int(unsafe_readall(f, pointer(b), UInt(nr)))
 end
 
 # `readbytes!` for a file whose size doesn't tell how much there is. If `all` is false, stop after
