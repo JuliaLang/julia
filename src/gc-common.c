@@ -297,16 +297,10 @@ JL_DLLEXPORT void jl_gc_init_finalizer_rng_state(void)
     jl_rng_split(finalizer_rngState, jl_current_task->rngState);
 }
 
-void run_finalizers(jl_task_t *ct, int finalizers_thread)
+// Runs everything in `to_finalize`. Requires the finalizers lock to be held for
+// the current thread and releases it before the first finalizer runs.
+static void run_finalizers_and_unlock(jl_task_t *ct, int finalizers_thread) JL_NOTSAFEPOINT_LEAVE_WITH_CANSAFEPOINT
 {
-    // Racy fast path:
-    // The race here should be OK since the race can only happen if
-    // another thread is writing to it with the lock held. In such case,
-    // we don't need to run pending finalizers since the writer thread
-    // will flush it.
-    if (to_finalize.len == 0)
-        return;
-    JL_LOCK_NOGC(&finalizers_lock);
     if (to_finalize.len == 0) {
         JL_UNLOCK_NOGC(&finalizers_lock);
         return;
@@ -344,6 +338,19 @@ void run_finalizers(jl_task_t *ct, int finalizers_thread)
 #endif
     errno = last_errno;
     jl_fpctrl_restore(last_fpctrl);
+}
+
+void run_finalizers(jl_task_t *ct, int finalizers_thread)
+{
+    // Racy fast path:
+    // The race here should be OK since the race can only happen if
+    // another thread is writing to it with the lock held. In such case,
+    // we don't need to run pending finalizers since the writer thread
+    // will flush it.
+    if (to_finalize.len == 0)
+        return;
+    JL_LOCK_NOGC(&finalizers_lock);
+    run_finalizers_and_unlock(ct, finalizers_thread);
 }
 
 JL_DLLEXPORT void jl_gc_run_pending_finalizers(jl_task_t *ct)
@@ -470,9 +477,10 @@ void jl_gc_run_all_finalizers(jl_task_t *ct)
         if (ptls2 != NULL)
             schedule_all_finalizers(&ptls2->finalizers);
     }
-    // unlock here because `run_finalizers` locks this
-    JL_UNLOCK_NOGC(&finalizers_lock);
-    run_finalizers(ct, 1);
+    // Keep the lock until this thread has taken the whole list. Otherwise another
+    // thread could take it, and nothing would wait for that thread before the
+    // process exits.
+    run_finalizers_and_unlock(ct, 1);
 }
 
 void jl_gc_add_finalizer_(jl_ptls_t ptls, void *v, void *f) JL_NOTSAFEPOINT
