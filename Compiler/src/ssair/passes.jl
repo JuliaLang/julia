@@ -969,7 +969,7 @@ function lift_apply_args!(compact::IncrementalCompact, idx::Int, stmt::Expr)
             if svec_args === nothing
                 # Fallback path: generate getfield calls for tuple elements
                 tuple_length = length(arg_type.parameters)
-                if tuple_length > 0 && !isvarargtype(arg_type.parameters[tuple_length])
+                if tuple_length > 0 && !isvarargtype(arg_type.parameters[tuple_length]) && has_valid_elements(arg_type)
                     svec_args = Vector{Any}(undef, tuple_length + 1)
                     for j in 1:tuple_length
                         getfield_call = Expr(:call, GlobalRef(Core, :getfield), arg, j)
