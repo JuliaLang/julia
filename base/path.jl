@@ -680,6 +680,13 @@ function realpath(path::AbstractString)
     end
 end
 
+function _next_separator_run(path, start)
+    sep = findnext(isseparator, path, start)
+    isnothing(sep) && return nothing
+    stop = findnext(!isseparator, path, sep + 1)
+    return sep:(isnothing(stop) ? lastindex(path) : stop - 1)
+end
+
 # The current user's passwd entry, or `nothing` if it cannot be looked up.
 function _current_passwd()
     try
@@ -768,10 +775,10 @@ function contractuser(path::Union{String, SubString{String}})::String
     end
     ispath(home_st) || return path
     # scan for separators; start after the first one to skip the root
-    m = findnext(path_separator_re, path, firstindex(path))
+    m = _next_separator_run(path, firstindex(path))
     last_sep = m === nothing ? firstindex(path) : nextind(path, last(m))
     while true
-        m = findnext(path_separator_re, path, last_sep)
+        m = _next_separator_run(path, last_sep)
         if m === nothing
             prefix = path
             rest = ""
@@ -844,10 +851,10 @@ function contractuser(path::Union{String, SubString{String}})::String
     cache_home_st = nothing
 
     # Scan for separators; start after the first one to skip the root
-    m = findnext(path_separator_re, path, firstindex(path))
+    m = _next_separator_run(path, firstindex(path))
     last_sep = m === nothing ? firstindex(path) : nextind(path, last(m))
     while true
-        m = findnext(path_separator_re, path, last_sep)
+        m = _next_separator_run(path, last_sep)
         if m === nothing
             prefix = path
             rest = ""
@@ -894,11 +901,9 @@ function expanduser(path::Union{String, SubString{String}})::String
     c, i = y::Tuple{eltype(path),Int}
     c != '~' && return path
     # collect username: everything after ~ up to separator or end
-    m = findnext(path_separator_re, path, i)
-    j = prevind(path, m === nothing ?
-        nextind(path, lastindex(path)) : first(m))
+    sep = findnext(isseparator, path, i)
+    j = sep === nothing ? lastindex(path) : prevind(path, sep)
     username = SubString(path, i, j)
-    # can't use a regex because of bootstrap order
     if isempty(username)
         home = homedir()
     elseif Sys.iswindows() || # ~username not supported on Windows
@@ -909,12 +914,11 @@ function expanduser(path::Union{String, SubString{String}})::String
         home === nothing && return path
     end
     # use first separator in the rest of path in home
-    if m !== nothing
+    if sep !== nothing
         if Sys.iswindows()
-            sep = path[first(m)]
-            home = replace(home, path_separator_re => sep)
+            home = join(_split_at_separators(home), path[sep])
         end
-        return home * SubString(path, first(m))
+        return home * SubString(path, sep)
     end
     return home
 end
