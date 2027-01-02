@@ -3443,7 +3443,7 @@ true
 Addition operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular addition operator `+`. However, some users may choose to overwrite
 `+` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `+%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `+%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -3513,7 +3513,7 @@ julia> -(2, 4.5)
 Subtraction operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular subtraction operator `-`. However, some users may choose to overwrite
 `-` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `-%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `-%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -3572,7 +3572,7 @@ julia> x = [1, 2]; x'x  # adjoint vector * vector
 Multiplication operator with semantic wrapping. In the default Julia environment, this
 is equivalent to the regular multiplication operator `*`. However, some users may choose to overwrite
 `*` in their local environment to perform checked arithmetic instead (e.g. using
-[`Experimental.@make_all_arithmetic_checked`](@ref)). The `*%` operator may be used to indicate
+[`Base.Experimental.@make_all_arithmetic_checked`](@ref)). The `*%` operator may be used to indicate
 that wrapping behavior is semantically expected and correct and should thus be exempted from
 any opt-in overflow checking.
 
@@ -4231,7 +4231,7 @@ This is equivalent to `compilerbarrier(:blackbox, x)`.
 This is useful in benchmarking to prevent loop-invariant computations from being
 hoisted out of benchmark loops. The output of `blackbox(x)` is opaque, so
 any function call that depends on it must be re-executed each iteration.
-For preventing deletion of results, see [`donotdelete`](@ref).
+For preventing deletion of results, see [`Base.donotdelete`](@ref).
 
 !!! compat "Julia 1.14"
     This method was added in Julia 1.14.
