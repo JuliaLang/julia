@@ -16,6 +16,7 @@
 #include "gc-alloc-profiler.h"
 #include "support/rle.h"
 #include <ctype.h>
+#include <fenv.h>
 #include <stdint.h>
 #include <uv.h>
 #include <llvm-c/Types.h>
@@ -33,11 +34,19 @@
 #if defined(_CPU_ARM_)
 #include <sys/time.h>
 #endif
+#ifdef _OS_DARWIN_
+#include <dlfcn.h>
+#include <mach/thread_status.h>
+#elif defined(JL_USE_FRAMEHOP) && !defined(_OS_WINDOWS_)
+#include <ucontext.h>
+#endif
 
 // Windows exports are selected by the linker; Clang's hidden visibility would
 // exclude these symbols even when they match the export map.
 #ifndef _OS_WINDOWS_
-// pragma visibility is more useful than -fvisibility
+// pragma visibility is more useful than -fvisibility, since it also applies to
+// extern declarations: everything declared below is assumed to be defined in this
+// library. Include external headers above, or inside `visibility push(default)`.
 #pragma GCC visibility push(hidden)
 #endif
 
@@ -1727,7 +1736,6 @@ static inline void jl_fpctrl_set(uint64_t fpscr) JL_NOTSAFEPOINT
 #else
 // generic fallback through the libc environment, which carries the status
 // flags as well and must fit in the task field
-#include <fenv.h>
 static_assert(sizeof(fenv_t) <= sizeof(uint64_t), "fenv_t does not fit in the fpctrl task field; add a port above");
 static inline uint64_t jl_fpctrl_get(void) JL_NOTSAFEPOINT
 {
@@ -2093,14 +2101,12 @@ JL_DLLEXPORT void jl_profile_process_dll_events(void) JL_NOTSAFEPOINT;
 #  include "framehopunwind.h"
 #pragma GCC visibility pop
 #  ifdef _OS_DARWIN_
-#    include <mach/thread_status.h>
 #    ifdef _CPU_AARCH64_
 typedef arm_thread_state64_t bt_context_t;
 #    else
 typedef x86_thread_state64_t bt_context_t;
 #    endif
 #  else
-#    include <ucontext.h>
 typedef ucontext_t bt_context_t;
 #  endif
 typedef fh_cursor bt_cursor_t;
@@ -2246,7 +2252,6 @@ JL_DLLEXPORT void jl_init_rand(void) JL_NOTSAFEPOINT;
 
 JL_DLLEXPORT extern void *jl_exe_handle;
 #ifdef _OS_DARWIN_
-#include <dlfcn.h>
 // jl_macho_dlopen takes native RTLD_* flags. Its handles also work with
 // the runtime's library lookup and close functions.
 void *jl_macho_dlopen(const char *path, int flags, char *err, size_t errlen) JL_NOTSAFEPOINT;
@@ -2798,7 +2803,6 @@ JL_DLLEXPORT NOINLINE int failed_to_stop_thread_fun(jl_bt_element_t *bt_data, si
 JL_DLLEXPORT NOINLINE int failed_to_unwind_fun(jl_bt_element_t *bt_data, size_t maxsize, int skip) JL_NOTSAFEPOINT;
 int jl_simulate_longjmp(jl_jmp_buf mctx, bt_context_t *c, int val) JL_NOTSAFEPOINT;
 #if defined(_OS_DARWIN_) && defined(_CPU_AARCH64_)
-#include <mach/thread_status.h>
 // Restores the callee-saved d8-d15 that jl_simulate_longjmp leaves alone.
 void jl_simulate_longjmp_neon(jl_jmp_buf mctx, arm_neon_state64_t *fp) JL_NOTSAFEPOINT;
 #endif
