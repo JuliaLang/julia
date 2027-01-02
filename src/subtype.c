@@ -4887,14 +4887,14 @@ static int subtype_in_env_(jl_value_t *x, jl_value_t *y, jl_stenv_t *e, int all_
 static int subtype_in_env(jl_value_t *x, jl_value_t *y, jl_stenv_t *e) JL_CANSAFEPOINT
 {
     int8_t other_choices = 0;
-    jl_savedenv_t se;
-    if (e->merge_choices)
-        save_env(e, &se, 1);
-    int sub = subtype_in_env_(x, y, e, 0, &other_choices);
     if (!e->merge_choices) {
+        int sub = subtype_in_env_(x, y, e, 0, &other_choices);
         e->other_choices |= !sub && other_choices;
         return sub;
     }
+    jl_savedenv_t se;
+    save_env(e, &se, 1);
+    int sub = subtype_in_env_(x, y, e, 0, &other_choices);
     if (!sub && other_choices) {
         restore_env(e, &se, 1);
         sub = subtype_in_env_(x, y, e, 1, NULL);
