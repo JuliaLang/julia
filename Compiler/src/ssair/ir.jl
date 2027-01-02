@@ -941,8 +941,7 @@ function getindex(compact::IncrementalCompact, ssa::OldSSAValue)
     id = ssa.id
     (id ≥ 1) || throw(InvalidIRError())
     if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        return compact.result[new_idx]
+        return compact[compact.ssa_rename[id]::AnySSAValue]
     elseif id <= length(compact.ir.stmts)
         return compact.ir.stmts[id]
     end
@@ -978,8 +977,7 @@ end
 function block_for_inst(compact::IncrementalCompact, idx::OldSSAValue)
     id = idx.id
     if id < compact.idx # if ssa within result
-        id = compact.ssa_rename[id]::Int
-        return block_for_inst(compact, SSAValue(id))
+        return block_for_inst(compact, compact.ssa_rename[id]::AnySSAValue)
     else
         return block_for_inst(compact.ir.cfg, id)
     end
@@ -1247,12 +1245,7 @@ end
 function setindex!(compact::IncrementalCompact, @nospecialize(v), idx::OldSSAValue)
     id = idx.id
     if id < compact.idx
-        new_idx = compact.ssa_rename[id]::Int
-        (compact.result[new_idx][:stmt] === v) && return compact
-        kill_current_uses!(compact, compact.result[new_idx][:stmt])
-        compact.result[new_idx][:stmt] = v
-        count_added_node!(compact, v) && push!(compact.late_fixup, new_idx)
-        return compact
+        return setindex!(compact, v, compact.ssa_rename[id]::AnySSAValue)
     elseif id <= length(compact.ir.stmts)  # ir.stmts, new_nodes, and pending_nodes uses aren't counted yet, so no need to adjust
         compact.ir.stmts[id][:stmt] = v
         return compact

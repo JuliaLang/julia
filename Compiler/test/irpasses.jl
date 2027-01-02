@@ -1531,6 +1531,20 @@ let sroa_no_forward() = begin
     @test sroa_no_forward() == (1, 2.0)
 end
 
+# The value from the previous iteration can also be the `getfield` that SROA is about to replace
+self_field_leaf_init(n) = Ref{Any}(nothing)[] # inferred as `Any`
+function self_field_leaf(n)
+    p = self_field_leaf_init(n)
+    for i in 1:n
+        p = ((p::Tuple{Int})[1],)
+    end
+    return p
+end
+let ir = only(Base.code_ircode(self_field_leaf, (Int,)))[1]
+    Compiler.verify_ir(ir)
+    @test !any(iscall((ir, getfield)), ir.stmts.stmt)
+end
+
 @noinline function foo_defined_last_iter(n::Int)
     local x
     for i = 1:n
