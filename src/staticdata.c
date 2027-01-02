@@ -409,13 +409,13 @@ static htable_t memory_trims;
 // debuginfo of the source each CodeInstance was compiled from for the image
 static htable_t compiled_debuginfo;
 
-// queued objects whose identity does not matter, keyed by content (idset uses egal),
-// so only one object per distinct content is serialized
+// queued objects whose identity does not matter, keyed by content, so only one of several
+// objects that are `jl_interchangeable` is serialized
 static jl_genericmemory_t *content_dedup_list;
 static jl_genericmemory_t *content_dedup_keyset;
 static size_t content_dedup_max;
 
-// Strings and plain immutables are interchangeable with any egal copy. Types and
+// Strings and plain immutables can be replaced, if `jl_interchangeable` allows it. Types and
 // singletons are excluded, since the runtime relies on their identity.
 static int dedup_by_content(jl_value_t *v, jl_datatype_t *t) JL_NOTSAFEPOINT
 {
@@ -1331,7 +1331,7 @@ static void jl_queue_for_serialization_(jl_serializer_state *s, jl_value_t *v, i
         jl_error("Cannot serialize instances of foreign datatypes");
     }
     if (dedup_by_content(v, t)) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup == NULL) {
             ssize_t idx;
             content_dedup_list = jl_idset_put_key(content_dedup_list, v, &content_dedup_max, &idx);
@@ -1514,7 +1514,7 @@ static jl_value_t *written_object(jl_value_t *v) JL_NOTSAFEPOINT
     if (replacement != HT_NOTFOUND)
         return written_object(replacement);
     if (dedup_by_content(v, (jl_datatype_t*)jl_typeof(v))) {
-        jl_value_t *dup = jl_idset_get(content_dedup_list, content_dedup_keyset, v);
+        jl_value_t *dup = jl_idset_get_interchangeable(content_dedup_list, content_dedup_keyset, v);
         if (dup != NULL)
             return dup;
     }
@@ -2655,7 +2655,7 @@ static void jl_update_all_gvars(jl_image_t *image, uintptr_t *gvars, size_t l, s
     for (size_t i = 0; i < l; i++) {
         jl_value_t *v = (jl_value_t*)gvars[i];
         if (incremental && i < nobjects && !jl_is_binding(v))
-            v = jl_as_global_root(v, 1);
+            v = jl_literal_as_global_root(v);
         *sysimg_gvars(image->gvars_base, image->gvars_offsets, i) = (uintptr_t)v;
     }
 }
@@ -3133,12 +3133,72 @@ JL_DLLEXPORT int jl_is_globally_rooted(jl_value_t *val JL_MAYBE_UNROOTED) JL_NOT
     return 0;
 }
 
+// Whether `a` and `b`, which are `===`, hold the same `UnionAll` objects
+static int same_unionalls(jl_value_t *a, jl_value_t *b) JL_NOTSAFEPOINT
+{
+    if (a == b)
+        return 1;
+    if (jl_is_unionall(a))
+        return 0;
+    if (jl_is_datatype(a)) {
+        a = (jl_value_t*)((jl_datatype_t*)a)->parameters;
+        b = (jl_value_t*)((jl_datatype_t*)b)->parameters;
+    }
+    if (jl_is_svec(a)) {
+        for (size_t i = 0; i < jl_svec_len(a); i++) {
+            if (!same_unionalls(jl_svecref(a, i), jl_svecref(b, i)))
+                return 0;
+        }
+        return 1;
+    }
+    jl_datatype_t *dt = (jl_datatype_t*)jl_typeof(a);
+    if (dt->name->mutabl) // a string
+        return 1;
+    for (size_t i = 0; i < dt->layout->npointers; i++) {
+        size_t ptr = jl_ptr_offset(dt, i);
+        if (!same_unionalls(((jl_value_t**)a)[ptr], ((jl_value_t**)b)[ptr]))
+            return 0;
+    }
+    return 1;
+}
+
+// Whether `a` can take the place of the object `b` in code or in an image. `===` isn't enough:
+// it ignores which `TypeVar`s a `UnionAll` binds (#53593), but a program can tell them apart.
+JL_DLLEXPORT int jl_interchangeable(jl_value_t *a, jl_value_t *b)
+{
+    return a == b || (jl_egal(a, b) && same_unionalls(a, b));
+}
+
 static jl_value_t *extract_wrapper(jl_value_t *t JL_PROPAGATES_ROOT) JL_NOTSAFEPOINT JL_GLOBALLY_ROOTED
 {
     t = jl_unwrap_unionall(t);
     if (jl_is_datatype(t))
         return ((jl_datatype_t*)t)->name->wrapper;
     return NULL;
+}
+
+static jl_value_t *lookup_global_root(jl_value_t *val, int insert,
+    jl_value_t *(*get)(jl_genericmemory_t*, jl_genericmemory_t*, jl_value_t*) JL_NOTSAFEPOINT) JL_CANSAFEPOINT JL_GLOBALLY_ROOTED
+{
+    // check table before acquiring lock to reduce writer contention
+    jl_value_t *rval = get(jl_global_roots_list, jl_global_roots_keyset, val);
+    if (rval)
+        return rval;
+    JL_LOCK(&global_roots_lock);
+    rval = get(jl_global_roots_list, jl_global_roots_keyset, val);
+    if (rval) {
+        val = rval;
+    }
+    else if (insert) {
+        ssize_t idx;
+        jl_global_roots_list = jl_idset_put_key(jl_global_roots_list, val, &jl_global_roots_max, &idx);
+        jl_global_roots_keyset = jl_idset_put_idx(jl_global_roots_list, jl_global_roots_keyset, idx);
+    }
+    else {
+        val = NULL;
+    }
+    JL_UNLOCK(&global_roots_lock);
+    return val;
 }
 
 JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
@@ -3160,25 +3220,21 @@ JL_DLLEXPORT jl_value_t *jl_as_global_root(jl_value_t *val, int insert)
         if ((uint64_t)(n+512) < 1024)
             return jl_box_int64(n);
     }
-    // check table before acquiring lock to reduce writer contention
-    jl_value_t *rval = jl_idset_get(jl_global_roots_list, jl_global_roots_keyset, val);
-    if (rval)
-        return rval;
-    JL_LOCK(&global_roots_lock);
-    rval = jl_idset_get(jl_global_roots_list, jl_global_roots_keyset, val);
-    if (rval) {
-        val = rval;
-    }
-    else if (insert) {
-        ssize_t idx;
-        jl_global_roots_list = jl_idset_put_key(jl_global_roots_list, val, &jl_global_roots_max, &idx);
-        jl_global_roots_keyset = jl_idset_put_idx(jl_global_roots_list, jl_global_roots_keyset, idx);
-    }
-    else {
-        val = NULL;
-    }
-    JL_UNLOCK(&global_roots_lock);
-    return val;
+    return lookup_global_root(val, insert, jl_idset_get);
+}
+
+// Return a globally rooted object that code can use for the literal `val`.
+JL_DLLEXPORT jl_value_t *jl_literal_as_global_root(jl_value_t *val)
+{
+    jl_value_t *root = jl_as_global_root(val, 1);
+    if (jl_interchangeable(root, val))
+        return root;
+    // Root `val` too, but in an svec, so that `jl_as_global_root` still finds `root` for both.
+    jl_value_t *holder = (jl_value_t*)jl_svec1(val);
+    JL_GC_PUSH1(&holder);
+    holder = lookup_global_root(holder, 1, jl_idset_get_interchangeable);
+    JL_GC_POP();
+    return jl_svecref(holder, 0);
 }
 
 // Keep a new TypeName, and with it its types and their singleton instances, alive forever.
