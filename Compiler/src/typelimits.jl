@@ -1039,8 +1039,7 @@ function tuplemerge(a::DataType, b::DataType)
                 tail === Any && return Tuple # short-circuit loops
             end
         end
-        @assert !(tail === Union{})
-        if !issimpleenoughtupleelem(tail) || tail === Any
+        if tail === Union{} || !issimpleenoughtupleelem(tail) || tail === Any
             p[lt + 1] = Vararg
             lt == 0 && return Tuple
         else

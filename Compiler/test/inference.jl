@@ -9663,4 +9663,36 @@ function cycle_try3(x, n)
 end
 @test last(only(code_typed(cycle_try1, (Tuple{Int}, Int); interp=UnreachableInterp()))) === Union{}
 
+# `PartialOpaque ⊑ PartialTask` ordering
+f_po_pt(cond::Bool) = cond ? (Base.Experimental.@opaque (y::Int) -> y + 1) : Task(() -> 1)
+@test only(code_typed(f_po_pt, (Bool,)))[2] == Union{Core.OpaqueClosure{Tuple{Int}}, Task}
+
+# `tmeet` of `PartialOpaque` with a `Union`
+function f_po_union(x::Any)
+    oc = Base.Experimental.@opaque (y::Int) -> x
+    oc2 = oc::Union{Core.OpaqueClosure{Tuple{Int}, Int}, Core.OpaqueClosure{Tuple{Int}, Float64}}
+    return oc2(1)
+end
+@test only(code_typed(f_po_union, (Any,)))[2] === Any
+
+# splatting a vararg of iterators with `Const` elements
+struct OneConstIter end
+Base.iterate(::OneConstIter) = (1, nothing)
+Base.iterate(::OneConstIter, ::Nothing) = nothing
+f_va_const(xs::OneConstIter...) = +((xs...)...)
+@test only(code_typed(f_va_const, (Vararg{OneConstIter},)))[2] === Int
+
+# `tuplemerge` with `Union{}`-bounded `TypeVar` elements
+let U1 = Tuple{T} where T<:Union{},
+    U2 = Tuple{T, T} where T<:Union{},
+    U3 = Tuple{T, T, T} where T<:Union{}
+    function f_tm(k::Int, a::U1, b::U2, c::U3)
+        k == 1 && return a
+        k == 2 && return b
+        k == 3 && return c
+        return ()
+    end
+    @test only(code_typed(f_tm, (Int, U1, U2, U3)))[2] === Tuple
+end
+
 end # module inference

@@ -2108,14 +2108,7 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     # so tmerge everything together to get one type that represents
                     # everything.
                     if !isempty(cti)
-                        argt = cti[end]
-                        if isvarargtype(argt)
-                            argt = unwrapva(argt)
-                        end
-                        for k in 1:(length(cti)-1)
-                            argt = tmerge(argt, cti[k])
-                        end
-                        cti = Any[Vararg{argt}]
+                        cti = Any[tuple_tail_elem(typeinf_lattice(interp), Bottom, cti)]
                     end
                 end
                 state.all_effects = merge_effects(state.all_effects, ai_effects)
@@ -2786,7 +2779,9 @@ end
 # The binding lookup code uses the current world to bound its scan to only those worlds that are currently valid
 binding_world_hints(world::UInt, sv::AbsIntState) = WorldWithRange(world, sv.valid_worlds)
 
-@nospecs function abstract_eval_get_binding_type(interp::AbstractInterpreter, sv::AbsIntState, M, s)
+const generic_get_binding_type_effects = Effects(EFFECTS_TOTAL; consistent=ALWAYS_FALSE, nothrow=false)
+
+@nospecs function abstract_eval_get_binding_type(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool, M, s)
     @nospecialize M s
     ⊑ = partialorder(typeinf_lattice(interp))
     if isa(M, Const) && isa(s, Const)
@@ -2794,41 +2789,46 @@ binding_world_hints(world::UInt, sv::AbsIntState) = WorldWithRange(world, sv.val
         if !isa(M, Module) || !isa(s, Symbol)
             return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
         end
+        if saw_latestworld
+            return CallMeta(Type, Union{}, Effects(generic_get_binding_type_effects; nothrow=true), NoCallInfo())
+        end
         gr = GlobalRef(M, s)
         world = get_inference_world(interp)
         valid_worlds, leaf = binding_access_range(gr, binding_world_hints(world, sv), false)
         update_valid_age!(sv, world, valid_worlds)
         partition = leaf.partition
         kind = binding_kind(partition)
+        effects = EFFECTS_TOTAL
         if is_some_guard(kind) || kind == PARTITION_KIND_DECLARED
             # We do not currently assume an invalidation for guard -> defined transitions
             # rt = Const(nothing)
             rt = Type
+            effects = Effects(generic_get_binding_type_effects; nothrow=true)
         elseif is_some_const_binding(kind)
             rt = Const(Any)
         else
             rt = Const(partition_restriction(partition))
         end
-        return CallMeta(rt, Union{}, EFFECTS_TOTAL, GlobalAccessInfo(convert(Core.Binding, gr)))
+        return CallMeta(rt, Union{}, effects, GlobalAccessInfo(convert(Core.Binding, gr)))
     elseif !hasintersect(widenconst(M), Module) || !hasintersect(widenconst(s), Symbol)
         return CallMeta(Union{}, TypeError, EFFECTS_THROWS, NoCallInfo())
     elseif M ⊑ Module && s ⊑ Symbol
-        return CallMeta(Type, Union{}, EFFECTS_TOTAL, NoCallInfo())
+        return CallMeta(Type, Union{}, Effects(generic_get_binding_type_effects; nothrow=true), NoCallInfo())
     end
-    return CallMeta(Type, TypeError, EFFECTS_THROWS, NoCallInfo())
+    return CallMeta(Type, TypeError, generic_get_binding_type_effects, NoCallInfo())
 end
 
-function abstract_eval_get_binding_type(interp::AbstractInterpreter, sv::AbsIntState, argtypes::Vector{Any})
+function abstract_eval_get_binding_type(interp::AbstractInterpreter, sv::AbsIntState, saw_latestworld::Bool, argtypes::Vector{Any})
     if !isvarargtype(argtypes[end])
         if length(argtypes) == 3
-            return abstract_eval_get_binding_type(interp, sv, argtypes[2], argtypes[3])
+            return abstract_eval_get_binding_type(interp, sv, saw_latestworld, argtypes[2], argtypes[3])
         else
             return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
         end
     elseif length(argtypes) > 4
         return CallMeta(Union{}, ArgumentError, EFFECTS_THROWS, NoCallInfo())
     else
-        return CallMeta(Type, Union{TypeError, ArgumentError}, EFFECTS_THROWS, NoCallInfo())
+        return CallMeta(Type, Union{TypeError, ArgumentError}, generic_get_binding_type_effects, NoCallInfo())
     end
 end
 
@@ -3066,7 +3066,7 @@ function abstract_call_known(interp::AbstractInterpreter, @nospecialize(f),
         elseif f === Core.isdefinedglobal
             return Future(abstract_eval_isdefinedglobal(interp, sv, si.saw_latestworld, argtypes))
         elseif f === Core.get_binding_type
-            return Future(abstract_eval_get_binding_type(interp, sv, argtypes))
+            return Future(abstract_eval_get_binding_type(interp, sv, si.saw_latestworld, argtypes))
         elseif f === Core._task
             return abstract_eval_task_builtin(interp, arginfo, si, vtypes, sv)
         end
