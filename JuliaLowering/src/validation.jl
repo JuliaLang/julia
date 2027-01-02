@@ -1111,6 +1111,9 @@ vst1_iter(vcx, st) = @stm st begin
     # rare, malformed, happens to work in desugaring
     [:(=) i [:... v]] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
     [:(=) i v] -> vst1_assign_lhs(vcx, i) & vst1(vcx, v)
+    # The parser produces `=` for all three, but `i in v` quoted on its own is a call
+    ([:call f i v], when=(est_syntax_name(f, "") in ("in", "∈") && isnothing(f.mod))) ->
+        vst1_iter(vcx, @ast _ st [:(=) i v])
     _ -> @fail(st, "expected one of `=`, `in`, `∈`")
 end
 

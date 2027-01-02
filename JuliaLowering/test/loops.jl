@@ -317,6 +317,52 @@ end
 
 end
 
+# JuliaLang/julia#35532: `x in itr` quoted on its own is a call, while the parser makes it
+# an assignment in a loop
+@testset "iteration specification given as a call to `$op`" for op in (:in, :∈)
+    evals = (fl_eval, (mod, ex) -> jl_eval(mod, ex; edition=JL_OLD_EDITION), jl_eval)
+    @testset for eval_ in evals
+        mod = Module()
+        spec(lhs, itr) = Expr(:call, op, lhs, itr)
+        loop(specs, val) = :(let a = []; $(Expr(:for, specs, :(push!(a, $val)))); a; end)
+
+        @test eval_(mod, loop(spec(:i, :(1:3)), :i)) == [1, 2, 3]
+        @test eval_(mod, loop(spec(:((i, j)), :(zip(1:2, 3:4))), :(i + j))) == [4, 6]
+        @test eval_(mod, loop(Expr(:block, spec(:i, :(1:2)), :(j = i:2)), :((i, j)))) ==
+            [(1, 1), (1, 2), (2, 2)]
+        # Only the specification is special
+        @test eval_(mod, loop(spec(:i, :(1:3)), spec(:i, :(2:3)))) == [false, true, true]
+    end
+end
+
+@testset "iteration specification call in a macro expansion" begin
+    mod = @newmod
+    Base.set_syntax_version(mod, JL_OLD_EDITION)
+    Core.eval(mod, quote
+        # `i` must be local to the expansion
+        macro hygienic(a)
+            Expr(:for, :(i in 1:3), :(push!($(esc(a)), i)))
+        end
+        # `in` in the unescaped body must still be the function
+        macro escaped(spec, a)
+            Expr(:for, esc(spec), :(push!($(esc(a)), 2 in 1:3)))
+        end
+        macro inner(loop) end
+        macro outer(loop)
+            esc(:(@inner $loop))
+        end
+    end)
+    @testset for (ex, ref) in [
+            :(let a = [], i = 10; @hygienic(a); (a, i); end) => ([1, 2, 3], 10),
+            :(let a = [], i = 10; @escaped(i in 1:3, a); (a, i); end) => ([true, true, true], 10)]
+        @test fl_eval(mod, ex) == ref
+        @test jl_eval(mod, ex; edition=JL_OLD_EDITION) == ref
+        @test jl_eval(mod, fl_macroexpand(mod, ex); edition=JL_OLD_EDITION) == ref
+    end
+    # The arguments of a macro that is not expanded yet do not change
+    loop = Expr(:for, :(i in 1:3), Expr(:block))
+    @test macroexpand(mod, :(@outer $loop); recursive=false).args[end] == loop
+end
 
 @testset "Loop variable scope" begin
 
