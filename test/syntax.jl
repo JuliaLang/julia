@@ -3214,12 +3214,41 @@ using ..Mod
 end
 @test Mod3.f(10) == 21
 @test !isdefined(Mod3, :func)
-@test_throws ErrorException("invalid method definition in Mod3: function Mod.f must be explicitly imported to be extended") Core.eval(Mod3, :(f(x::Int) = x))
+@test_throws ErrorException("invalid method definition in Mod3: function Mod.func must be explicitly imported to be extended") Core.eval(Mod3, :(f(x::Int) = x))
 @test !isdefined(Mod3, :always_undef) # resolve this binding now in Mod3
 @test Core.eval(Mod3, :(always_undef(x::Int) = x)) == invokelatest(getglobal, Mod3, :always_undef)
 @test Core.eval(Mod3, :(const always_undef = 3)) == invokelatest(getglobal, Mod3, :always_undef)
 @test_throws ErrorException("cannot declare Mod3.f constant; it was already declared as an import") Core.eval(Mod3, :(const f = 3))
 @test_throws ErrorException("cannot declare Mod.maybe_undef constant; it was already declared global") Core.eval(Mod, :(const maybe_undef = 3))
+
+# Messages about a renamed import use the name that exists in the module it comes from
+module RenamedSource
+func(x) = x
+v = 1
+struct T; x; y; end
+global undef_func
+end
+module RenamedImport
+using ..RenamedSource: func as f, v as w, T as P
+import ..RenamedSource: undef_func as g
+end
+module RenamedExport
+using ..RenamedSource: v as w, T as P
+export w, P
+end
+module RenamedUsing
+using ..RenamedExport
+end
+@test_throws ErrorException("invalid method definition in RenamedImport: function RenamedSource.func must be explicitly imported to be extended") Core.eval(RenamedImport, :(f(x::Int) = x))
+@test_throws ErrorException("invalid method definition in RenamedImport: imported function RenamedSource.undef_func does not exist") Core.eval(RenamedImport, :(g(x::Int) = x))
+@test_throws ErrorException("cannot assign a value to imported variable RenamedSource.v from module RenamedImport") Core.eval(RenamedImport, :(w = 2))
+@test_throws ErrorException("cannot assign a value to imported variable RenamedSource.v from module RenamedUsing") setglobal!(RenamedUsing, :w, 2)
+let path = join(fullname(RenamedSource), '.')
+    @test_warn "qualify `P` as `$path.T` in the method signature or explicitly `import $path: T as P`." Core.eval(RenamedImport, :(P(x) = P(x, x)))
+end
+let path = join(fullname(RenamedExport), '.')
+    @test_warn "qualify `P` as `RenamedExport.P` in the method signature or explicitly `import $path: P`." Core.eval(RenamedUsing, :(P(x::Int) = P(x, x)))
+end
 
 module Mod4
 global undefined_imported_function
