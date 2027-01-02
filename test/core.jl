@@ -9999,6 +9999,9 @@ end
 @test Core.Compiler.return_type(Base.front, Tuple{Tuple{Int,Vararg{Int}}}) === Tuple{Vararg{Int}}
 @test Tuple{Vararg{Int}} === Union{Tuple{Int}, Tuple{}, Tuple{Int, Int, Vararg{Int}}}
 @test (Tuple{Vararg{T}} where T) === (Union{Tuple{T, T, Vararg{T}}, Tuple{}, Tuple{T}} where T)
+# replacing a variable gives the same union as writing it directly
+@test (Union{Tuple{T},Ref{Any},Tuple{Int,Int,Vararg{Int}}} where T){Int} ===
+    Union{Tuple{Int},Ref{Any},Tuple{Int,Int,Vararg{Int}}}
 @test (Tuple{Vararg{T}} where T) === Union{Tuple{T, T, Vararg{T}} where T, Tuple{}, Tuple{T} where T}
 # it doesn't matter if the `where` is around the union or around its components
 @test (Union{Tuple{}, Tuple{T,Vararg{T}}} where T) == Union{Tuple{}, Tuple{T,Vararg{T}} where T}

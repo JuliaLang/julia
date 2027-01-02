@@ -4609,32 +4609,39 @@ static jl_value_t *inst_type_w_(jl_value_t *t, jl_typeenv_t *env, jl_typestack_t
         return t;
     }
     if (jl_is_uniontype(t)) {
-        jl_uniontype_t *u = (jl_uniontype_t*)t;
-        jl_value_t *a = inst_type_w_(u->a, env, stack, check, nothrow);
-        jl_value_t *b = NULL;
-        JL_GC_PUSH2(&a, &b);
-        b = inst_type_w_(u->b, env, stack, check, nothrow);
-        if (nothrow) {
-            // ensure jl_type_union nothrow.
-            if (a && !(jl_is_typevar(a) || jl_is_type(a)))
-                a = NULL;
-            if (b && !(jl_is_typevar(b) || jl_is_type(b)))
-                b = NULL;
+        // Normalize the union once for all members, since that compares each pair of them
+        size_t n = 1, count = 0;
+        for (jl_value_t *u = t; jl_is_uniontype(u); u = ((jl_uniontype_t*)u)->b)
+            n++;
+        jl_value_t **members;
+        JL_GC_PUSHARGS(members, n);
+        int changed = 0;
+        jl_value_t *rest = t;
+        for (i = 0; i < n; i++) {
+            jl_value_t *old = rest;
+            if (i < n - 1) {
+                old = ((jl_uniontype_t*)rest)->a;
+                rest = ((jl_uniontype_t*)rest)->b;
+            }
+            jl_value_t *m = inst_type_w_(old, env, stack, check, nothrow);
+            if (nothrow && m != NULL && !(jl_is_typevar(m) || jl_is_type(m)))
+                m = NULL; // ensure jl_type_union nothrow.
+            changed |= m != old;
+            if (m != NULL)
+                members[count++] = m;
         }
-        if (a != u->a || b != u->b) {
-            if (!check) {
-                // fast path for `jl_rename_unionall`.
-                t = jl_new_struct(jl_uniontype_type, a, b);
-            }
-            else if (a == NULL || b == NULL) {
-                assert(nothrow);
-                t = nothrow == 1 ? NULL : a == NULL ? b : a;
-            }
-            else {
-                assert(a != NULL && b != NULL);
-                jl_value_t *uargs[2] = {a, b};
-                t = jl_type_union(uargs, 2);
-            }
+        assert(count == n || nothrow);
+        if (count == 0 || (count < n && nothrow == 1)) {
+            t = NULL;
+        }
+        else if (changed && check) {
+            t = jl_type_union(members, count);
+        }
+        else if (changed) {
+            // fast path for `jl_rename_unionall`.
+            for (i = n - 1; i > 0; i--)
+                members[i - 1] = jl_new_struct(jl_uniontype_type, members[i - 1], members[i]);
+            t = members[0];
         }
         JL_GC_POP();
         return t;
