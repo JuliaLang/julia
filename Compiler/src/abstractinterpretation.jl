@@ -2161,14 +2161,23 @@ function abstract_apply(interp::AbstractInterpreter, argtypes::Vector{Any}, si::
                     end
                 end
                 if any(@nospecialize(t) -> t === Bottom, cti)
+                    # `iterate` throws or never ends, so there is no call to infer. Keep the info
+                    # for its edges, and to tell the optimizer that the remaining types of this
+                    # argument are not all that it can have.
+                    if info !== nothing
+                        info = AbstractIterationInfo(info.each, #=complete=#false)
+                        for arginfos in state.infos
+                            push!(retinfos, ApplyCallInfo(NoCallInfo(), push!(copy(arginfos), info)))
+                        end
+                    end
                     continue
                 end
                 for k = 1:length(state.ctypes)
                     ct = state.ctypes[k]
                     if isvarargtype(ct[end])
                         # This is vararg, we're not gonna be able to do any inlining,
-                        # drop the info
-                        info = nothing
+                        # so keep the info only for its edges
+                        info === nothing || (info = AbstractIterationInfo(info.each, #=complete=#false))
                         tail = tuple_tail_elem(typeinf_lattice(interp), unwrapva(ct[end]), cti)
                         push!(state.ctypes´, push!(ct[1:(end - 1)], tail))
                     else
