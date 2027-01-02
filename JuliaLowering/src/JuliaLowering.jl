@@ -20,7 +20,7 @@ using Base: ScopeLayer, SyntaxContext, SourceCode, SourceRef, Syntax, MacroConte
     trim_provenance, prov_end,
     syntax_module, edition, adopt_scope, assert_syntax, @mknode, macro_prov,
     isa_lowering_ast_node, filename, source_line, first_linenode,
-    syntax_to_expr, expr_to_syntax
+    syntax_to_expr, expr_to_syntax, expand_expr_hygiene, collapse_expr_hygiene
 
 using .JuliaSyntax: children, first_byte, highlight, is_leaf,
     last_byte, numchildren, source_location
@@ -32,6 +32,7 @@ const DEBUG = DEBUG_LOWERING
 
 const JL_NEW_EDITION = Base.EXPERIMENTAL_EDITION # TODO: set this to (1, 15)
 const JL_OLD_EDITION = Base.FLISP_EDITION
+const LoweringError = Base.SyntaxError
 
 const TypeEqOf = isdefinedglobal(Core, :TypeEqOf) ? "TypeEqOf" : "Typeof"
 

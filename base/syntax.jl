@@ -66,6 +66,17 @@ struct MacroContext
     macrocall::Syntax
 end
 
+"""
+An error with detailed printing containing a main message, one or more `Syntax`,
+and an optional message per tree
+"""
+struct SyntaxError <: Exception
+    msg::String
+    sts::Vector{Syntax}
+    msgs::Vector{Union{String, Nothing}}
+    internal::Bool
+end
+
 # A default context corresponding to no expansion
 function SyntaxContext(mod::Module, edition::Tuple{Int, Int})
     SyntaxContext(ScopeLayer(mod, nothing), nothing, edition, false)
@@ -113,7 +124,7 @@ function node_string(ex::Syntax, depth=2)
     out = "(head="*string(head(ex))
     for n in sort!(collect(fieldnames(typeof(ex))))
         val = getproperty(ex, n)
-        if !isnothing(val) && n !== :head
+        if !isnothing(val) && n !== :head && n !== :children
             val_str = if val isa Syntax && depth > 1
                 node_string(val, depth-1)
             elseif isbits(val) || val isa
@@ -435,9 +446,9 @@ trim_provenance(st::Syntax, trim_unexpanded) =
 function Base.show(io::IO, ::MIME"text/plain", sl::ScopeLayer)
     color = isnothing(sl.escaped) ? :normal : :cyan
     printstyled(io, "SL("; color)
-    print(io, string(sl.mod))
-    print(io, ",")
     !isnothing(sl.escaped) && print(io, sl.escaped)
+    print(io, ",")
+    print(io, string(sl.mod))
     print(io, ",")
     printstyled(io, string(objectid(sl);base=62); color)
     printstyled(io, ")"; color)
@@ -462,6 +473,70 @@ function Base.show(io::IO, ::MIME"text/plain", sc::SyntaxContext)
     printstyled(io, "]"; color)
 end
 Base.show(io::IO, sc::SyntaxContext) = Base.show(io::IO, MIME"text/plain"(), sc)
+
+#-------------------------------------------------------------------------------
+# SyntaxError
+
+@noinline SyntaxError(st::Syntax, msg::String) =
+    SyntaxError(msg, Syntax[st], [nothing], false)
+
+function showerror(io::IO, err::SyntaxError)
+    print(io, "syntax: ")
+    print(io, err.msg)
+    if err.internal
+        print(io, " (internal bug)")
+    end
+    for i in eachindex(err.sts)
+        st = err.sts[i]
+        msg = err.msgs[i]
+        src = sourceref(st)
+        print(io, "\n")
+        lnn = src isa LineNumberNode ? src : first_linenode(src)
+        l_str = lnn.file === nothing ? "" : String(lnn.file)
+        printstyled(io, "@ $(l_str):$(lnn.line)\n"; color=:light_black)
+        if src isa LineNumberNode
+            printstyled(io, "└───"; color=:light_black)
+            if msg isa String
+                print(io, "$msg\n    ")
+            end
+            print(io, "Expression: ")
+            show(io, MIME"text/x.sexpression"(), prov_end(st))
+        else
+            @invokelatest JuliaSyntax.highlight(io, src; note=msg)
+        end
+        i !== lastindex(err.sts) && print(io, "\n")
+    end
+    if err.internal
+        print(io, "\nDetailed provenance:\n  ")
+        _show_provtree(io, err.sts[1], "  ")
+    end
+end
+
+function _show_provtree(io::IO, ex::Syntax, indent)
+    print(io, ex)
+    if ex.jl_source !== nothing
+        printstyled(io, " @$(ex.jl_source)", color=:light_black)
+    end
+    prov = provenance(ex)
+
+    print(io, "\n")
+
+    src = ex.source
+    msrc = macro_prov(ex)
+    printstyled(io, string(
+        indent, msrc === nothing ? "└─ " : "├─ "); color=:light_black)
+    if src isa Syntax
+        _show_provtree(io, src, string(indent, msrc === nothing ? "   " : "│  "))
+    else
+        @assert ex.source isa Union{LineNumberNode, SourceRef}
+        lno = first_linenode(ex)
+        printstyled(io, "@ $(lno.file):$(lno.line)\n", color=:light_black)
+    end
+    if msrc isa Syntax
+        printstyled(io, string(indent, "└─ "); color=:light_black)
+        _show_provtree(io, msrc, indent*"   ")
+    end
+end
 
 #-------------------------------------------------------------------------------
 # Provenance
@@ -595,6 +670,9 @@ function _first_linenode(e::Expr)
     if e.head === :macrocall
         loc = length(e.args) >= 2 ? e.args[2] : nothing
         return loc isa LineNumberNode ? loc : nothing
+    elseif e.head === :var"hygienic-scope" && length(e.args) >= 3
+        loc = e.args[3]
+        return loc isa LineNumberNode ? loc : nothing
     end
     e.head in (:quote, :inert) || for a in e.args
         a isa LineNumberNode && return a
@@ -616,7 +694,7 @@ _unescape_lnn(@nospecialize(e)) =
 # Linenodes usually apply to the following form, but some forms contain the
 # relevant line node as an argument.
 function _get_inner_lnn(e::Expr, default::LineNumberNode)
-    if e.head === :struct || e.head === :macrocall
+    if e.head in (:struct, :macrocall, :var"hygienic-scope")
         something(_first_linenode(e), default)
     elseif (e.head === :quote || e.head === :inert) &&
             length(e.args) > 0 && e.args[1] isa Expr
@@ -712,12 +790,6 @@ function is_eventually_call(e)
         e.head in (:escape, :where, :(::)) && is_eventually_call(e.args[1]))
 end
 
-# TODO: replace with SyntaxError
-struct SyntaxDowngradeError <: Exception
-    syntax::Syntax
-    context::SyntaxContext
-end
-
 # `sc` is the assumed syntax context of the resulting Expr.
 # `suppress_linenodes` is true if `st`'s parent knows `st` is an exception to
 # normal linenode rules.  It only applies to `st`, and not transitively to its
@@ -730,7 +802,13 @@ function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
         if lno.file !== :var"" || lno.line != 0
             first ? pushfirst!(ex.args, lno) : push!(ex.args, lno)
         end
-    sc === nothing || s.context === sc || throw(SyntaxDowngradeError(s, sc))
+    throw_syntax_downgrade(st) = throw(SyntaxError(s, """
+cannot convert this `Syntax` to bare expression.  To fix this, do one of the following:
+- Remove or overwrite the syntax context (if this can be done correctly)
+- Upgrade the consumer to accept `Syntax` so conversion isn't needed
+- Use `expand_expr_hygiene`"""))
+
+    sc === nothing || s.context === sc || throw_syntax_downgrade(s)
     h = head(s)
     if h === :identifier
         n = Symbol(s.value::String)
@@ -797,6 +875,154 @@ function _syntax_to_expr(s::Syntax, @nospecialize(sc), suppress_linenodes::Bool)
         end
         out
     end
+end
+
+function find_mixed_context(st, sc)
+    st.context === sc || return st
+    for c in children(st)
+        x = find_mixed_context(c, sc)
+        x === nothing || return x
+    end
+end
+
+# hack, but we overflow the stack long before it matters
+const INERT_DEPTH = 1<<20
+
+function closest_common_layer(l_top, l_st)
+    # @assert bases are the same
+    getdepth = (l) -> l.escaped === nothing ? 0 : 1 + var"#self#"(l.escaped)
+    escape = (l, d) -> (l.escaped::ScopeLayer, d - 1)
+    d_top = getdepth(l_top)
+    d_st = getdepth(l_st)
+    while d_top > d_st; l_top, d_top = escape(l_top, d_top); end
+    while d_top < d_st; l_st, d_st = escape(l_st, d_st); end
+    while l_top !== l_st
+        d_top > 0 || error("ccl doesn't exist $l_top $l_st")
+        l_top, d_top = escape(l_top, d_top)
+        l_st, d_st = escape(l_st, d_st)
+    end
+    l_st
+end
+
+# Let `sc` be the expected uniform context of this Expr and `sc_up` be the
+# Expr-hygiene context of `st` (from any containing escape/hscope nodes)
+#
+# (base)----(ccl)----(st.context.layer)  -> step 2 hscopes
+#               \
+#                ----(sc_up.layer)       <- step 1 escapes
+#
+# At each node, with the parent context as the baseline, escape the node down to
+# ccl, then hscope it up to its real context (note the "last" step is the
+# innermost wrapper).
+function _expand_expr_hygiene(sc, sc_up, st::Syntax, qdepth)
+    h = head(st)
+    @assert sc_up === st.context || qdepth < 1 "quote with inconsistent context? $st $sc_up"
+    @assert qdepth > 0 || (h !== :var"hygienic-scope" && h !== :escapee)
+    qdepth == 0 && h === :escape && @assert is_base_layer(st.context)
+
+    qdepth += (h === :inert ? INERT_DEPTH : h === :quote ? 1 : h === :$ ? -1 : 0)
+    sc === sc_up === st.context &&
+        return mapchildren(x->_expand_expr_hygiene(sc, sc_up, x, qdepth), st)
+
+    out = @mknode(st; context=sc, children=is_leaf(st) ? nothing : Syntax[
+        _expand_expr_hygiene(sc, st.context, x, qdepth) for x in children(st)])
+    sc_up.layer === st.context.layer && return out
+
+    ccl = closest_common_layer(sc_up.layer, st.context.layer)
+
+    arg3 = @mknode(;context=sc, head=:value, value=first_linenode(st), source=st)
+    sc_tmp = SyntaxContext(st.context.layer, nothing, sc.edition, false)
+    while sc_tmp.layer !== ccl
+        out = @mknode(;context=sc, source=st, head=:var"hygienic-scope", children=Syntax[
+            out, @mknode(;context=sc, source=st, head=:value, value=sc_tmp), arg3])
+        sc_tmp = escape_layer(sc_tmp, false)
+    end
+    l_tmp = sc_up.layer
+    while l_tmp !== ccl
+        out = @mknode(;context=sc, source=st, head=:escape, children=Syntax[out])
+        l_tmp = l_tmp.escaped::ScopeLayer
+    end
+    out
+end
+"""
+Create equivalent `Syntax` equivalent such that hygiene is represented only with
+`hygienic-scope` and `escape` forms, meaning it has uniform context, meaning a
+conversion to `Expr` can always be done.
+
+It would technically be correct to do this automatically in `syntax_to_expr`,
+but many `Expr`-inspecting macros don't handle the forms we create here
+correctly.  (These macros are buggy, but owed some kindness, as full correctness
+is so difficult that it motivated the creation of `Syntax`.)  Separating this
+step gives `Syntax` users different options for calling old macros.
+
+Note that (hygienic-scope st sc::SyntaxContext lno) is used, which flisp
+lowering will not handle.
+"""
+function expand_expr_hygiene(st::Syntax, base::SyntaxContext=st.context)
+    _expand_expr_hygiene(base, base, st, 0)
+end
+
+function _collapse_expr_hygiene(slmap, sc, st, qdepth)
+    h = head(st)
+    qdepth += (h === :inert ? INERT_DEPTH : h === :quote ? 1 : h === :$ ? -1 : 0)
+    if h === :escape && qdepth <= 0
+        is_base_layer(sc) && return fill_context(st, sc)
+        if numchildren(st) !== 1
+            throw(SyntaxError(st, "`escape` requires one argument"))
+        elseif sc.edition > FLISP_EDITION
+            throw(SyntaxError(st, "`escape` cannot be used in edition >1.14"))
+        end
+        esc_sc = get!(slmap, sc.layer.escaped::ScopeLayer) do
+            escape_layer(sc, false)
+        end
+        _collapse_expr_hygiene(slmap, esc_sc, st[1], qdepth)
+    elseif h === :var"hygienic-scope" && qdepth <= 0
+        if !(2 <= numchildren(st) <= 3)
+            throw(SyntaxError(st, "`hygienic-scope` requires 2-3 children"))
+        elseif head(st[2]) !== :value || !(arg2 = st[2].value; arg2 isa Module ||
+                arg2 isa SyntaxContext && arg2.layer isa ScopeLayer &&
+                arg2.layer.escaped isa ScopeLayer)
+            throw(SyntaxError(st, "`hygienic-scope` arg 2: expected hygiene info"))
+        elseif sc.edition > FLISP_EDITION
+            throw(SyntaxError(st, "`hygienic-scope` cannot be used in edition >1.14"))
+        end
+        hyg_sc = if arg2 isa Module
+            sl = ScopeLayer(arg2, sc.layer)
+            slmap[sl] = SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
+        elseif (x = get(slmap, arg2.layer::ScopeLayer, nothing); x !== nothing)
+            x
+        elseif base_layer(sc) !== base_layer(arg2)
+            sl = ScopeLayer(arg2.layer.mod, sc.layer)
+            slmap[arg2.layer] = slmap[sl] =
+                SyntaxContext(sl, sc.unexpanded, FLISP_EDITION, false)
+        else
+            _get_sc!(slmap, sl) = let out = get(slmap, sl, nothing)
+                out === nothing || return out
+                up = var"#self#"(slmap, sl.escaped::ScopeLayer).layer
+                slmap[sl] = SyntaxContext(sl, nothing, FLISP_EDITION, false)
+            end
+            b = base_layer(arg2)
+            haskey(slmap, b) || (slmap[b] =
+                SyntaxContext(b, arg2.unexpanded, FLISP_EDITION, false))
+            _get_sc!(slmap, arg2.layer::ScopeLayer)
+        end
+        _collapse_expr_hygiene(slmap, hyg_sc, st[1], qdepth)
+    elseif st.context === sc
+        mapchildren(x->_collapse_expr_hygiene(slmap, sc, x, qdepth), st)
+    else
+        @mknode(st; context=sc, children=is_leaf(st) ? nothing : Syntax[
+            _collapse_expr_hygiene(slmap, sc, x, qdepth) for x in children(st)])
+    end
+end
+"""
+Absorb `escape` and `hygienic-scope` forms, undoing `expand_expr_hygiene`.  Note
+that unresolved escapes (and anything within them) are left for later expansion.
+"""
+function collapse_expr_hygiene(st::Syntax)
+    @assert find_mixed_context(st, st.context) == nothing st
+    slmap = Dict{ScopeLayer, SyntaxContext}()
+    slmap[st.context.layer] = st.context
+    _collapse_expr_hygiene(slmap, st.context, st, 0)
 end
 
 #-------------------------------------------------------------------------------
@@ -872,6 +1098,9 @@ function _show_syntax_tree(io, ex, indent, show_kinds, @nospecialize(parent_sc))
     sc = ex.context
     if sc !== parent_sc
         print(io, sc)
+        print(io, ",")
+    elseif head(ex) == :value && ex.value isa SyntaxContext
+        print(io, ex.value)
         print(io, ",")
     end
     print(io, attrstr)

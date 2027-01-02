@@ -248,6 +248,7 @@ macro newmod(name="newmod_$(string(__source__))", parentmod=__module__,
 end
 
 function with_lowering(f, enable::Bool)
+    expander = Core._macroexpand
     lowerer = Core._lower
     toplevel_eval = Core._toplevel_eval
     world = JuliaLowering._lowering_world[]
@@ -255,6 +256,7 @@ function with_lowering(f, enable::Bool)
         JuliaLowering.activate!(enable)
         f()
     finally
+        Core._set_macroexpand!(expander)
         Core._setlowerer!(lowerer)
         Core._set_toplevel_eval!(toplevel_eval)
         JuliaLowering._lowering_world[] = world
@@ -265,7 +267,7 @@ with_flisp(f) = with_lowering(f, false)
 
 function fl_macroexpand(mod::Module, x::Expr)
     with_flisp() do
-        ccall(:jl_macroexpand, Any, (Any, Any, Cint, Cint, Cint), x, mod, true, false, true)
+        Base.macroexpand(mod, x; recursive=true, legacyscope=true)
     end
 end
 
@@ -291,8 +293,9 @@ function _force_syntax(x, mod, edition::Tuple{Int, Int})
         # note macroexpand/lower aren't particularly useful with parseall
         JuliaSyntax.parseall(SyntaxTree, x; version=VersionNumber(edition), ignore_warnings=true)
     elseif x isa Expr
-        JuliaLowering.expr_to_est(x, Base.first_linenode(x),
-                                  SyntaxContext(mod, edition))
+        Base.collapse_expr_hygiene(
+            JuliaLowering.expr_to_syntax(x, Base.first_linenode(x),
+                                         SyntaxContext(mod, edition)))
     else
         error("expected string or AST, got $x")
     end

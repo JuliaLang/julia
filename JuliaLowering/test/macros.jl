@@ -734,7 +734,7 @@ M.@recursive 3
 """) == (3, (2, (1, 0)))
 
 ex = JuliaLowering.parsestmt(SyntaxTree, "M.@outer()", filename="foo.jl")
-expanded = JuliaLowering.macroexpand(test_mod, ex)
+expanded = jl_macroexpand(test_mod, ex)
 @test sourcetext.(flattened_provenance(expanded[2])) == [
     "M.@outer()"
     "@inner"
@@ -951,20 +951,19 @@ end
          "x in @oldstyle",
          "x in @newstyle3")
 
-# It's unsound to change `x`'s context in any way that would make it refer to
-# anything other than "x in outer scope", since `@call_oldstyle_macro` may be
-# upgraded to a new macro without our knowledge.  See macros_ir.jl for the error.
-@test_throws JuliaLowering.LoweringError JuliaLowering.include_string(test_mod, """
+# An error would also be tolerable in some cases, since not all hygiene can
+# practically make it through an Expr macro.  It's unsound to change this `x`'s
+# context in any way that would make it refer to anything other than "x in outer
+# scope", since `@call_oldstyle_macro` may be upgraded to a new macro without
+# our knowledge.
+@test JuliaLowering.include_string(test_mod, """
 let x = "x in outer scope"
     @call_oldstyle_macro x
 end
-""")
-
-# The correct answer if Expr held hygiene:
-# ("x in outer scope",
-#  "x in call_oldstyle_macro",
-#  "x in @oldstyle",
-#  "x in @newstyle3")
+""") == ("x in outer scope",
+ "x in call_oldstyle_macro",
+ "x in @oldstyle",
+ "x in @newstyle3")
 
 
 # Old style unhygienic escaping with esc()
