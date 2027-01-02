@@ -157,7 +157,7 @@ static int Elf32_locate_symbol(int fd, Elf32_Ehdr *hdr, size_t library_sz, const
  * overlaps an earlier mapping of the same file, even though it was unmapped
  * (https://github.com/JuliaLang/julia/issues/63820).
  **/
-int jl_loader_locate_symbol(const char *library, const char *symbol)
+JL_DLLEXPORT int jl_loader_locate_symbol(const char *library, const char *symbol)
 {
     size_t library_sz;
     int fd = jl_loader_open(library, &library_sz);

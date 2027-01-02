@@ -1018,6 +1018,23 @@ function _get_libstdcxx_handle()
     return nothing
 end
 
+# `libstdc++` has a symbol for each of its versions, such as `GLIBCXX_3.4.30`.  Their value is 0,
+# and `dlsym` ignores such symbols before glibc 2.28 (https://sourceware.org/PR23307).
+function _has_version_symbol(libstdcxx::Ptr{Cvoid}, name::String)
+    has_symbol(name) = Libdl.dlsym(libstdcxx, name; throw_error=false) !== nothing
+    has_symbol(name) && return true
+    # Every version has `GLIBCXX_3.4`.  If that is missing too, look at the file instead.
+    return !has_symbol("GLIBCXX_3.4") && _file_has_symbol(Libdl.dlpath(libstdcxx), name)
+end
+
+function _file_has_symbol(path::String, name::String)
+    @static if Sys.islinux()
+        return ccall(:jl_loader_locate_symbol, Cint, (Cstring, Cstring), path, name) != 0
+    else
+        return false
+    end
+end
+
 """
     detect_libgfortran_version()
 
@@ -1082,7 +1099,7 @@ function detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
         # A library has the symbols of all versions before its own, so stop at the first
         # one that is missing. This way, we don't need to know the latest version.
         for minor_version in 18:max_minor_version
-            if Libdl.dlsym(libstdcxx, "GLIBCXX_3.4.$(minor_version)"; throw_error=false) === nothing
+            if !_has_version_symbol(libstdcxx, "GLIBCXX_3.4.$(minor_version)")
                 break
             end
             version = VersionNumber(3, 4, minor_version)
