@@ -640,6 +640,20 @@ let f = Core.Intrinsics.ashr_int
     @test f(Int32(2), -1) == 0
 end
 
+# a wrong number of arguments is an error at run time, not in the compiler
+let script = """
+        few(x) = Core.Intrinsics.add_int(x)
+        many(x) = Core.Intrinsics.neg_int(x, x)
+        none() = Core.Intrinsics.pointerref()
+        iserr(f, xs...) = try f(xs...); false catch e; e isa ArgumentError end
+        print(iserr(few, 1), iserr(many, 1), iserr(none))
+        """
+    err = IOBuffer()
+    out = readchomp(pipeline(`$(Base.julia_cmd()) --startup-file=no -e $script`; stderr=err))
+    @test out == "truetruetrue"
+    @test String(take!(err)) == ""
+end
+
 const ReplaceType = ccall(:jl_apply_cmpswap_type, Any, (Any,), T) where T
 
 @testset "elsize(::Type{<:Ptr})" begin
