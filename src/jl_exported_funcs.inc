@@ -305,6 +305,7 @@
     XX(jl_maxrss) \
     XX(jl_method_def) \
     XX(jl_method_instance_add_backedge) \
+    XX(jl_mi_backedges) \
     XX(jl_method_table_add_backedge) \
     XX(jl_method_table_disable) \
     XX(jl_method_table_for) \
