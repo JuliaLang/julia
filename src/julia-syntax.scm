@@ -3269,9 +3269,7 @@
 
 (define (lhs-decls e)
   (cond ((symdecl? e)   (list e))
-        ((and (pair? e)
-              (or (eq? (car e) 'tuple)
-                  (eq? (car e) 'parameters)))
+        ((and (pair? e) (memq (car e) '(tuple parameters |...|)))
          (apply append (map lhs-decls (cdr e))))
         (else '())))
 
@@ -3285,14 +3283,14 @@
         ((atom? e) (list e))
         ((and (pair? e) (memq (car e) '(call curly where |::|)))
          (lhs-bound-names (cadr e)))
-        ((and (pair? e) (memq (car e) '(tuple parameters)))
+        ((and (pair? e) (memq (car e) '(tuple parameters |...|)))
          (apply append (map lhs-bound-names (cdr e))))))
 
 (define (all-decl-vars e)  ;; map decl-var over every level of an assignment LHS
   (cond ((eventually-call? e) e)
         ((decl? e)   (decl-var e))
-        ((and (pair? e) (eq? (car e) 'tuple))
-         (cons 'tuple (map all-decl-vars (cdr e))))
+        ((and (pair? e) (memq (car e) '(tuple |...|)))
+         (cons (car e) (map all-decl-vars (cdr e))))
         (else e)))
 
 ;; pass 2: identify and rename local vars

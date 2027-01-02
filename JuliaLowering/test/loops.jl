@@ -168,6 +168,36 @@ let
 end
 """) == ([('a', 'b'), (1,2)], 100, 200)
 
+@test JuliaLowering.include_string(test_mod, """
+let
+    a = []
+    i = 100
+    j = 200
+    for (i,j...) in [(1,2,3)]
+        push!(a, (i,j))
+    end
+    (a, i, j)
+end
+""") == ([(1,(2,3))], 100, 200)
+
+@test JuliaLowering.include_string(test_mod, """
+let
+    i = 100
+    j = 200
+    for outer (i,j...) in [(1,2,3)]
+    end
+    (i, j)
+end
+""") == (1, (2,3))
+
+@test_throws LoweringError JuliaLowering.include_string(test_mod, """
+let
+    i = 100
+    for outer (i,j...) in [(1,2,3)]
+    end
+end
+""")
+
 end
 
 

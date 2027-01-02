@@ -1333,7 +1333,7 @@ vst2(vcx::Validation2Context, st::SyntaxTree) = @stm st begin
     # Note to variable analysis that x is always defined before use
     [:always_defined x] -> vst2_ident(vcx, x)
     # Lowering-internal assertion
-    [:assert [:symbol] x] -> vst2(vcx, x)
+    [:assert [:symbol] xs...] -> minlen(st, xs, 1) & allv(vst2, vcx, xs)
     # The contained block of code causes no side effects and can be removed by a
     # later lowering pass if its value isn't used
     [:removable x] -> vst2(vcx, x)

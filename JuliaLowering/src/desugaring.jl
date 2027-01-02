@@ -121,7 +121,7 @@ function _relayer_global_if_unhygienic(done::Vector{SyntaxTree}, st::SyntaxTree,
         n_done = length(done)
         lhs = _relayer_global_if_unhygienic(done, st[1], sc)
         n_done == length(done) ? st : (@ast _ st [k lhs st[2]])
-    elseif k === :tuple || k === :parameters
+    elseif k === :tuple || k === :parameters || k === :...
         mapchildren(e->_relayer_global_if_unhygienic(done, e, sc), st)
     else
         st
@@ -2351,7 +2351,8 @@ function make_lhs_decls(ctx, stmts, declkind, declmeta, ex, type_decls=true)
         [:parameters xs...] -> for x in xs
             make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         end
-        [:... x] -> nothing # from recursion above
+        [:... x] ->
+            make_lhs_decls(ctx, stmts, declkind, declmeta, x, type_decls)
         [:ref _ _...] -> nothing # decl is ignored; syntax TODO
         [:. _ _] -> nothing # decl is ignored; syntax TODO
     end
@@ -2411,7 +2412,7 @@ function foreach_lhs_name(f::Function, ex)
         f(ex)
     elseif (k === :(::) && numchildren(ex) === 2) || k in (:call, :curly, :where)
         foreach_lhs_name(f, ex[1])
-    elseif k === :tuple || k === :parameters
+    elseif k === :tuple || k === :parameters || k === :...
         for c in children(ex)
             foreach_lhs_name(f, c)
         end

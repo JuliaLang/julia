@@ -702,6 +702,8 @@ end
             "@old_hyg(global GENSYM = 1); GENSYM == 1"
             "@old_hyg(global GENSYM::Int = 1); GENSYM == 1"
             "@old_hyg(global (((GENSYM,),),) = (((1,),),)); GENSYM == 1"
+            "@old_hyg(global (_, GENSYM...) = (0, 1)); GENSYM == (1,)"
+            "@old_hyg(const global (_, GENSYM::Any...) = (0, 1)); GENSYM == (1,)"
             "(()->(@old_hyg global GENSYM = 1))() == 1"
             "@old_hyg(global const GENSYM = 1); GENSYM == 1"
             "@old_hyg(const global GENSYM = 1); GENSYM == 1"

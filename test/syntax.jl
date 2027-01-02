@@ -3169,6 +3169,64 @@ end
     end
 end
 
+@testset "a slurp declares its name like the rest of the pattern" begin
+    b = 0
+    for (a, b...) in [(1, 2, 3)]
+        @test b === (2, 3)
+    end
+    @test b === 0
+    bs = []
+    for (a, b...) in [(1, 2, 3)], c in 1:2
+        push!(bs, b)
+        b = c
+    end
+    @test bs == [(2, 3), (2, 3)]
+    @test b === 0
+    @test [(a, b) for (a, b...) in [(1, 2, 3)]] == [(1, (2, 3))]
+    @test b === 0
+    @test [(b, c) for (a, b...) in [(1, 2, 3)] if length(b) == 2 for c in b] == [((2, 3), 2), ((2, 3), 3)]
+    @test b === 0
+    let (a, b...) = (b, 2, 3)
+        @test (a, b) === (0, (2, 3))
+    end
+    @test b === 0
+    let
+        local (a, (b..., c)) = (1, (2, 3, 4))
+        @test b === (2, 3)
+    end
+    @test b === 0
+    f((a, b...), c) = (b, c)
+    @test f((1, 2, 3), 4) === ((2, 3), 4)
+    @test b === 0
+    @test map(((a, b...),) -> b, [(1, 2, 3)]) == [(2, 3)]
+    @test b === 0
+
+    m = Module()
+    @test begin
+        @eval m let; global (x1, ys1...) = (1, 2, 3); end
+        @eval m ys1
+    end === (2, 3)
+    @test begin
+        @eval m let; global (x2, (ys2::Any..., z2)) = (1, (2, 3)); end
+        @eval m ys2
+    end === (2,)
+    @test begin
+        @eval m let; const global (x3, ys3...) = (1, 2, 3); end
+        @eval m ys3
+    end === (2, 3)
+    @test isconst(m, :ys3)
+
+    # a type declaration applies to the new variable
+    let c = 0
+        let
+            local a, c::Tuple... = 1, 2, 3
+            @test c === (2, 3)
+            @test_throws MethodError c = 4
+        end
+        @test c === 0
+    end
+end
+
 @testset "issue #33460" begin
     err = "more than one semicolon in argument list"
     @test_loweringerror(:(f(a; b=1; c=2) = 2),  err)
