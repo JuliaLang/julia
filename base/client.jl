@@ -368,6 +368,20 @@ function parse_input_line(s::String; filename::String="none", depwarn=true, mod:
 end
 parse_input_line(s::AbstractString; kwargs...) = parse_input_line(String(s); kwargs...)
 
+# Display the current exception, from a startup file or the program, in a fresh ^C epoch: the
+# one that the failed code ran in may be cancelled, which would cancel the display as well.
+# Leaves no epoch installed.
+function display_toplevel_error()
+    errs = scrub_repl_backtrace(current_exceptions())
+    try
+        ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(),
+                           invokelatest(display_error, errs))
+    finally
+        sigint_close_episode!()
+    end
+    nothing
+end
+
 function exec_options(opts)
     startup               = (opts.startupfile != 2)
     global have_color     = colored_text(opts)
@@ -427,15 +441,19 @@ function exec_options(opts)
 
     # load ~/.julia/config/startup.jl file
     if startup
+        # The startup files are a ^C epoch of their own. An interactive session goes on after
+        # an error in them, so a ^C here must not cancel the scope that the rest runs in.
+        tok = CANCEL_TOKEN[]
         try
-            load_julia_startup()
+            ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), load_julia_startup())
         catch
-            invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
+            display_toplevel_error()
             if !(repl || is_interactive::Bool)
                 wait_for_exiting_task()
                 exit(1)
             end
         end
+        tok === nothing || sigint_new_episode!(tok.source)
     end
 
     # process cmds list
@@ -478,7 +496,7 @@ function exec_options(opts)
                 __script_entry_include(Main, PROGRAM_FILE)
             end
         catch
-            invokelatest(display_error, scrub_repl_backtrace(current_exceptions()))
+            display_toplevel_error()
             if !is_interactive::Bool
                 wait_for_exiting_task()
                 exit(1)
@@ -936,8 +954,9 @@ function _start()
             end
         elseif (repl_was_requested || is_interactive)
             # Run the Base `main`, which will either load the REPL stdlib
-            # or run the fallback REPL
-            ret = repl_main(ARGS)
+            # or run the fallback REPL. A ^C may have cancelled the program
+            # that ran before it, so this needs a ^C epoch of its own.
+            ret = ScopedValues.@with(CANCEL_TOKEN => sigint_new_episode!(), repl_main(ARGS))
         end
         ret === nothing && (ret = 0)
         ret = try
