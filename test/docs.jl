@@ -133,6 +133,104 @@ end
 @test isempty(methods(OverlayDocs.devfun))
 @test docstrings_equal(@doc(ModuleMacroDoc.@m), doc"I am a macro")
 
+# issue #17784: the docstring of `(x::T)(args...)` belongs to `S` if `T` is `Type{S}`,
+# and to `f` if `T` is `typeof(f)`
+module CalleeTypeDocs
+using Base.Experimental: @MethodTable, @overlay
+abstract type A end
+struct S{T} <: A end
+struct R <: A end
+function f end
+module Inner
+    struct Q end
+    function g end
+end
+
+"S(::Int8)"
+(::Type{S})(x::Int8) = S{Int8}()
+"S(::Int16)"
+function (::Type{S{T}})(x::T)::S{T} where {T<:Int16} end
+"S(::Int32)"
+(::Core.Type{<:S})(x::Int32) = S{Int32}()
+"R(::Int8)"
+(::Type{R})(x::Int8) = R()
+"Q(::Int8)"
+(::Type{Inner.Q})(x::Int8) = Inner.Q()
+
+# type variables stand for their upper bound
+"A(::Int8)"
+(::Type{T})(x::Int8) where {T<:A} = T()
+"A(::Int16)"
+function (::Type{T})(x::Int16)::T where {B<:A, T<:B} end
+"A(::Int32)"
+(::Type{T})(x::Int32) where T<:B where B<:A = T()
+"A(::Int64)"
+(::Type{T})(x::Int64) where {R<:T<:A} = T()
+"A(::Int128)"
+(::(Type{T} where T<:A))(x::Int128) = R()
+
+"f(::S)"
+(::typeof(f))(x::S) = 1
+"g(::S)"
+(::typeof(Inner.g))(x::S) = 1
+"callable S"
+(s::S{T})(x::T) where {T} = 1
+
+macro constructor(T)
+    :(Base.@__doc__ (::Type{T})(x::UInt8) where {T<:$(esc(T))} = 1)
+end
+"S(::UInt8)"
+@constructor S
+
+@MethodTable mt
+"R(::Int16)"
+@overlay mt (::Type{R})(x::Int16) = R()
+"callable R"
+@overlay mt (r::R)(x::UInt8) = 1
+
+# signatures without a method definition
+"R(::Int32)"
+(::Type{R})(::Int32)
+"R(::Int64)"
+(::Type{T})(::Int64) where {T<:R}
+
+# These stay with `Type` and `typeof`, because there is no single name to use instead. The first two
+# must not define methods: these would be ambiguous with the constructors of other types if the type of
+# the argument is unknown, so in this process such calls would not be inlined, which other tests rely on.
+"all types"
+(::Type{T})(x::S{Int8}) where {T}
+"supertypes"
+(::Type{T})(x::S{Int16}) where {T>:R}
+"union"
+(::Type{T})(x::S{Int32}) where {T<:Union{R, S}} = 1
+"computed type"
+(::Type{typejoin(R, S)})(x::S{Int128}) = R()
+"computed function"
+(::typeof(f ∘ f))(x::S) = 1
+@eval begin
+    "interpolated type"
+    (::Type{$R})(x::S{Int64}) = R()
+    "interpolated function"
+    (::typeof($f))(x::R) = 1
+end
+end
+let M = CalleeTypeDocs, d = meta(M)
+    texts(m, name) = (md = d[Docs.Binding(m, name)]; [only(md.docs[sig].text) for sig in md.order])
+    @test texts(M, :S) == ["S(::Int8)", "S(::Int16)", "S(::Int32)", "callable S", "S(::UInt8)"]
+    @test texts(M, :R) == ["R(::Int8)", "R(::Int16)", "callable R", "R(::Int32)", "R(::Int64)"]
+    @test texts(M, :A) == ["A(::Int8)", "A(::Int16)", "A(::Int32)", "A(::Int64)", "A(::Int128)"]
+    @test texts(M, :f) == ["f(::S)"]
+    @test texts(M.Inner, :Q) == ["Q(::Int8)"]
+    @test texts(M.Inner, :g) == ["g(::S)"]
+    @test texts(Core, :Type) == ["all types", "supertypes", "union", "computed type", "interpolated type"]
+    @test texts(Core, :typeof) == ["computed function", "interpolated function"]
+    @test length(d) == 8
+end
+@test docstrings_equal(@doc(CalleeTypeDocs.R(::Int8)), doc"R(::Int8)")
+@test docstrings_equal(@doc((::Type{CalleeTypeDocs.R})(::Int8)), doc"R(::Int8)")
+@test docstrings_equal(Docs.doc(CalleeTypeDocs.R, Tuple{Int8}), doc"R(::Int8)")
+@test docstrings_equal(@doc(CalleeTypeDocs.A(::Int8)), doc"A(::Int8)")
+
 # issue #38819
 
 module NoDocStrings end

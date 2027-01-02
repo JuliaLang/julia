@@ -304,10 +304,10 @@ function astname(x::Expr, ismacro::Bool)
     head = x.head
     if head === :.
         ismacro ? macroname(x) : x
-elseif head === :call && length(x.args) >= 1 && isexpr(x.args[1], :(::))
+    elseif (name = calleename(x)) !== nothing
         # for documenting (x::y)(args...), extract the name from y
         # otherwise, for documenting `x::y`, it will be extracted from x
-        astname((x.args[1]::Expr).args[end], ismacro)
+        astname(name, ismacro)
     elseif head === :overlay
         # for documenting `Base.Experimental.@overlay mt f(args...)`, the callee is
         # `Expr(:overlay, mt, f)`: extract the name from f
@@ -331,6 +331,71 @@ end
 astname(q::QuoteNode, ismacro::Bool) = astname(q.value, ismacro)
 astname(s::Symbol, ismacro::Bool)    = ismacro ? macroname(s) : s
 astname(@nospecialize(other), ismacro::Bool) = other
+
+# For documenting `(x::T)(args...)`, possibly with a return type and `where` clauses: the name for
+# `T`, or `nothing` if `x` is anything else. The name for `Type{S}` is `S`, and that for `typeof(f)`
+# is `f`, as for the equivalent `S(args...)` and `f(args...)`.
+function calleename(@nospecialize x)
+    tvars = Any[]
+    while isexpr(x, (:where, :(::))) && !isempty(x.args)
+        isexpr(x, :where) && append!(tvars, x.args[2:end])
+        x = x.args[1]
+    end
+    isexpr(x, :call) && !isempty(x.args) || return nothing
+    callee = x.args[1]
+    isexpr(callee, :overlay) && (callee = callee.args[end])
+    isexpr(callee, :(::)) || return nothing
+    T = unescape(callee.args[end])
+    while isexpr(T, :where)
+        append!(tvars, T.args[2:end])
+        T = unescape(T.args[1])
+    end
+    name = astname(T, false)
+    if isexpr(T, :curly, 2) && unqualified(name) === :Type
+        inner = typeexprname(T.args[2], tvars)
+    elseif isexpr(T, :call, 2) && unqualified(name) === :typeof
+        inner = unescape(T.args[2])
+    else
+        return name
+    end
+    # keep `Type` or `typeof` if the argument is not a name, but e.g. a call or an interpolated object
+    return isa(inner, Union{Symbol, GlobalRef}) || isexpr(inner, :., 2) ? inner : name
+end
+
+# The name in the type expression `x`, or `nothing` if it is `Any` or a `Union`. A type variable,
+# introduced by an element of `tvars`, stands for its upper bound.
+function typeexprname(@nospecialize(x), tvars::Vector{Any})
+    x = unescape(x)
+    while isexpr(x, (:curly, :where)) || isexpr(x, :(<:), 1)
+        x = unescape(x.args[1])
+    end
+    for i = length(tvars):-1:1
+        T, bound = tvarbound(tvars[i])
+        # the bound can only use the variables before this one
+        T === x && return typeexprname(bound, tvars[1:i-1])
+    end
+    n = unqualified(x)
+    return n === :Any || n === :Union ? nothing : x
+end
+
+# the type variable that `tv`, an argument of `where`, introduces, and its upper bound
+function tvarbound(@nospecialize tv)
+    tv = unescape(tv)
+    if isexpr(tv, (:(<:), :(>:)), 2)
+        T, bound = tv.args[1], isexpr(tv, :(<:)) ? tv.args[2] : :Any
+    elseif isexpr(tv, :comparison, 5) # L <: T <: U or U >: T >: L
+        T, bound = tv.args[3], tv.args[tv.args[2] === :(<:) ? 5 : 1]
+    else
+        T, bound = tv, :Any
+    end
+    return unescape(T), bound
+end
+
+# the name `x` without its module
+function unqualified(@nospecialize x)
+    isexpr(x, :., 2) && (x = x.args[2])
+    return isa(x, QuoteNode) ? x.value : isa(x, GlobalRef) ? x.name : x
+end
 
 macroname(s::Symbol) = Symbol('@', s)
 macroname(x::Expr)   = Expr(x.head, x.args[1], macroname(x.args[end].value))
