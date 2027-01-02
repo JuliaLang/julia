@@ -3514,6 +3514,18 @@ let F(T) = AbstractVector{Union{Missing, S}} where S<:T,
     @test W <: typeintersect(X, Y) && W <: typeintersect(Y, X)
 end
 
+# The bound of a static parameter can be another one
+let f(::Vector{A}, ::B) where {A, B>:A} = B,
+    g(::Vector{A}, ::Type{A}, ::B) where {A, B>:Val{A}} = B, # two equal `Union`s for `A`
+    h(::Vector{A}, ::B) where {A, B>:Complex{A}} = @isdefined(B),
+    k(::Val{N}, ::B) where {N, B>:NTuple{N,Int}} = @isdefined(B)
+    @test f(Int[], 1) === Int
+    @test f(Union{}[], Int) === DataType
+    @test g(Union{Int,Missing}[], Union{Int,Missing}, Val(Union{Int,Missing})) === Val{Union{Int,Missing}}
+    @test !h(String[], 1)
+    @test !k(Val(typemax(Int)), 1)
+end
+
 # PR #61915: `concrete_min` must treat a `Type{T}` (`TypeEq`) element as
 # contributing no fixed concrete type, so the covariant-tuple diagonal rule in
 # `obvious_subtype` does not wrongly reject a `Tuple` of `Type{}`s against a

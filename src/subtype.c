@@ -2544,6 +2544,24 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
     // fill variable values into `envout` up to `envsz`
     if (R && ans && e->envidx < e->envsz) {
         jl_value_t *lb = widened_lb;
+        JL_GC_PUSH1(&lb);
+        if (jl_has_free_typevars(lb) && !e->intersection && (jl_is_concrete_type(t) ||
+             (jl_is_datatype(t) && ((jl_datatype_t*)t)->isdispatchtuple))) {
+            // The declared lower bound can have other parameters. Replace those that can only be one type.
+            // Leave out other values: `NTuple{N,Int}` can be too large to be created.
+            for (jl_varbinding_t *v = vb.prev; v != NULL; v = v->prev) {
+                if (!jl_has_typevar(lb, v->var) || !jl_is_type(v->lb) || !jl_is_type(v->ub) ||
+                    jl_has_free_typevars(v->lb) || jl_has_free_typevars(v->ub) || !jl_types_equal(v->lb, v->ub))
+                    continue;
+                jl_value_t *lb1 = jl_substitute_var_nothrow(lb, v->var, v->lb, 1);
+                if (lb1 == NULL)
+                    break; // not a valid type, for example `Complex{String}`
+                lb = lb1;
+            }
+            // With `A = Union{}`, `Union{A,Type{Int}}` is just the type of an argument, to be widened as above.
+            if (widen_lb)
+                lb = widen_Type_if_concrete(lb, e, NULL, 0);
+        }
         if (vb.pinned && has_existential_typevar(vb.lb, e) && !has_env_typevar(vb.ub, e))
             lb = vb.ub;
         // A var bound only through another variable's declared bounds (BOUND_PROXY)
@@ -2570,6 +2588,7 @@ static int subtype_unionall(jl_value_t *t, jl_unionall_t *u, jl_stenv_t *e, int8
             if (inv_skipped && (cov_count(&vb) || !jl_is_svec(val)))
                 val = wrap_tvar_env((jl_value_t*)u->var, eff_constrained);
         }
+        JL_GC_POP();
         jl_value_t *oldval = e->envout[e->envidx];
         // if we try to assign different variable values (due to checking
         // multiple union members), consider the value unknown. Use AND
