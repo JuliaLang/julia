@@ -1043,26 +1043,30 @@ function detect_libgfortran_version()
 end
 
 """
-    detect_libstdcxx_version(max_minor_version::Int=30)
+    detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
 
 Inspects the currently running Julia process to find out what version of libstdc++
 it is linked against (if any).  `max_minor_version` is the latest version in the
 3.4 series of GLIBCXX where the search is performed.
 """
-function detect_libstdcxx_version(max_minor_version::Int=30)
+function detect_libstdcxx_version(max_minor_version::Int=typemax(Int))
     # Brute-force our way through GLIBCXX_* symbols to discover which version we're linked against
     libstdcxx = _get_libstdcxx_handle()
 
+    version = nothing
     if libstdcxx !== nothing
-        # Try all GLIBCXX versions down to GCC v4.8:
+        # Try all GLIBCXX versions up from GCC v4.8:
         # https://gcc.gnu.org/onlinedocs/libstdc++/manual/abi.html
-        for minor_version in max_minor_version:-1:18
-            if Libdl.dlsym(libstdcxx, "GLIBCXX_3.4.$(minor_version)"; throw_error=false) !== nothing
-                return VersionNumber("3.4.$(minor_version)")
+        # A library has the symbols of all versions before its own, so stop at the first
+        # one that is missing. This way, we don't need to know the latest version.
+        for minor_version in 18:max_minor_version
+            if Libdl.dlsym(libstdcxx, "GLIBCXX_3.4.$(minor_version)"; throw_error=false) === nothing
+                break
             end
+            version = VersionNumber(3, 4, minor_version)
         end
     end
-    return nothing
+    return version
 end
 
 """

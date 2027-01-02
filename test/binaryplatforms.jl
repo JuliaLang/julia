@@ -1,6 +1,6 @@
 # This file is a part of Julia. License is MIT: https://julialang.org/license
 
-using Test, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
+using Test, Libdl, Base.BinaryPlatforms, Base.BinaryPlatforms.CPUID
 
 @testset "CPUID" begin
     @test CPUID.cpu_isa() isa CPUID.ISA
@@ -545,6 +545,23 @@ end
     # with `clang`, which wouldn't have any `libstdc++` constraints at all
     detect_libstdcxx_version()
     detect_cxxstring_abi()
+end
+
+@testset "latest libstdc++ version" begin
+    # We should find the latest `GLIBCXX_3.4.N` that the loaded library has, however new it is.
+    # There is nothing to find on platforms where `libstdc++` is not used or has no such symbols.
+    version = detect_libstdcxx_version()
+    if version !== nothing
+        path = first(filter(contains("libstdc++"), Libdl.dllist()))
+        handle = Libdl.dlopen(path, Libdl.RTLD_NOLOAD)
+        has_version(n) = Libdl.dlsym(handle, "GLIBCXX_3.4.$n"; throw_error=false) !== nothing
+        @test has_version(version.patch)
+        @test !any(has_version, version.patch .+ (1:20))
+
+        # The search can be limited to older versions
+        @test detect_libstdcxx_version(18) == v"3.4.18"
+        @test detect_libstdcxx_version(17) === nothing
+    end
 end
 
 @testset "select_platform" begin
